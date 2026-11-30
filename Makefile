@@ -2,8 +2,8 @@ APP_NAME      := LynxBar
 SCHEME        := LynxBar
 CONFIGURATION ?= Debug
 BUILD_DIR     := build
-ARCHIVE       := $(BUILD_DIR)/$(APP_NAME).xcarchive
-EXPORT_DIR    := $(BUILD_DIR)/export
+ARCHIVE       := $(BUILD_DIR)/archive.noindex/$(APP_NAME).xcarchive
+EXPORT_DIR    := $(BUILD_DIR)/export.noindex
 
 .PHONY: all generate build test run clean archive export release-help
 
@@ -31,7 +31,8 @@ test: generate
 		test
 
 run: build
-	@open "$$(find ~/Library/Developer/Xcode/DerivedData -name $(APP_NAME).app -path '*Debug*' | head -1)"
+	@BUILT_DIR="$$(xcodebuild -project $(APP_NAME).xcodeproj -scheme $(SCHEME) -configuration $(CONFIGURATION) -showBuildSettings 2>/dev/null | awk -F ' = ' '/^[[:space:]]*BUILT_PRODUCTS_DIR = / {print $$2; exit}')"; \
+	open "$$BUILT_DIR/$(APP_NAME).app"
 
 clean:
 	rm -rf $(BUILD_DIR) $(APP_NAME).xcodeproj
@@ -39,6 +40,7 @@ clean:
 # Archive and export (requires TEAM_ID in exportOptions.plist plus APPLE_ID / APP_PASSWORD
 # in environment variables). See scripts/release.sh for the full notarized release flow.
 archive: generate
+	@mkdir -p "$(dir $(ARCHIVE))"
 	set -o pipefail && xcodebuild \
 		-project $(APP_NAME).xcodeproj \
 		-scheme $(SCHEME) \

@@ -3,7 +3,7 @@
 > **状态**：V2 核心架构、`LynxBar` 品牌重命名（M2）、Change F 技术债收尾（M3）及 Opt-in AI 订阅配额模块（M4）均已实施；当前架构基线与实现规格对齐 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)  
 > **实施边界说明**：按需采样、双外观语义 `Theme`、GPU / 电池 / 热状态、`AccessoryPower`、Trash-safe `DiskCleanup`、`history-v3.plist` 有界历史、`LynxBar` 全局品牌与图标脚手架（`com.swnb.LynxBar`）、`os.Logger` 结构化诊断、`Public IP` 默认关闭、`LynxBar.entitlements`、外观偏好（`System / Dark / Light`）及 AI 订阅配额模块（`AIUsage`）均已在当前代码基线落地。  
 > **适用范围**：LynxBar macOS 菜单栏系统监控面板（`App/`、`Kit/`、`Providers/`、`Modules/`）  
-> **关联规划**：AI 订阅配额监控、Change F 收尾与开源标准化方案见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)
+> **关联规划**：AI 订阅配额监控、Change F 收尾与开源标准化方案见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)；CPU 进程排行与本地持久化加固方案见 [`cpu-ranking-and-persistence-plan.md`](./cpu-ranking-and-persistence-plan.md)
 
 ---
 
@@ -102,8 +102,8 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **Disk capacity** | 根挂载点 `/` 的 `total`、`available` 与 `used`（`used = total - available`） | `getmntinfo` 真实文件系统记录 | 吞吐、IOPS、读写延迟 |
 | **Network rate** | 同一主接口相邻累计 byte counter 差值 / 实际采样间隔；接口切换时重建 baseline | `sysctl`（`IFMIB_IFDATA` / `ifmibdata`，64 位字节计数）+ `getifaddrs`（地址 / MAC / flags） | 所有接口总流量、网络质量 |
 | **Primary interface** | 优先取默认 IPv4 路由的 `PrimaryInterface`；否则从 up、running、有地址的物理接口中按名称确定性选择 | `SystemConfiguration` + `getifaddrs` | 永远固定为 `en0` |
-| **Public IP** | 默认关闭的 opt-in HTTPS 查询结果；失败时保留带标记的缓存或 `unavailable` | 公网 IP 查询端点 | 本地接口地址 |
-| **Process CPU / memory** | `libproc` 采样的真实进程数据，名称优先映射运行中的 App 本地化名称 | `proc_listallpids`、`proc_pidinfo`、`NSRunningApplication` | 应用能耗或内核完整诊断 |
+| **Public IP** | 默认关闭的 opt-in HTTPS 查询结果；关闭开关或关闭状态启动时清除本地缓存 | 公网 IP 查询端点 | 本地接口地址 |
+| **Process CPU / memory** | `/bin/ps`（`setuid root`，全用户即时 `%CPU` 按逻辑核心数归一化至整机 `0%–100%` 口径 + RSS）与 `libproc`（当前用户精确 `ProcessIdentity`、动作安全边界、字节级 `pti_resident_size` 及降级差值基线）混合采样；`/bin/ps` 异常或超时自动降级回纯 `libproc`，名称优先映射运行中的 App 本地化名称 | `/bin/ps`（`LC_ALL=C`）、`proc_listallpids`、`proc_pidinfo`、`mach_timebase_info`、`NSRunningApplication` | 应用能耗或内核完整诊断 |
 
 ---
 
@@ -127,10 +127,11 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 
 ### 6.1 采样与落盘策略
 
-- **实时指标（CPU / Memory / Network / GPU / Battery / Process）**：遵循设置中的 `1 / 2 / 5 / 10` 秒实时 cadence；无效配置回落到 `2` 秒。
+- **实时指标（CPU / Memory / Network / GPU / Battery / Process）**：遵循设置中的 `1 / 2 / 5 / 10` 秒实时 cadence；`Settings` 在加载与写入时统一校验 `updateInterval` 与 `processTopN`（`5...20`），无效频率回落到 `2` 秒。
 - **磁盘容量（Disk capacity）**：启动后立即采样，之后按独立设置的 `10 分钟 / 1 小时 / 1 天` cadence 运行（默认 `10 分钟`，不跟随秒级刷新）。切换 cadence 时取消当前等待、立即采样一次并重新计时；无效存储值回落到 `10 分钟`。
-- **Public IP**：仅在显式开启时最多每 `600` 秒刷新一次；失败时保留缓存标注或返回 `unavailable`，不伪造数值。
-- **历史持久化**：变更后去抖写入本地有界二进制归档（`history-v3.plist`，兼容从旧版 `history-v2.json` 迁移，原子写），应用正常终止或面板关闭时触发低成本 flush。
+- **Public IP**：仅在显式开启时最多每 `600` 秒刷新一次，缓存键存储在与 `Settings` 一致的 `UserDefaults` 中；失败时保留缓存标注或返回 `unavailable`，开关关闭时立即清除缓存，不伪造数值。
+- **历史持久化**：变更后去抖写入本地有界二进制归档（`history-v3.plist`，兼容从旧版 `history-v2.json` 迁移，原子写）；遇到瞬态读取错误时不提前标记 `isLoaded` 以防误覆盖已有归档；应用正常终止时并发清理常驻 CLI 会话并 flush 历史，面板关闭时触发低成本 flush。
+- **测试宿主与持久化隔离**：`Settings.shared` 在 XCTest 宿主进程下自动切换为按进程隔离的临时 `UserDefaults` suite，且 `AppDelegate` 跳过 `SMAppService` 同步与真实历史目录访问，保证运行单测不污染用户本地配置。
 
 ### 6.2 四层有界历史归档
 

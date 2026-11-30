@@ -17,8 +17,8 @@ set -euo pipefail
 APP_NAME="LynxBar"
 SCHEME="LynxBar"
 BUILD_DIR="build"
-ARCHIVE="$BUILD_DIR/$APP_NAME.xcarchive"
-EXPORT_DIR="$BUILD_DIR/export"
+ARCHIVE="$BUILD_DIR/archive.noindex/$APP_NAME.xcarchive"
+EXPORT_DIR="$BUILD_DIR/export.noindex"
 VERSION="${1:-}"
 VERSION="${VERSION#v}"
 TEMP_EXPORT_PLIST=""
@@ -43,7 +43,7 @@ if [[ -n "$VERSION" ]]; then
   VERSION_ARGS+=(MARKETING_VERSION="$VERSION")
 fi
 
-mkdir -p "$BUILD_DIR"
+mkdir -p "$BUILD_DIR" "$(dirname "$ARCHIVE")"
 TEMP_EXPORT_PLIST="$(mktemp "$BUILD_DIR/exportOptions.XXXXXX")"
 sed "s/TEAM_ID_PLACEHOLDER/$TEAM_ID/g" exportOptions.plist > "$TEMP_EXPORT_PLIST"
 plutil -lint "$TEMP_EXPORT_PLIST" >/dev/null

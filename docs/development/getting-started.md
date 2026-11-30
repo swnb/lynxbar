@@ -86,26 +86,31 @@ xcodebuild \
   test
 ```
 
-Unit tests run completely offline using dependency injection (`ClaudeCredentialReading`, `AIUsageHTTPTransport`, mock clocks, and test doubles). Environment-gated native integration tests (such as `LocalDiskTrashIntegrationTests`) skip cleanly unless explicitly opted in.
+Unit tests run completely offline using dependency injection (`ClaudeCredentialReading`, `AIUsageHTTPTransport`, mock clocks, and test doubles). When running inside the `LynxBar.app` test host, `AppDelegate.isRunningUnderXCTest` and `Settings.makeDefaultStore()` isolate `Settings.shared` to an ephemeral per-process `UserDefaults` suite and skip `SMAppService` / `~/Library/Application Support/LynxBar/` mutations so live user preferences are never overwritten. Environment-gated native integration tests (such as `LocalDiskTrashIntegrationTests`) skip cleanly unless explicitly opted in.
+
+> **Note on local ad-hoc builds**: Local builds use ad-hoc signing (`CODE_SIGN_IDENTITY = "-"`). Replacing `/Applications/LynxBar.app` preserves `UserDefaults` (`com.swnb.LynxBar`) and `~/Library/Application Support/LynxBar/`, while rotating the binary CDHash may prompt macOS to re-authorize Keychain (`Claude Code-credentials`) or `SMAppService` login items.
 
 ### Cold-Build Zero-Warning Verification
 
 CI enforces **zero** compiler warnings on a fresh `DerivedData` build. To reproduce locally:
 
 ```sh
-rm -rf ./build/DerivedDataCI
+rm -rf ./build/DerivedDataCI.noindex
+mkdir -p ./build
 xcodegen generate
 xcodebuild \
   -project LynxBar.xcodeproj \
   -scheme LynxBar \
   -configuration Debug \
   -destination 'platform=macOS' \
-  -derivedDataPath ./build/DerivedDataCI \
+  -derivedDataPath ./build/DerivedDataCI.noindex \
   CODE_SIGNING_ALLOWED=NO \
   build-for-testing 2>&1 | tee ./build/build.log
 
 grep -n ": warning:" ./build/build.log && exit 1 || echo "0 warnings"
 ```
+
+> **Tip**: Keep the `.noindex` suffix on local `-derivedDataPath` directories so macOS Spotlight does not index development `LynxBar.app` and `LynxBar Process QA Helper.app` bundles into the Apps launcher.
 
 ---
 
