@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import XCTest
 @testable import LynxBar
 
@@ -116,5 +117,80 @@ final class SettingsPrivacyAndAppearanceTests: XCTestCase {
         let settings = Settings(defaults: defaults)
         settings.aiUsageSectionVisible = false
         XCTAssertFalse(Settings(defaults: defaults).aiUsageSectionVisible)
+    }
+
+    /// Verifies that `updateInterval` validates persisted and assigned values via `SamplingPolicy.liveInterval`
+    /// without double-emitting its publisher.
+    func testUpdateIntervalValidatesOnLoadAndWriteWithSinglePublication() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(0.0, forKey: "updateInterval")
+        XCTAssertEqual(Settings(defaults: defaults).updateInterval, 2.0)
+
+        defaults.set(-5.0, forKey: "updateInterval")
+        XCTAssertEqual(Settings(defaults: defaults).updateInterval, 2.0)
+
+        defaults.set(10.0, forKey: "updateInterval")
+        let settings = Settings(defaults: defaults)
+        XCTAssertEqual(settings.updateInterval, 10.0)
+
+        var emitted: [TimeInterval] = []
+        let cancellable = settings.$updateInterval.dropFirst().sink { emitted.append($0) }
+        defer { cancellable.cancel() }
+
+        settings.updateInterval = 99.0
+        XCTAssertEqual(settings.updateInterval, 2.0)
+        XCTAssertEqual(emitted, [2.0])
+        XCTAssertEqual(defaults.double(forKey: "updateInterval"), 2.0)
+
+        settings.updateInterval = 5.0
+        XCTAssertEqual(settings.updateInterval, 5.0)
+        XCTAssertEqual(emitted, [2.0, 5.0])
+        XCTAssertEqual(Settings(defaults: defaults).updateInterval, 5.0)
+    }
+
+    /// Verifies that `processTopN` clamps out-of-range values to `5...20` on load and write with single emission.
+    func testProcessTopNClampsToValidRangeOnLoadAndWrite() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(0, forKey: "process.topN")
+        XCTAssertEqual(Settings(defaults: defaults).processTopN, 5)
+
+        defaults.set(-10, forKey: "process.topN")
+        XCTAssertEqual(Settings(defaults: defaults).processTopN, 5)
+
+        defaults.set(100, forKey: "process.topN")
+        XCTAssertEqual(Settings(defaults: defaults).processTopN, 20)
+
+        defaults.set(15, forKey: "process.topN")
+        let settings = Settings(defaults: defaults)
+        XCTAssertEqual(settings.processTopN, 15)
+
+        var emitted: [Int] = []
+        let cancellable = settings.$processTopN.dropFirst().sink { emitted.append($0) }
+        defer { cancellable.cancel() }
+
+        settings.processTopN = 999
+        XCTAssertEqual(settings.processTopN, 20)
+        XCTAssertEqual(emitted, [20])
+        XCTAssertEqual(defaults.integer(forKey: "process.topN"), 20)
+    }
+
+    /// Verifies that `menuBarSlots` normalizes duplicates/overflow before publishing without double-emission.
+    func testMenuBarSlotsNormalizesBeforePublishingWithoutDoubleEmission() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        var emitted: [[MenuBarStatusSlot]] = []
+        let cancellable = settings.$menuBarSlots.dropFirst().sink { emitted.append($0) }
+        defer { cancellable.cancel() }
+
+        settings.menuBarSlots = [.cpu, .cpu, .gpu, .memory, .disk]
+        XCTAssertEqual(settings.menuBarSlots, [.cpu, .gpu, .memory])
+        XCTAssertEqual(emitted, [[.cpu, .gpu, .memory]])
+        XCTAssertEqual(defaults.stringArray(forKey: "menuBar.slots"), ["cpu", "gpu", "memory"])
     }
 }

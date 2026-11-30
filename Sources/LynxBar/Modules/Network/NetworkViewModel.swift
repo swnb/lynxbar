@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 struct NetworkSnapshot: Sendable {
@@ -36,9 +37,11 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
     var upHistory: [Double] { upHistoryResult.points.map(\.value) }
 
     private let settings: Settings
+    private let defaults: UserDefaults
     private let historyStore: MetricHistoryStore
     private let networkSampler: @Sendable () async -> NetworkProvider.RawCounters
     private let processSampler: @Sendable () async -> NetworkProcessProvider.Snapshot
+    private let publicIPFetcher: @Sendable () async -> String?
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
     private let now: @Sendable () -> Date
     private let nameCache: ProcessDisplayNameCache
@@ -47,8 +50,10 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
     private var previousInterfaceName: String?
     private var previousCounterAt: Date?
     private var lastPublicIPFetch = Date.distantPast
+    private var publicIPFetchGeneration: UInt64 = 0
     private var processAttributionTracker = NetworkProcessAttributionTracker()
     private var task: Task<Void, Never>?
+    private var showPublicIPObservation: AnyCancellable?
     /// networkProcessAttribution 是独立于 network 本身的 demand（只有 Network
     /// 面板打开才 acquire）；network 常驻于 overviewHealth，因此 nettop 归因
     /// 不能只靠 `startSampling()`/`stopSampling()` 控制，否则面板关闭后
@@ -71,16 +76,22 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
     private static let publicIPCacheKey = "network.publicIP.cache"
     static let processAttributionRefreshInterval: TimeInterval = 3
 
+    /// Initializes the network view model, binding public IP caching to `defaults ?? settings.defaults`
+    /// and clearing cached IP data whenever `settings.showPublicIP` is disabled.
     init(
         settings: Settings,
+        defaults: UserDefaults? = nil,
         historyStore: MetricHistoryStore = .shared,
         networkSampler: (@Sendable () async -> NetworkProvider.RawCounters)? = nil,
         processSampler: (@Sendable () async -> NetworkProcessProvider.Snapshot)? = nil,
         sleeper: (@Sendable (TimeInterval) async throws -> Void)? = nil,
         now: (@Sendable () -> Date)? = nil,
-        nameCache: ProcessDisplayNameCache = .shared
+        nameCache: ProcessDisplayNameCache = .shared,
+        publicIPFetcher: (@Sendable () async -> String?)? = nil
     ) {
         self.settings = settings
+        let resolvedDefaults = defaults ?? settings.defaults
+        self.defaults = resolvedDefaults
         self.historyStore = historyStore
         self.nameCache = nameCache
         self.networkSampler = networkSampler ?? {
@@ -89,12 +100,28 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
         self.processSampler = processSampler ?? {
             await Task.detached { NetworkProcessProvider.sample() }.value
         }
+        self.publicIPFetcher = publicIPFetcher ?? {
+            await NetworkProvider.fetchPublicIP()
+        }
         self.sleeper = sleeper ?? { interval in
             try await Task.sleep(for: .seconds(interval))
         }
         self.now = now ?? { Date() }
-        snapshot.publicIP = UserDefaults.standard.string(forKey: Self.publicIPCacheKey)
-        snapshot.publicIPIsCached = snapshot.publicIP != nil
+        if settings.showPublicIP {
+            snapshot.publicIP = resolvedDefaults.string(forKey: Self.publicIPCacheKey)
+            snapshot.publicIPIsCached = snapshot.publicIP != nil
+        } else {
+            resolvedDefaults.removeObject(forKey: Self.publicIPCacheKey)
+            snapshot.publicIP = nil
+            snapshot.publicIPIsCached = false
+        }
+        self.showPublicIPObservation = settings.$showPublicIP
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] enabled in
+                guard let self, !enabled else { return }
+                self.clearPublicIPCache()
+            }
     }
 
     func startSampling() {
@@ -300,17 +327,38 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
         return true
     }
 
+    /// Schedules a public IP lookup when `settings.showPublicIP` is enabled and the refresh
+    /// cooldown has elapsed, guarding completion with both the opt-in flag and a monotonic
+    /// generation token so stale pre-opt-out responses cannot commit after rapid re-enabling.
     private func refreshPublicIPIfDue() {
         if settings.showPublicIP,
            now().timeIntervalSince(lastPublicIPFetch)
             > Self.publicIPRefreshInterval {
             lastPublicIPFetch = now()
+            let generation = publicIPFetchGeneration
+            let fetcher = publicIPFetcher
             Task { @MainActor [weak self] in
-                let ip = await NetworkProvider.fetchPublicIP()
-                guard let self, let ip else { return }
+                let ip = await fetcher()
+                guard let self,
+                      self.settings.showPublicIP,
+                      self.publicIPFetchGeneration == generation,
+                      let ip else {
+                    return
+                }
                 self.applyPublicIP(ip)
             }
         }
+    }
+
+    /// Clears persisted and in-memory public IP cache upon user opt-out, resets the fetch
+    /// cooldown (`lastPublicIPFetch = .distantPast`) for immediate re-fetch upon re-enabling,
+    /// and increments `publicIPFetchGeneration` to invalidate any in-flight pre-opt-out lookup.
+    private func clearPublicIPCache() {
+        publicIPFetchGeneration &+= 1
+        lastPublicIPFetch = .distantPast
+        defaults.removeObject(forKey: Self.publicIPCacheKey)
+        snapshot.publicIP = nil
+        snapshot.publicIPIsCached = false
     }
 
     /// HTTPS 完成后的展示/缓存提交。公网 IP 不属于网卡数值采样，即使
@@ -318,7 +366,7 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
     func applyPublicIP(_ ip: String) {
         snapshot.publicIP = ip
         snapshot.publicIPIsCached = false
-        UserDefaults.standard.set(ip, forKey: Self.publicIPCacheKey)
+        defaults.set(ip, forKey: Self.publicIPCacheKey)
     }
 
     func selectRange(_ range: HistoryRange) {

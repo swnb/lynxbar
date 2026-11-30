@@ -234,4 +234,107 @@ final class MetricHistoryPersistenceTests: XCTestCase {
             "为 false 意味着每次跑测试都会真的迁移/落盘用户的真实历史文件"
         )
     }
+
+    func testTransientReadErrorDoesNotSetLoadedOrOverwriteExistingArchiveOnFlush() async throws {
+        try XCTSkipIf(geteuid() == 0, "Root bypasses POSIX file permission restrictions")
+
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        var seeded = MetricHistoryArchive()
+        let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+        seeded.record(.cpuUsage, value: 0.75, at: timestamp)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        try encoder.encode(seeded).write(to: fileURL)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        }
+
+        let store = MetricHistoryStore(fileURL: fileURL)
+        await store.load()
+
+        // Recording & flushing while a transient read failure blocked loading must not overwrite disk data.
+        await store.record(.cpuUsage, value: 0.1, at: timestamp.addingTimeInterval(60))
+        try await store.flush()
+
+        // Restore read permission and retry load(); because isLoaded stayed false, original data reloads.
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        await store.load()
+        let result = await store.query(.cpuUsage, range: .hour, now: timestamp)
+        XCTAssertEqual(result.points.map(\.value), [0.75])
+    }
+
+    /// 回归锁：首次 `load()` 若因 `history-v2.json` 瞬态不可读而置 `hasTransientReadFailure = true`，
+    /// 恢复权限后重试 `load()` 时，`migrateLegacyArchiveIfPresent` 必须先清零 `hasTransientReadFailure`
+    /// 再调用 `persistIfNeeded()`，确保 `history-v3.plist` 真正写入磁盘之后才把旧文件改名为 `.migrated`。
+    func testLegacyMigrationRetryAfterTransientReadFailurePersistsNewArchiveAndRenamesLegacyFile() async throws {
+        try XCTSkipIf(geteuid() == 0, "Root bypasses POSIX file permission restrictions")
+
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let legacyURL = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("history-v2.json", isDirectory: false)
+        var legacyArchive = MetricHistoryArchive()
+        let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+        legacyArchive.record(.cpuUsage, value: 0.42, at: timestamp)
+        legacyArchive.record(.memoryUsage, value: 0.68, at: timestamp)
+        let legacyData = try JSONEncoder().encode(legacyArchive)
+        try legacyData.write(to: legacyURL)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: legacyURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: legacyURL.path)
+        }
+
+        let store = MetricHistoryStore(fileURL: fileURL)
+        await store.load()
+
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: fileURL.path),
+            "首次迁移读取失败时不得写出空的新版历史文件"
+        )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: legacyURL.path),
+            "首次迁移读取失败时必须保留原 history-v2.json 以备重试"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: legacyURL.appendingPathExtension("migrated").path),
+            "未成功落盘新文件前不得将 history-v2.json 改名为 .migrated"
+        )
+
+        // Restore read permission and retry load().
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: legacyURL.path)
+        await store.load()
+
+        let cpuResult = await store.query(.cpuUsage, range: .hour, now: timestamp)
+        let memResult = await store.query(.memoryUsage, range: .hour, now: timestamp)
+        XCTAssertEqual(cpuResult.points.map(\.value), [0.42])
+        XCTAssertEqual(memResult.points.map(\.value), [0.68])
+
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: fileURL.path),
+            "重试迁移后必须真正落盘 history-v3.plist（不能被遗留的 hasTransientReadFailure 跳过）"
+        )
+        let onDiskData = try Data(contentsOf: fileURL)
+        let onDiskArchive = try PropertyListDecoder().decode(MetricHistoryArchive.self, from: onDiskData)
+        XCTAssertEqual(
+            onDiskArchive.query(.cpuUsage, range: .hour, now: timestamp).points.map(\.value),
+            [0.42]
+        )
+        XCTAssertEqual(
+            onDiskArchive.query(.memoryUsage, range: .hour, now: timestamp).points.map(\.value),
+            [0.68]
+        )
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
+        let migratedBackupURL = legacyURL.appendingPathExtension("migrated")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: migratedBackupURL.path))
+        XCTAssertEqual(try Data(contentsOf: migratedBackupURL), legacyData)
+    }
 }

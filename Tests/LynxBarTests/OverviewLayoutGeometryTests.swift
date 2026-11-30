@@ -38,11 +38,15 @@ final class OverviewLayoutGeometryTests: XCTestCase {
     /// Verifies actual SwiftUI `NSHostingView` layout geometry inside `420×600` (`DashboardView`)
     /// and `420×496` (`OverviewView`) with zero overflow when `aiUsageEnabled` is `false` or `true`.
     func testDashboardAndOverviewHostingGeometryFit420x600WithoutOverflow() async throws {
-        let originalEnabled = Settings.shared.aiUsageEnabled
+        let originalClaude = Settings.shared.claudeUsageEnabled
+        let originalCodex = Settings.shared.codexUsageEnabled
+        let originalAntigravity = Settings.shared.antigravityUsageEnabled
         let originalStyle = Settings.shared.aiQuotaDisplayStyle
         let originalVisible = Settings.shared.aiUsageSectionVisible
         defer {
-            Settings.shared.aiUsageEnabled = originalEnabled
+            Settings.shared.claudeUsageEnabled = originalClaude
+            Settings.shared.codexUsageEnabled = originalCodex
+            Settings.shared.antigravityUsageEnabled = originalAntigravity
             Settings.shared.aiQuotaDisplayStyle = originalStyle
             Settings.shared.aiUsageSectionVisible = originalVisible
         }

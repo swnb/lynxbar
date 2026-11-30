@@ -563,6 +563,7 @@ actor MetricHistoryStore {
     private var archive: MetricHistoryArchive
     private var isDirty = false
     private var isLoaded = false
+    private var hasTransientReadFailure = false
     private var pendingSave: Task<Void, Never>?
 
     init(fileURL: URL? = MetricHistoryStore.defaultFileURL()) {
@@ -581,9 +582,11 @@ actor MetricHistoryStore {
     ///
     /// 只在首次调用时生效：重复调用是 no-op，不会用磁盘内容覆盖已经在
     /// 内存里的状态（这也是迁移只做一次的保证之一）。
+    /// Loads the persisted binary archive (or migrates `history-v2.json` on first launch).
+    /// Marks `isLoaded = true` only after reading/migration resolves cleanly; transient non-ENOENT
+    /// read errors leave `isLoaded = false` and guard against overwriting the unread file on disk.
     func load() async {
         guard let fileURL, !isLoaded else { return }
-        isLoaded = true
 
         do {
             let data = try Data(contentsOf: fileURL)
@@ -595,24 +598,38 @@ actor MetricHistoryStore {
                 )
                 preserveUnreadableFile(at: fileURL)
             }
+            hasTransientReadFailure = false
+            isLoaded = true
             return
         } catch where !Self.isMissingFileError(error) {
             Log.history.error(
                 "Failed to read metric history archive at \(fileURL.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
+            hasTransientReadFailure = true
             return
         } catch {
             // Expected on first launch before a history archive exists.
         }
 
-        migrateLegacyArchiveIfPresent(besideNewFile: fileURL)
+        if migrateLegacyArchiveIfPresent(besideNewFile: fileURL) {
+            hasTransientReadFailure = false
+            isLoaded = true
+        } else {
+            hasTransientReadFailure = true
+        }
     }
 
     /// 新格式文件不存在时，一次性尝试从旧版 JSON 归档（history-v2.json）
     /// 迁移，避免旧用户的历史无声消失。迁移成功后旧文件改名保留（不删），
     /// 新文件写入磁盘；下次启动 load() 会在上面的分支里直接读到新文件，
-    /// 不会再走到这里，因此迁移只发生一次。
-    private func migrateLegacyArchiveIfPresent(besideNewFile newFileURL: URL) {
+    /// 不会再走到这里，因此迁移只发生一次。返回 `false` 表示遇到瞬态 IO 失败，
+    /// 应保留重试能力而不要置 `isLoaded = true`。
+    ///
+    /// Clears any prior `hasTransientReadFailure` immediately before calling `persistIfNeeded()`
+    /// so a `load()` retry writes `history-v3.plist` to disk before renaming `history-v2.json`
+    /// to `.migrated`. If reading or persisting fails, keeps `hasTransientReadFailure = true` and
+    /// leaves `history-v2.json` untouched on disk.
+    private func migrateLegacyArchiveIfPresent(besideNewFile newFileURL: URL) -> Bool {
         let legacyURL = newFileURL
             .deletingLastPathComponent()
             .appendingPathComponent("history-v2.json", isDirectory: false)
@@ -623,9 +640,10 @@ actor MetricHistoryStore {
             Log.history.warning(
                 "Failed to read legacy history archive at \(legacyURL.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
-            return
+            hasTransientReadFailure = true
+            return false
         } catch {
-            return
+            return true
         }
 
         let migrated: MetricHistoryArchive
@@ -636,19 +654,23 @@ actor MetricHistoryStore {
                 "Failed to decode legacy history archive at \(legacyURL.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
             preserveUnreadableFile(at: legacyURL)
-            return
+            return true
         }
 
         archive = migrated
         isDirty = true
+        // Clear any transient read failure from an earlier failed load() attempt so
+        // persistIfNeeded() writes history-v3.plist before renaming history-v2.json.
+        hasTransientReadFailure = false
         do {
             try persistIfNeeded()
         } catch {
-            // 新文件没写成功：不动旧文件，留着 isDirty 状态给下次启动重试迁移。
+            // 新文件没写成功：恢复瞬态失败标记并保留原旧文件，避免在未落盘时误改名为 .migrated。
+            hasTransientReadFailure = true
             Log.history.error(
                 "Failed to persist migrated history archive: \(error.localizedDescription, privacy: .private)"
             )
-            return
+            return false
         }
 
         let backup = legacyURL.appendingPathExtension("migrated")
@@ -660,6 +682,7 @@ actor MetricHistoryStore {
                 "Failed to rename migrated history archive to \(backup.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
         }
+        return true
     }
 
     /// 无法解析的文件不静默丢弃：改名保留一份并记录诊断日志，再从空归档开始。
@@ -731,7 +754,7 @@ actor MetricHistoryStore {
     }
 
     private func persistIfNeeded() throws {
-        guard isDirty, let fileURL else { return }
+        guard isDirty, !hasTransientReadFailure, let fileURL else { return }
         let directory = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: directory,

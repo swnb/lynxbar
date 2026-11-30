@@ -224,4 +224,41 @@ final class SettingsAIUsageTests: XCTestCase {
         XCTAssertEqual(reloaded.antigravityUsageEnabled, settings.antigravityUsageEnabled)
         XCTAssertEqual(reloaded.aiUsageEnabled, reloaded.anyAIUsageEnabled)
     }
+
+    func testCodexAndAntigravitySelectionsPersistAcrossMultipleReloadsWithoutRevertingToClaude() {
+        let codexDefaults = makeIsolatedDefaults()
+        let codexSettings = Settings(defaults: codexDefaults)
+        codexSettings.codexUsageEnabled = true
+
+        for _ in 0..<3 {
+            let reloaded = Settings(defaults: codexDefaults)
+            XCTAssertFalse(reloaded.claudeUsageEnabled)
+            XCTAssertTrue(reloaded.codexUsageEnabled)
+            XCTAssertFalse(reloaded.antigravityUsageEnabled)
+            XCTAssertEqual(reloaded.enabledAIUsageProviders, [.codex])
+        }
+
+        let antigravityDefaults = makeIsolatedDefaults()
+        let antigravitySettings = Settings(defaults: antigravityDefaults)
+        antigravitySettings.antigravityUsageEnabled = true
+
+        for _ in 0..<3 {
+            let reloaded = Settings(defaults: antigravityDefaults)
+            XCTAssertFalse(reloaded.claudeUsageEnabled)
+            XCTAssertFalse(reloaded.codexUsageEnabled)
+            XCTAssertTrue(reloaded.antigravityUsageEnabled)
+            XCTAssertEqual(reloaded.enabledAIUsageProviders, [.antigravity])
+        }
+    }
+
+    func testSharedSettingsUnderXCTestIsIsolatedFromUserDefaultsStandard() {
+        XCTAssertTrue(AppDelegate.isRunningUnderXCTest)
+        XCTAssertTrue(Settings.shared.defaults !== UserDefaults.standard)
+        XCTAssertTrue(Settings.makeDefaultStore() !== UserDefaults.standard)
+
+        let sentinelKey = "LynxBarTests.isolationSentinel.\(UUID().uuidString)"
+        Settings.shared.defaults.set("isolated", forKey: sentinelKey)
+        defer { Settings.shared.defaults.removeObject(forKey: sentinelKey) }
+        XCTAssertNil(UserDefaults.standard.object(forKey: sentinelKey))
+    }
 }

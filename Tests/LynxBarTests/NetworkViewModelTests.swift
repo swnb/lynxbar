@@ -261,6 +261,175 @@ final class NetworkViewModelTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testPublicIPCacheUsesIsolatedDefaultsAndClearsOnOptOut() {
+        let suiteName = "LynxBarTests.PublicIPCache.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. When showPublicIP is false, pre-existing cached IP is not surfaced and is cleared from defaults.
+        defaults.set("198.51.100.42", forKey: "network.publicIP.cache")
+        let optOutSettings = Settings(defaults: defaults)
+        optOutSettings.showPublicIP = false
+        let optOutVM = NetworkViewModel(
+            settings: optOutSettings,
+            defaults: defaults,
+            historyStore: MetricHistoryStore(fileURL: nil)
+        )
+        XCTAssertNil(optOutVM.snapshot.publicIP)
+        XCTAssertFalse(optOutVM.snapshot.publicIPIsCached)
+        XCTAssertNil(defaults.object(forKey: "network.publicIP.cache"))
+
+        // 2. When showPublicIP is true, cached IP loads from injected defaults and clears upon opt-out.
+        defaults.set("203.0.113.77", forKey: "network.publicIP.cache")
+        let optInSettings = Settings(defaults: defaults)
+        optInSettings.showPublicIP = true
+        let optInVM = NetworkViewModel(
+            settings: optInSettings,
+            defaults: defaults,
+            historyStore: MetricHistoryStore(fileURL: nil)
+        )
+        XCTAssertEqual(optInVM.snapshot.publicIP, "203.0.113.77")
+        XCTAssertTrue(optInVM.snapshot.publicIPIsCached)
+
+        optInVM.applyPublicIP("203.0.113.88")
+        XCTAssertEqual(defaults.string(forKey: "network.publicIP.cache"), "203.0.113.88")
+        XCTAssertFalse(optInVM.snapshot.publicIPIsCached)
+
+        optInSettings.showPublicIP = false
+        XCTAssertNil(optInVM.snapshot.publicIP)
+        XCTAssertFalse(optInVM.snapshot.publicIPIsCached)
+        XCTAssertNil(defaults.object(forKey: "network.publicIP.cache"))
+    }
+
+    @MainActor
+    func testTogglingShowPublicIPOffThenOnAllowsImmediateFetchWithoutCooldown() async {
+        let suiteName = "LynxBarTests.PublicIPReOptIn.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        settings.updateInterval = 1
+        settings.showPublicIP = true
+
+        let interface = makeInterface(name: "en0", inBytes: 1_000, outBytes: 1_000)
+        let counters = NetworkProvider.RawCounters(
+            totalIn: 1_000,
+            totalOut: 1_000,
+            interfaces: [interface],
+            primaryInterface: interface
+        )
+        let clock = LockedPublicIPTestClock(Date(timeIntervalSince1970: 100_000))
+        let probe = PublicIPToggleProbe(
+            fetchResponses: ["203.0.113.10", "203.0.113.20"]
+        )
+
+        let viewModel = NetworkViewModel(
+            settings: settings,
+            defaults: defaults,
+            historyStore: MetricHistoryStore(fileURL: nil),
+            networkSampler: { counters },
+            sleeper: { _ in try await probe.waitForNextTick() },
+            now: { clock.now() },
+            publicIPFetcher: { await probe.fetchPublicIP() }
+        )
+
+        viewModel.startSampling()
+        await waitUntil("首次采样应该完成并拉取到第一条公网 IP") {
+            viewModel.snapshot.publicIP == "203.0.113.10"
+        }
+        XCTAssertEqual(defaults.string(forKey: "network.publicIP.cache"), "203.0.113.10")
+
+        // Opt out, advance only 5s (well inside the 600s cooldown), then opt back in.
+        settings.showPublicIP = false
+        XCTAssertNil(viewModel.snapshot.publicIP)
+        XCTAssertFalse(viewModel.snapshot.publicIPIsCached)
+        XCTAssertNil(defaults.object(forKey: "network.publicIP.cache"))
+
+        clock.advance(by: 5)
+        settings.showPublicIP = true
+        await probe.releaseNextTick()
+
+        await waitUntil("重新开启 showPublicIP 后应绕过 600 秒冷却立即获取最新公网 IP") {
+            viewModel.snapshot.publicIP == "203.0.113.20"
+        }
+        viewModel.stopSampling()
+
+        let fetchCount = await probe.fetchCount()
+        XCTAssertEqual(fetchCount, 2)
+        XCTAssertEqual(defaults.string(forKey: "network.publicIP.cache"), "203.0.113.20")
+        XCTAssertFalse(viewModel.snapshot.publicIPIsCached)
+    }
+
+    @MainActor
+    func testRapidPublicIPOptOutAndReOptInDiscardsStalePreOptOutResponse() async {
+        let suiteName = "LynxBarTests.PublicIPGeneration.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        settings.updateInterval = 1
+        settings.showPublicIP = true
+
+        let interface = makeInterface(name: "en0", inBytes: 1_000, outBytes: 1_000)
+        let counters = NetworkProvider.RawCounters(
+            totalIn: 1_000,
+            totalOut: 1_000,
+            interfaces: [interface],
+            primaryInterface: interface
+        )
+        let clock = LockedPublicIPTestClock(Date(timeIntervalSince1970: 200_000))
+        let probe = PublicIPToggleProbe(
+            fetchResponses: ["198.51.100.1", "198.51.100.2"],
+            holdFirstFetch: true
+        )
+
+        let viewModel = NetworkViewModel(
+            settings: settings,
+            defaults: defaults,
+            historyStore: MetricHistoryStore(fileURL: nil),
+            networkSampler: { counters },
+            sleeper: { _ in try await probe.waitForNextTick() },
+            now: { clock.now() },
+            publicIPFetcher: { await probe.fetchPublicIP() }
+        )
+
+        viewModel.startSampling()
+        await waitUntil("第一轮公网 IP 请求应该已经发起并处于在途挂起状态") {
+            await probe.hasStartedFirstFetch()
+        }
+
+        // Rapidly toggle true -> false -> true while the first fetch is still in flight.
+        settings.showPublicIP = false
+        settings.showPublicIP = true
+
+        // Let the stale pre-opt-out fetch finish now that showPublicIP is true again.
+        await probe.resumeFirstFetch()
+        await waitUntil("第一轮过期请求应该已经返回") {
+            await probe.hasCompletedFirstFetch()
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertNil(
+            viewModel.snapshot.publicIP,
+            "关闭前发起的过期公网 IP 响应即使在重新开启后返回也不得提交"
+        )
+        XCTAssertNil(defaults.object(forKey: "network.publicIP.cache"))
+
+        // Trigger the next sampling tick for the fresh post-opt-in fetch.
+        clock.advance(by: 2)
+        await probe.releaseNextTick()
+        await waitUntil("新代次的公网 IP 请求应该提交最新结果") {
+            viewModel.snapshot.publicIP == "198.51.100.2"
+        }
+        viewModel.stopSampling()
+
+        XCTAssertEqual(defaults.string(forKey: "network.publicIP.cache"), "198.51.100.2")
+    }
+
     private func makeInterface(
         name: String,
         inBytes: UInt64?,
@@ -324,5 +493,112 @@ private actor NetworkSnapshotSequenceProbe {
 
     func hasSampled(atLeast count: Int) -> Bool {
         sampleCount >= count
+    }
+}
+
+private final class LockedPublicIPTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ start: Date) {
+        self.current = start
+    }
+
+    func now() -> Date {
+        lock.withLock { current }
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.withLock {
+            current = current.addingTimeInterval(seconds)
+        }
+    }
+}
+
+private actor PublicIPToggleProbe {
+    private let fetchResponses: [String?]
+    private let holdFirstFetch: Bool
+    private var nextFetchIndex = 0
+    private var firstFetchStarted = false
+    private var firstFetchCompleted = false
+    private var firstFetchContinuation: CheckedContinuation<Void, Never>?
+    private var firstFetchResumed = false
+    private var pendingTickReleases = 0
+    private var tickWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    init(
+        fetchResponses: [String?],
+        holdFirstFetch: Bool = false
+    ) {
+        self.fetchResponses = fetchResponses
+        self.holdFirstFetch = holdFirstFetch
+    }
+
+    func fetchCount() -> Int {
+        nextFetchIndex
+    }
+
+    func hasStartedFirstFetch() -> Bool {
+        firstFetchStarted
+    }
+
+    func hasCompletedFirstFetch() -> Bool {
+        firstFetchCompleted
+    }
+
+    func fetchPublicIP() async -> String? {
+        let index = nextFetchIndex
+        nextFetchIndex += 1
+        if index == 0 {
+            firstFetchStarted = true
+            if holdFirstFetch, !firstFetchResumed {
+                await withCheckedContinuation { continuation in
+                    firstFetchContinuation = continuation
+                }
+            }
+            firstFetchCompleted = true
+        }
+        guard index < fetchResponses.count else { return nil }
+        return fetchResponses[index]
+    }
+
+    func resumeFirstFetch() {
+        firstFetchResumed = true
+        firstFetchContinuation?.resume()
+        firstFetchContinuation = nil
+    }
+
+    func waitForNextTick() async throws {
+        if pendingTickReleases > 0 {
+            pendingTickReleases -= 1
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                tickWaiters[id] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelTickWaiter(id: id) }
+        }
+    }
+
+    func releaseNextTick() {
+        if let firstKey = tickWaiters.keys.first,
+           let continuation = tickWaiters.removeValue(forKey: firstKey) {
+            continuation.resume()
+        } else {
+            pendingTickReleases += 1
+        }
+    }
+
+    private func cancelTickWaiter(id: UUID) {
+        if let continuation = tickWaiters.removeValue(forKey: id) {
+            continuation.resume(throwing: CancellationError())
+        }
     }
 }

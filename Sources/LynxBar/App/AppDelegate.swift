@@ -207,8 +207,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             }
         }
 
-        // 用 SMAppService 的实际状态同步设置开关。
-        settings.launchAtLogin = LaunchAtLogin.isEnabled
+        if !Self.isRunningUnderXCTest {
+            // 用 SMAppService 的实际状态同步设置开关；测试宿主从 DerivedData 启动且
+            // 不得把用户的 `general.launchAtLogin` 偏好覆写为 false。
+            settings.launchAtLogin = LaunchAtLogin.isEnabled
+        }
     }
 
     /// Applies the selected `AppAppearanceMode` to `NSApp` so panels and auxiliary windows update together.
@@ -415,17 +418,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
     /// 挂起才能验证，现有代码结构不支持注入这种故障。已用真实环境验证过
     /// "flush 正常完成、立刻放行退出"这条快路径（见 Task C.2 报告的实机
     /// 验证），"真卡住"这条分支只有设计走查支撑，接受这个已知缺口。
+    /// Runs persistent AI session shutdown and metric history flush concurrently within the termination
+    /// timeout budget so neither blocks the other or hangs app quit on slow disk I/O.
     private static func flushHistoryThenReply(to sender: NSApplication) async {
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
-                await CodexBarUsageProvider.shutdownPersistentSessions()
-                do {
-                    try await MetricHistoryStore.shared.flush()
-                } catch {
-                    Log.history.error(
-                        "Failed to flush metric history during termination: \(error.localizedDescription, privacy: .private)"
-                    )
-                }
+                async let shutdown: Void = CodexBarUsageProvider.shutdownPersistentSessions()
+                async let flush: Void = {
+                    do {
+                        try await MetricHistoryStore.shared.flush()
+                    } catch {
+                        Log.history.error(
+                            "Failed to flush metric history during termination: \(error.localizedDescription, privacy: .private)"
+                        )
+                    }
+                }()
+                _ = await (shutdown, flush)
             }
             group.addTask {
                 try? await Task.sleep(for: SamplingPolicy.terminationFlushTimeout)

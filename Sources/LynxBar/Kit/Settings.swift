@@ -1,5 +1,60 @@
 import AppKit
+import Combine
 import Foundation
+
+/// `@MainActor` property wrapper that normalizes values before emitting `ObservableObject.objectWillChange`
+/// and the projected publisher, preventing re-entrant `didSet` double-emissions and duplicate writes.
+@MainActor
+@propertyWrapper
+final class NormalizedPublished<Value: Equatable> {
+    private var storage: Value
+    private let normalize: (Value) -> Value
+    private let subject: CurrentValueSubject<Value, Never>
+    var onCommit: ((Value) -> Void)?
+
+    /// Initializes the wrapper with a normalized starting value and normalization closure.
+    init(wrappedValue: Value, normalize: @escaping (Value) -> Value) {
+        let normalized = normalize(wrappedValue)
+        self.storage = normalized
+        self.normalize = normalize
+        self.subject = CurrentValueSubject<Value, Never>(normalized)
+    }
+
+    /// Fallback access when not hosted in an `ObservableObject` enclosing instance.
+    var wrappedValue: Value {
+        get { storage }
+        set {
+            let normalized = normalize(newValue)
+            subject.send(normalized)
+            storage = normalized
+            onCommit?(normalized)
+        }
+    }
+
+    /// Combine publisher emitting the current normalized value and subsequent normalized updates.
+    var projectedValue: AnyPublisher<Value, Never> {
+        subject.eraseToAnyPublisher()
+    }
+
+    /// Normalizes incoming values before publishing `objectWillChange` or mutating backing storage.
+    static subscript<EnclosingSelf: ObservableObject>(
+        _enclosingInstance instance: EnclosingSelf,
+        wrapped wrappedKeyPath: ReferenceWritableKeyPath<EnclosingSelf, Value>,
+        storage storageKeyPath: ReferenceWritableKeyPath<EnclosingSelf, NormalizedPublished<Value>>
+    ) -> Value where EnclosingSelf.ObjectWillChangePublisher == ObservableObjectPublisher {
+        get {
+            instance[keyPath: storageKeyPath].storage
+        }
+        set {
+            let wrapper = instance[keyPath: storageKeyPath]
+            let normalized = wrapper.normalize(newValue)
+            instance.objectWillChange.send()
+            wrapper.subject.send(normalized)
+            wrapper.storage = normalized
+            wrapper.onCommit?(normalized)
+        }
+    }
+}
 
 enum DiskCapacityCadence: TimeInterval, CaseIterable, Identifiable, Sendable {
     case tenMinutes = 600
@@ -68,6 +123,27 @@ final class Settings: ObservableObject {
     /// 可选的刷新间隔（秒）。
     static let intervals: [TimeInterval] = [1, 2, 5, 10]
 
+    /// Valid bounds for `processTopN`, matching the `SettingsView` Stepper range.
+    static let processTopNRange = 5...20
+
+    private static let xctestSuiteName = "com.swnb.LynxBar.xctest.\(ProcessInfo.processInfo.processIdentifier)"
+    private static let xctestDefaultStore: UserDefaults = {
+        let suite = UserDefaults(suiteName: xctestSuiteName) ?? UserDefaults()
+        suite.removePersistentDomain(forName: xctestSuiteName)
+        return suite
+    }()
+
+    /// Returns an isolated per-process `UserDefaults` suite when running under XCTest (cleared once
+    /// on creation) and `.standard` in production so hosted tests never mutate live user preferences.
+    static func makeDefaultStore() -> UserDefaults {
+        AppDelegate.isRunningUnderXCTest ? xctestDefaultStore : .standard
+    }
+
+    /// Clamps a persisted or caller-supplied `processTopN` count into `5...20`.
+    static func validatedProcessTopN(_ rawValue: Int) -> Int {
+        min(processTopNRange.upperBound, max(processTopNRange.lowerBound, rawValue))
+    }
+
     private enum Key {
         static let updateInterval = "updateInterval"
         static let cpuEnabled = "module.cpu.enabled"
@@ -104,15 +180,14 @@ final class Settings: ObservableObject {
         case fromAggregate(Bool)
     }
 
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
     private var applyingAIUsageSyncTarget: AIUsageSyncTarget?
     private var isFlushingAIUsageSync = false
     private var isAggregateSyncHalted = false
     private var pendingAIUsageSync: AIUsageSyncSource?
 
-    @Published var updateInterval: TimeInterval {
-        didSet { defaults.set(updateInterval, forKey: Key.updateInterval) }
-    }
+    /// Live sampling cadence in seconds, validated against `SamplingPolicy.liveInterval` on load and write.
+    @NormalizedPublished var updateInterval: TimeInterval
 
     @Published var cpuEnabled: Bool {
         didSet { defaults.set(cpuEnabled, forKey: Key.cpuEnabled) }
@@ -152,9 +227,8 @@ final class Settings: ObservableObject {
         didSet { defaults.set(launchAtLogin, forKey: Key.launchAtLogin) }
     }
 
-    @Published var processTopN: Int {
-        didSet { defaults.set(processTopN, forKey: Key.processTopN) }
-    }
+    /// Number of process rows collected per ranking, clamped to `5...20` on load and write.
+    @NormalizedPublished var processTopN: Int
 
     @Published var diskCapacityCadence: DiskCapacityCadence {
         didSet {
@@ -173,13 +247,7 @@ final class Settings: ObservableObject {
 
     /// 最多三个有序、不重复的指标槽；默认 CPU、Disk、Network。发布消费者必须
     /// 使用 publisher 提供的新值，不能在 willSet 期间重读该属性。
-    @Published var menuBarSlots: [MenuBarStatusSlot] {
-        didSet {
-            let validated = MenuBarStatusSlot.validated(menuBarSlots.map(\.rawValue))
-            if validated != menuBarSlots { menuBarSlots = validated }
-            defaults.set(validated.map(\.rawValue), forKey: Key.menuBarSlots)
-        }
-    }
+    @NormalizedPublished var menuBarSlots: [MenuBarStatusSlot]
 
     /// 标准 BLE 电量发现的用户 opt-in，默认 false。该值不是扫描许可：只有
     /// accessoryPower demand 存活时才允许创建 central，关闭后必须停止并断开。
@@ -240,11 +308,14 @@ final class Settings: ObservableObject {
         didSet { defaults.set(aiUsageSectionVisible, forKey: Key.aiUsageSectionVisible) }
     }
 
-    /// 允许测试使用隔离的 UserDefaults suite；生产单例仍使用 standard。
-    init(defaults: UserDefaults = .standard) {
+    /// 允许测试使用隔离的 UserDefaults suite；XCTest 宿主默认隔离，生产单例使用 standard。
+    init(defaults: UserDefaults = Settings.makeDefaultStore()) {
         self.defaults = defaults
         self.menuBarDisplayMode = .validated(defaults.string(forKey: Key.menuBarDisplayMode))
-        self.menuBarSlots = MenuBarStatusSlot.validated(defaults.stringArray(forKey: Key.menuBarSlots))
+        let initialSlots = MenuBarStatusSlot.validated(defaults.stringArray(forKey: Key.menuBarSlots))
+        self._menuBarSlots = NormalizedPublished(wrappedValue: initialSlots) {
+            MenuBarStatusSlot.validated($0.map(\.rawValue))
+        }
         self.standardBLEBatteryEnabled = defaults.bool(forKey: Key.standardBLEBatteryEnabled)
         let storedLegacyAIUsage = defaults.object(forKey: Key.aiUsageEnabled) as? Bool
         let storedClaude = defaults.object(forKey: Key.claudeUsageEnabled) as? Bool
@@ -280,7 +351,12 @@ final class Settings: ObservableObject {
         self.aiUsageEnabled = resolvedAnyAIUsage
         self.aiQuotaDisplayStyle = .validated(defaults.string(forKey: Key.aiQuotaDisplayStyle))
         self.aiUsageSectionVisible = (defaults.object(forKey: Key.aiUsageSectionVisible) as? Bool) ?? true
-        self.updateInterval = (defaults.object(forKey: Key.updateInterval) as? Double) ?? 2.0
+        let initialInterval = SamplingPolicy.liveInterval(
+            (defaults.object(forKey: Key.updateInterval) as? Double) ?? 2.0
+        )
+        self._updateInterval = NormalizedPublished(wrappedValue: initialInterval) {
+            SamplingPolicy.liveInterval($0)
+        }
         self.cpuEnabled = (defaults.object(forKey: Key.cpuEnabled) as? Bool) ?? true
         self.memoryEnabled = (defaults.object(forKey: Key.memoryEnabled) as? Bool) ?? true
         self.diskEnabled = (defaults.object(forKey: Key.diskEnabled) as? Bool) ?? true
@@ -290,10 +366,19 @@ final class Settings: ObservableObject {
         self.showPublicIP = (defaults.object(forKey: Key.showPublicIP) as? Bool) ?? false
         self.appearanceMode = .validated(defaults.string(forKey: Key.appearanceMode))
         self.launchAtLogin = (defaults.object(forKey: Key.launchAtLogin) as? Bool) ?? false
-        self.processTopN = (defaults.object(forKey: Key.processTopN) as? Int) ?? 10
+        let initialTopN = Self.validatedProcessTopN(
+            (defaults.object(forKey: Key.processTopN) as? Int) ?? 10
+        )
+        self._processTopN = NormalizedPublished(wrappedValue: initialTopN) {
+            Self.validatedProcessTopN($0)
+        }
         self.diskCapacityCadence = .validated(
             (defaults.object(forKey: Key.diskCapacityCadence) as? NSNumber)?.doubleValue
         )
+
+        self._updateInterval.onCommit = { defaults.set($0, forKey: Key.updateInterval) }
+        self._processTopN.onCommit = { defaults.set($0, forKey: Key.processTopN) }
+        self._menuBarSlots.onCommit = { defaults.set($0.map(\.rawValue), forKey: Key.menuBarSlots) }
     }
 
     /// 修改一个槽时交换重复项，保持用户选择的有序三槽，而不是静默丢弃另一槽。
