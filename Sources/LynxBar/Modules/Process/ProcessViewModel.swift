@@ -113,7 +113,7 @@ final class ProcessViewModel: ObservableObject, DemandDrivenModule {
                 guard let self else { return }
                 let previous = self.cpuTimes
                 let topN = self.settings.processTopN
-                let cores = max(1, ProcessViewModel.logicalCores)
+                let cores = ProcessProvider.logicalCores
 
                 let result = await self.sampler(previous)
                 self.cpuTimes = result.cpuTimes
@@ -132,14 +132,13 @@ final class ProcessViewModel: ObservableObject, DemandDrivenModule {
                 // DisplayProcess 自带 identity，ApplicationProcessIconView
                 // 惰性查 iconCache，这里不需要预取。
                 let displays = result.raw.map { raw -> DisplayProcess in
-                    let usage = ProcessProvider.cpuUsage(
-                        current: raw.cpuTimeNs,
-                        previous: raw.prevCpuTimeNs,
+                    let usage = ProcessProvider.resolvedCPUUsage(
+                        for: raw,
                         elapsed: elapsed,
                         cores: cores
                     )
                     return DisplayProcess(
-                        pid: raw.identity.pid,
+                        pid: raw.pid,
                         name: raw.name,
                         cpuUsage: usage,
                         memoryBytes: raw.memoryBytes,
@@ -149,18 +148,21 @@ final class ProcessViewModel: ObservableObject, DemandDrivenModule {
                 // 用本轮全部存活 identity 驱逐缓存里已经消失的进程（名字与
                 // 图标各自的缓存）；传入完整存活集合（而不是 Top N）是为了
                 // 不让暂时跌出榜单、但仍存活的进程白白丢失已缓存的名字/图标。
-                let liveIdentities = Set(result.raw.map(\.identity))
+                let liveIdentities = Set(result.raw.compactMap(\.identity))
                 self.nameCache.retain(identities: liveIdentities)
                 self.iconCache.retain(identities: liveIdentities)
                 let cpuRanking = Array(ProcessRowFormatter.sortedByCPU(displays).prefix(topN))
                 let memoryRanking = Array(displays.sorted { $0.memoryBytes > $1.memoryBytes }.prefix(topN))
                 let observedPIDs = Set((cpuRanking + memoryRanking).map(\.pid))
-                let actionIdentities = Dictionary(uniqueKeysWithValues: result.raw.compactMap { raw in
-                    raw.actionIdentity.map { (raw.identity.pid, $0) }
-                })
+                let actionIdentities = Dictionary(
+                    result.raw.compactMap { raw in
+                        raw.actionIdentity.map { (raw.pid, $0) }
+                    },
+                    uniquingKeysWith: { _, latest in latest }
+                )
                 // AppKit 身份只对两个 Top N 的并集解析一次，沿用显示名/图标缓存。
                 var targets: [Int32: ProcessActionTarget] = [:]
-                for pid in observedPIDs {
+                for pid in observedPIDs where pid > 0 {
                     if let identity = actionIdentities[pid], let app = self.applicationResolver(pid) {
                         targets[pid] = ProcessActionTarget(process: identity, application: app)
                     }
@@ -193,7 +195,7 @@ final class ProcessViewModel: ObservableObject, DemandDrivenModule {
                 self.byMemory = resolveTopN(memoryRanking)
 
                 do {
-                    try await self.sleeper(self.settings.updateInterval)
+                    try await self.sleeper(SamplingPolicy.liveInterval(self.settings.updateInterval))
                 } catch {
                     return
                 }
@@ -204,13 +206,6 @@ final class ProcessViewModel: ObservableObject, DemandDrivenModule {
     func stopSampling() {
         task?.cancel()
         task = nil
-    }
-
-    private static var logicalCores: Int {
-        var num: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        sysctlbyname("hw.logicalcpu", &num, &size, nil, 0)
-        return max(1, Int(num))
     }
 }
 

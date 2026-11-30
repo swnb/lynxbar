@@ -143,6 +143,7 @@ final class ProcessIconCache {
     /// Top N 上调用：一次本地 `proc_pidinfo` 远比跨进程的 LaunchServices
     /// 查询便宜，成本可以忽略。
     private nonisolated static func systemIdentity(_ pid: Int32) -> ProcessProvider.ProcessIdentity? {
+        guard pid > 0 else { return nil }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) > 0,

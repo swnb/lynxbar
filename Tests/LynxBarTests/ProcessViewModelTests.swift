@@ -276,6 +276,66 @@ final class ProcessViewModelTests: XCTestCase {
         )
     }
 
+    /// 混合采样回归锁：来自 `/bin/ps` 的系统进程（无 `identity` / `actionIdentity`）与
+    /// 短生命周期进程（无 `prevCpuTimeNs` 基线）应在首帧即进入 CPU 排行，且对 PID 0
+    /// 不得触发 AppKit `applicationResolver` 或生成可执行动作目标。
+    func testInstantCPUUsageRanksShortLivedAndSystemProcessesOnFirstFrame() async throws {
+        let suiteName = "LynxBarTests.ProcessHybridFirstFrame.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = Settings(defaults: defaults)
+        settings.updateInterval = 1
+        settings.processTopN = 5
+
+        let shortLivedIdentity = ProcessProvider.ProcessIdentity(pid: 9100, startTime: 1_785_123_456)
+        let raws: [ProcessProvider.RawProcess] = [
+            ProcessProvider.RawProcess(
+                pid: 0,
+                identity: nil,
+                name: "kernel_task",
+                cpuTimeNs: 0,
+                prevCpuTimeNs: nil,
+                memoryBytes: 64 * 1_024 * 1_024,
+                actionIdentity: nil,
+                instantCPUUsage: 0.42
+            ),
+            ProcessProvider.RawProcess(
+                identity: shortLivedIdentity,
+                name: "swift-frontend",
+                cpuTimeNs: 0,
+                prevCpuTimeNs: nil,
+                memoryBytes: 256 * 1_024 * 1_024,
+                actionIdentity: nil,
+                instantCPUUsage: 0.28
+            ),
+        ]
+
+        var resolvedAppPIDs: [Int32] = []
+        let viewModel = ProcessViewModel(
+            settings: settings,
+            sampler: { _ in (raw: raws, cpuTimes: [:]) },
+            sleeper: { _ in throw ProcessRestartProbeStop.finished },
+            applicationResolver: { pid in
+                resolvedAppPIDs.append(pid)
+                return nil
+            }
+        )
+
+        viewModel.startSampling()
+        let published = await eventuallyOnMainActor {
+            viewModel.byCpu.count == 2
+        }
+        viewModel.stopSampling()
+
+        XCTAssertTrue(published)
+        XCTAssertEqual(viewModel.byCpu.map(\.pid), [0, 9100])
+        XCTAssertEqual(try XCTUnwrap(viewModel.byCpu[0].cpuUsage), 0.42, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(viewModel.byCpu[1].cpuUsage), 0.28, accuracy: 0.0001)
+        XCTAssertNil(viewModel.byCpu[0].identity)
+        XCTAssertNil(viewModel.byCpu[0].actionTarget)
+        XCTAssertFalse(resolvedAppPIDs.contains(0), "PID 0 must never be queried through NSRunningApplication")
+    }
+
     /// `predicate` 是 `async`（而不是 `NetworkProcessProviderTests.swift`
     /// 里那个同步版本），因为这里有的调用点需要 `await probe.xxx()` 才能
     /// 拿到判断依据（见 `testRestartAfterShortGapStillProducesRealFirstFrameRate`
