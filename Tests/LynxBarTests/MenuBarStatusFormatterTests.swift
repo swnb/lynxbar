@@ -214,6 +214,86 @@ final class MenuBarStatusFormatterTests: XCTestCase {
         XCTAssertTrue(presentation.segments[2].text.contains("%"))
     }
 
+    func testBatteryChargingShowsMonochromeBoltAndBilingualAccessibility() {
+        let chargingSnapshot = MenuBarStatusSnapshot(
+            health: .healthy,
+            readings: [
+                .internalBattery: .battery(0.78, chargeState: .charging, observedAt: now),
+                .accessoryBattery: .battery(0.65, chargeState: .charging, observedAt: now),
+            ]
+        )
+
+        let english = MenuBarStatusFormatter.format(
+            mode: .compact,
+            slots: [.internalBattery, .accessoryBattery],
+            snapshot: chargingSnapshot,
+            locale: Locale(identifier: "en_US"),
+            now: now
+        )
+        let chinese = MenuBarStatusFormatter.format(
+            mode: .compact,
+            slots: [.internalBattery, .accessoryBattery],
+            snapshot: chargingSnapshot,
+            locale: Locale(identifier: "zh_Hans_CN"),
+            now: now
+        )
+
+        XCTAssertEqual(
+            english.segments.map(\.text),
+            ["BAT \(MenuBarStatusFormatter.chargingSymbol)78%", "ACC \(MenuBarStatusFormatter.chargingSymbol)65%"]
+        )
+        XCTAssertTrue(english.accessibilityLabel.contains("Internal battery 78 percent, charging"))
+        XCTAssertTrue(english.accessibilityLabel.contains("Accessory battery 65 percent, charging"))
+        XCTAssertTrue(chinese.accessibilityLabel.contains("内置电池 78 百分比，充电中"))
+        XCTAssertTrue(chinese.accessibilityLabel.contains("外设电量 65 百分比，充电中"))
+    }
+
+    func testNonChargingBatteryStatesOmitBoltAndExposeLocalizedState() {
+        let cases: [(BatteryChargeState, Double, String, String, String)] = [
+            (.charged, 1.0, "BAT 100%", "charged", "已充满"),
+            (.notCharging, 0.8, "BAT 80%", "not charging", "未充电"),
+            (.discharging, 0.64, "BAT 64%", "discharging", "使用电池"),
+        ]
+
+        for (state, level, expectedText, expectedEN, expectedZH) in cases {
+            let snapshot = MenuBarStatusSnapshot(
+                health: .healthy,
+                readings: [.internalBattery: .battery(level, chargeState: state, observedAt: now)]
+            )
+            let en = MenuBarStatusFormatter.format(
+                mode: .focus,
+                slots: [.internalBattery],
+                snapshot: snapshot,
+                locale: Locale(identifier: "en_US"),
+                now: now
+            )
+            let zh = MenuBarStatusFormatter.format(
+                mode: .focus,
+                slots: [.internalBattery],
+                snapshot: snapshot,
+                locale: Locale(identifier: "zh_Hans_CN"),
+                now: now
+            )
+            XCTAssertEqual(en.segments.first?.text, expectedText)
+            XCTAssertFalse(en.title.contains(MenuBarStatusFormatter.chargingSymbol))
+            XCTAssertTrue(en.accessibilityLabel.contains(expectedEN))
+            XCTAssertTrue(zh.accessibilityLabel.contains(expectedZH))
+        }
+
+        let missingLevel = MenuBarStatusFormatter.format(
+            mode: .focus,
+            slots: [.internalBattery],
+            snapshot: MenuBarStatusSnapshot(
+                health: .healthy,
+                readings: [.internalBattery: .battery(nil, chargeState: .charging, observedAt: now)]
+            ),
+            locale: Locale(identifier: "en_US"),
+            now: now
+        )
+        XCTAssertEqual(missingLevel.segments.first?.text, "BAT —")
+        XCTAssertFalse(missingLevel.title.contains(MenuBarStatusFormatter.chargingSymbol))
+    }
+
     private func fullSnapshot() -> MenuBarStatusSnapshot {
         MenuBarStatusSnapshot(
             health: .healthy,

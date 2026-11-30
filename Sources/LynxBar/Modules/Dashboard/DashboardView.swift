@@ -149,7 +149,8 @@ struct DashboardView: View {
 
             BottomNavigation(
                 selection: $selection,
-                sections: visibleSections
+                sections: visibleSections,
+                isBatteryCharging: isBatteryChargingLive
             )
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selection)
@@ -168,6 +169,13 @@ struct DashboardView: View {
             memoryPressure: memory.pressure,
             swapUsedBytes: memory.snapshot.swapUsed
         )
+    }
+
+    /// Returns `true` only when battery sampling is actively running and reports an available charging internal battery.
+    private var isBatteryChargingLive: Bool {
+        battery.isSampling
+            && battery.snapshot.availability == .available
+            && battery.snapshot.chargeState == .charging
     }
 
     /// Returns the ordered list of destinations currently enabled for the bottom navigation bar.
@@ -323,6 +331,7 @@ struct DashboardHeader: View {
 private struct BottomNavigation: View {
     @Binding var selection: DashboardSection
     let sections: [DashboardSection]
+    let isBatteryCharging: Bool
     @Namespace private var tabNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -332,6 +341,7 @@ private struct BottomNavigation: View {
                 BottomDestinationButton(
                     section: section,
                     isSelected: selection == section,
+                    isBatteryCharging: isBatteryCharging,
                     namespace: tabNamespace,
                     action: {
                         if reduceMotion {
@@ -359,16 +369,39 @@ private struct BottomNavigation: View {
 private struct BottomDestinationButton: View {
     let section: DashboardSection
     let isSelected: Bool
+    let isBatteryCharging: Bool
     let namespace: Namespace.ID
     let action: () -> Void
     @FocusState private var isFocused: Bool
     @State private var isHovered = false
 
+    /// Returns the active SF Symbol for this tab, switching the Battery tab to `"battery.100percent.bolt"` during live charging.
+    private var iconName: String {
+        if section == .battery, isBatteryCharging {
+            return "battery.100percent.bolt"
+        }
+        return section.systemName
+    }
+
+    /// Returns the localized VoiceOver label, appending charging status for the Battery tab when live charging is active.
+    private var tabAccessibilityLabel: String {
+        let base = NSLocalizedString(section.accessibilityTitle, comment: "")
+        if section == .battery, isBatteryCharging {
+            return "\(base), \(NSLocalizedString("Charging", comment: ""))"
+        }
+        return base
+    }
+
     var body: some View {
         Button(action: action) {
             VStack(spacing: 4) {
-                Image(systemName: section.systemName)
+                Image(systemName: iconName)
                     .font(Theme.Font.body.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(
+                        !isSelected && section == .battery && isBatteryCharging
+                            ? Theme.health
+                            : (isSelected ? Theme.selection : (isHovered ? Theme.ink : Theme.secondaryInk))
+                    )
                     .frame(height: 18)
                 Text(LocalizedStringKey(section.rawValue))
                     .font(Theme.Font.micro.weight(isSelected ? .semibold : .medium))
@@ -410,7 +443,7 @@ private struct BottomDestinationButton: View {
         .buttonStyle(.plain)
         .focused($isFocused)
         .onHover { isHovered = $0 }
-        .accessibilityLabel(NSLocalizedString(section.accessibilityTitle, comment: ""))
+        .accessibilityLabel(tabAccessibilityLabel)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

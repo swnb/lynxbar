@@ -85,23 +85,24 @@ struct AccessoryPowerSnapshot: Equatable, Sendable {
     /// 最近来源事件或记录时刻，不用于替任何独立 part 续期。
     var observedAt: Date?
 
-    /// 选择排序后首个 available 设备，读数与 observedAt 必须来自同一 part。
-    var preferredMenuBarLevel: Double? {
+    /// 选择排序后首个 available 设备的首选电量分部（优先 `.main`），确保电量、充电状态与观察时间来自同一 part。
+    var preferredMenuBarPart: AccessoryBatteryPart? {
         records.lazy
             .filter { $0.availability == .available }
             .compactMap { record in
-                record.part(.main)?.level ?? record.parts.first?.level
+                record.part(.main) ?? record.parts.first
             }
             .first
     }
 
+    /// 返回排序后首个 available 设备的首选电量比例，读数与 `preferredMenuBarObservedAt` 来自同一 part。
+    var preferredMenuBarLevel: Double? {
+        preferredMenuBarPart?.level
+    }
+
+    /// 返回排序后首个 available 设备的首选电量观察时间，与 `preferredMenuBarLevel` 来自同一 part。
     var preferredMenuBarObservedAt: Date? {
-        records.lazy
-            .filter { $0.availability == .available }
-            .compactMap { record in
-                record.part(.main)?.observedAt ?? record.parts.first?.observedAt
-            }
-            .first
+        preferredMenuBarPart?.observedAt
     }
 }
 

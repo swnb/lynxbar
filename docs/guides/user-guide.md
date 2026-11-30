@@ -30,8 +30,8 @@ Choose one of three **Display mode** (`显示模式`) options:
 | `NET` | Network ↓/↑ | 网络 ↓/↑ | Primary interface download/upload throughput |
 | `GPU` | GPU | GPU | GPU utilization on supported hardware |
 | `TMP` | System thermal state | 系统热状态 | Public `ProcessInfo.thermalState` status |
-| `BAT` | Internal battery | 内置电池 | MacBook battery percentage |
-| `ACC` | Accessory battery | 外设电量 | `GameController` & opt-in BLE accessories |
+| `BAT` | Internal battery | 内置电池 | MacBook battery percentage with `⚡︎` charging indicator (`BAT ⚡︎78%`) and charge state in tooltip/VoiceOver |
+| `ACC` | Accessory battery | 外设电量 | `GameController` & opt-in BLE accessories with `⚡︎` charging indicator when charging |
 | `AI` | AI Quota | AI 额度 | Most-constrained active AI quota (`AI 78%`), or `AI —` when off/unavailable/stale (`15m` TTL) |
 
 ---

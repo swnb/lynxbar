@@ -35,6 +35,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
     let primaryValue: Double?
     let secondaryValue: Double?
     let stateValue: String?
+    let chargeState: BatteryChargeState?
     let resetsAt: Date?
     let displayStyle: AIQuotaDisplayStyle?
     let aiQuotaEntries: [MenuBarAIQuotaEntry]
@@ -54,12 +55,37 @@ struct MenuBarMetricReading: Equatable, Sendable {
             primaryValue: primaryValue,
             secondaryValue: secondaryValue,
             stateValue: nil,
+            chargeState: nil,
             resetsAt: nil,
             displayStyle: nil,
             aiQuotaEntries: [],
             observedAt: observedAt,
             staleAfter: staleAfter,
             availability: primaryValue?.isFinite == true
+                ? .available
+                : .unavailable,
+            observationActive: false
+        )
+    }
+
+    /// Creates a battery menu bar reading pairing charge level (`0...1`) with its observed `BatteryChargeState`.
+    static func battery(
+        _ level: Double?,
+        chargeState: BatteryChargeState = .unknown,
+        observedAt: Date,
+        staleAfter: TimeInterval = 15
+    ) -> Self {
+        MenuBarMetricReading(
+            primaryValue: level,
+            secondaryValue: nil,
+            stateValue: nil,
+            chargeState: chargeState,
+            resetsAt: nil,
+            displayStyle: nil,
+            aiQuotaEntries: [],
+            observedAt: observedAt,
+            staleAfter: staleAfter,
+            availability: level?.isFinite == true
                 ? .available
                 : .unavailable,
             observationActive: false
@@ -76,6 +102,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
             primaryValue: nil,
             secondaryValue: nil,
             stateValue: stateValue,
+            chargeState: nil,
             resetsAt: nil,
             displayStyle: nil,
             aiQuotaEntries: [],
@@ -92,6 +119,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
             primaryValue: nil,
             secondaryValue: nil,
             stateValue: stateValue,
+            chargeState: nil,
             resetsAt: nil,
             displayStyle: nil,
             aiQuotaEntries: [],
@@ -125,6 +153,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
             primaryValue: validUsedRatio,
             secondaryValue: nil,
             stateValue: nil,
+            chargeState: nil,
             resetsAt: resetsAt,
             displayStyle: displayStyle,
             aiQuotaEntries: [entry],
@@ -156,6 +185,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
             primaryValue: mostConstrained.usedRatio,
             secondaryValue: nil,
             stateValue: nil,
+            chargeState: nil,
             resetsAt: mostConstrained.resetsAt,
             displayStyle: displayStyle,
             aiQuotaEntries: ordered,
@@ -171,6 +201,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
         primaryValue: nil,
         secondaryValue: nil,
         stateValue: nil,
+        chargeState: nil,
         resetsAt: nil,
         displayStyle: nil,
         aiQuotaEntries: [],
@@ -231,6 +262,9 @@ struct MenuBarStatusPresentation: Equatable, Sendable {
 
 /// Formats `MenuBarStatusSnapshot` values into compact menu bar strings and localized VoiceOver labels.
 enum MenuBarStatusFormatter {
+    /// Monochrome text-presentation lightning glyph (`U+26A1` + `U+FE0E`) indicating active battery charging.
+    static let chargingSymbol = "\u{26A1}\u{FE0E}"
+
     /// Builds the complete `MenuBarStatusPresentation` for the requested display mode, slots, and locale.
     static func format(
         mode: MenuBarDisplayMode,
@@ -346,10 +380,22 @@ enum MenuBarStatusFormatter {
         let valueText: String
         let accessibilityValue: String
         switch slot {
-        case .cpu, .memory, .gpu, .internalBattery, .accessoryBattery:
+        case .cpu, .memory, .gpu:
             let percent = boundedPercent(reading.primaryValue)
             valueText = "\(percent)%"
             accessibilityValue = "\(percent) \(localizedPercent(locale))"
+        case .internalBattery, .accessoryBattery:
+            let percent = boundedPercent(reading.primaryValue)
+            let isCharging = reading.chargeState == .charging
+            valueText = isCharging ? "\(Self.chargingSymbol)\(percent)%" : "\(percent)%"
+            let baseAccessibility = "\(percent) \(localizedPercent(locale))"
+            if let chargeLabel = localizedBatteryChargeState(reading.chargeState, locale: locale) {
+                accessibilityValue = isChinese(locale)
+                    ? "\(baseAccessibility)，\(chargeLabel)"
+                    : "\(baseAccessibility), \(chargeLabel)"
+            } else {
+                accessibilityValue = baseAccessibility
+            }
         case .disk:
             let percent = boundedPercent(reading.primaryValue)
             valueText = "\(percent)%"
@@ -530,6 +576,22 @@ enum MenuBarStatusFormatter {
     /// Returns the localized `"percent"` unit word for `locale`.
     private static func localizedPercent(_ locale: Locale) -> String {
         isChinese(locale) ? "百分比" : "percent"
+    }
+
+    /// Maps an observed `BatteryChargeState` to localized English or Chinese wording for VoiceOver and tooltips.
+    private static func localizedBatteryChargeState(
+        _ state: BatteryChargeState?,
+        locale: Locale
+    ) -> String? {
+        guard let state else { return nil }
+        let chinese = isChinese(locale)
+        switch state {
+        case .charging: return chinese ? "充电中" : "charging"
+        case .charged: return chinese ? "已充满" : "charged"
+        case .discharging: return chinese ? "使用电池" : "discharging"
+        case .notCharging: return chinese ? "未充电" : "not charging"
+        case .unknown: return nil
+        }
     }
 
     /// Returns the localized `"download"` word for `locale`.

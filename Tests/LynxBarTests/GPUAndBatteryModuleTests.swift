@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import LynxBar
 
@@ -59,6 +60,75 @@ final class GPUAndBatteryModuleTests: XCTestCase {
         XCTAssertTrue(DashboardSection.allCases.contains(.battery))
         XCTAssertFalse(DashboardSection.gpu.systemName.isEmpty)
         XCTAssertFalse(DashboardSection.battery.systemName.isEmpty)
+    }
+
+    func testBatterySymbolResolverReturnsValidMacOSSFSymbolsForAllStates() {
+        let states: [BatteryChargeState] = [.charging, .charged, .discharging, .notCharging, .unknown]
+        let levels: [Double?] = [nil, 0, 0.1, 0.25, 0.5, 0.75, 1.0]
+
+        for state in states {
+            for level in levels {
+                let snapshot = BatterySnapshot(
+                    availability: level == nil ? .noInternalBattery : .available,
+                    level: level,
+                    chargeState: state,
+                    powerSource: state == .discharging ? .battery : .ac
+                )
+                let symbol = BatterySymbolResolver.batterySymbolName(for: snapshot)
+                XCTAssertNotNil(
+                    NSImage(systemSymbolName: symbol, accessibilityDescription: nil),
+                    "SF Symbol \(symbol) must exist on macOS for state=\(state), level=\(String(describing: level))"
+                )
+                if state == .charging {
+                    XCTAssertEqual(symbol, "battery.100percent.bolt")
+                }
+            }
+
+            if let badge = BatterySymbolResolver.chargeBadgeSymbolName(for: state) {
+                XCTAssertNotNil(
+                    NSImage(systemSymbolName: badge, accessibilityDescription: nil),
+                    "Badge SF Symbol \(badge) must exist on macOS"
+                )
+            }
+        }
+
+        for source in [BatteryPowerSource.ac, .battery, .unknown] {
+            for state in states {
+                let icon = BatterySymbolResolver.powerSourceSymbolName(for: source, chargeState: state)
+                XCTAssertNotNil(
+                    NSImage(systemSymbolName: icon, accessibilityDescription: nil),
+                    "Power source SF Symbol \(icon) must exist on macOS"
+                )
+            }
+        }
+    }
+
+    func testBatteryViewModelTracksActiveSamplingState() async {
+        let settings = isolatedSettings()
+        let viewModel = BatteryViewModel(
+            settings: settings,
+            sampler: {
+                BatterySnapshot(
+                    availability: .available,
+                    level: 0.72,
+                    chargeState: .charging,
+                    powerSource: .ac
+                )
+            },
+            sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
+        )
+
+        XCTAssertFalse(viewModel.isSampling)
+        viewModel.startSampling()
+        XCTAssertTrue(viewModel.isSampling)
+        for _ in 0..<200 where viewModel.lastNumericSampleAt == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(viewModel.snapshot.chargeState, .charging)
+
+        viewModel.stopSampling()
+        XCTAssertFalse(viewModel.isSampling)
+        XCTAssertEqual(viewModel.snapshot.chargeState, .charging)
     }
 
     func testLiveProvidersReturnInternallyConsistentSnapshots() {

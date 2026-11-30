@@ -1,5 +1,51 @@
 import SwiftUI
 
+/// Resolves valid macOS 14+ SF Symbol names for battery charge level, charge state, and power source.
+enum BatterySymbolResolver {
+    /// Returns a valid SF Symbol representing the battery icon for `snapshot`.
+    /// Uses `"battery.100percent.bolt"` while charging because `"battery.75percent.bolt"` does not exist in SF Symbols.
+    static func batterySymbolName(for snapshot: BatterySnapshot) -> String {
+        if snapshot.chargeState == .charging {
+            return "battery.100percent.bolt"
+        }
+        guard let level = snapshot.level, level.isFinite else {
+            return "battery.75percent"
+        }
+        switch level {
+        case ..<0.125: return "battery.0percent"
+        case ..<0.375: return "battery.25percent"
+        case ..<0.625: return "battery.50percent"
+        case ..<0.875: return "battery.75percent"
+        default: return "battery.100percent"
+        }
+    }
+
+    /// Returns a valid SF Symbol representing the active `powerSource` and `chargeState`.
+    static func powerSourceSymbolName(
+        for powerSource: BatteryPowerSource,
+        chargeState: BatteryChargeState
+    ) -> String {
+        switch powerSource {
+        case .ac:
+            return chargeState == .charging ? "bolt.fill" : "powerplug.fill"
+        case .battery:
+            return "battery.75percent"
+        case .unknown:
+            return "questionmark.circle"
+        }
+    }
+
+    /// Returns an optional badge SF Symbol paired with the primary charge state label.
+    static func chargeBadgeSymbolName(for chargeState: BatteryChargeState) -> String? {
+        switch chargeState {
+        case .charging: return "bolt.fill"
+        case .charged: return "checkmark.circle.fill"
+        case .notCharging: return "powerplug.fill"
+        case .discharging, .unknown: return nil
+        }
+    }
+}
+
 struct BatteryPanelView: View {
     @ObservedObject var viewModel: BatteryViewModel
     var accessoryPower: AccessoryPowerViewModel? = nil
@@ -16,15 +62,15 @@ struct BatteryPanelView: View {
                 Spacer()
                 Label(powerSourceLabel, systemImage: powerSourceIcon)
                     .font(Theme.Font.caption.weight(.medium))
-                    .foregroundStyle(Theme.secondaryInk)
+                    .foregroundStyle(powerSourceColor)
             }
             .frame(height: 28)
 
-            V2Card {
+            V2Card(accentTint: viewModel.snapshot.chargeState == .charging ? Theme.health : nil) {
                 VStack(spacing: 10) {
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            HStack(alignment: .center, spacing: 8) {
                                 Text(levelLabel)
                                     .font(
                                         viewModel.snapshot.level == nil
@@ -34,9 +80,7 @@ struct BatteryPanelView: View {
                                     .foregroundStyle(viewModel.snapshot.level == nil
                                         ? Theme.secondaryInk : Theme.battery)
                                     .monospacedDigit()
-                                Text(chargeStateLabel)
-                                    .font(Theme.Font.subheadline.weight(.semibold))
-                                    .foregroundStyle(chargeStateColor)
+                                chargeStateBadge
                             }
                             Text(primaryStatusDetail)
                                 .font(Theme.Font.micro)
@@ -192,6 +236,42 @@ struct BatteryPanelView: View {
         }
     }
 
+    /// Renders a highlighted capsule badge with icon while charging or on external power, falling back to plain state text otherwise.
+    @ViewBuilder
+    private var chargeStateBadge: some View {
+        let state = viewModel.snapshot.chargeState
+        if let badgeSymbol = BatterySymbolResolver.chargeBadgeSymbolName(for: state) {
+            let tint = chargeStateColor
+            HStack(spacing: 4) {
+                Image(systemName: badgeSymbol)
+                    .font(Theme.Font.micro.weight(.semibold))
+                    .accessibilityHidden(true)
+                Text(chargeStateLabel)
+                    .font(Theme.Font.caption.weight(.semibold))
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(state == .charging ? 0.14 : 0.10))
+            .clipShape(Capsule(style: .continuous))
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(tint.opacity(state == .charging ? 0.28 : 0.18), lineWidth: 0.5)
+            }
+            .lineLimit(1)
+        } else {
+            Text(chargeStateLabel)
+                .font(Theme.Font.subheadline.weight(.semibold))
+                .foregroundStyle(chargeStateColor)
+                .lineLimit(1)
+        }
+    }
+
+    /// Returns the semantic color used for the top-right power source indicator.
+    private var powerSourceColor: Color {
+        viewModel.snapshot.chargeState == .charging ? Theme.health : Theme.secondaryInk
+    }
+
     private var powerSourceLabel: String {
         switch viewModel.snapshot.powerSource {
         case .ac: return NSLocalizedString("AC power", comment: "")
@@ -200,17 +280,17 @@ struct BatteryPanelView: View {
         }
     }
 
+    /// Returns a valid SF Symbol name for the current power source and charging status.
     private var powerSourceIcon: String {
-        switch viewModel.snapshot.powerSource {
-        case .ac: return "powerplug"
-        case .battery: return "battery.75percent"
-        case .unknown: return "questionmark.circle"
-        }
+        BatterySymbolResolver.powerSourceSymbolName(
+            for: viewModel.snapshot.powerSource,
+            chargeState: viewModel.snapshot.chargeState
+        )
     }
 
+    /// Returns a valid SF Symbol name representing the internal battery's charge state and level.
     private var batteryIcon: String {
-        viewModel.snapshot.chargeState == .charging
-            ? "battery.75percent.bolt" : "battery.75percent"
+        BatterySymbolResolver.batterySymbolName(for: viewModel.snapshot)
     }
 
     private var timeLabel: String {

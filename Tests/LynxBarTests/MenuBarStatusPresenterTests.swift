@@ -189,19 +189,12 @@ final class MenuBarStatusPresenterTests: XCTestCase {
         presenter.refreshPresentation()
         XCTAssertEqual(presentations.last?.segments.first?.text, "NET —")
 
-        let previousIP = UserDefaults.standard.object(forKey: "network.publicIP.cache")
-        defer {
-            if let previousIP {
-                UserDefaults.standard.set(previousIP, forKey: "network.publicIP.cache")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "network.publicIP.cache")
-            }
-        }
         network.applyPublicIP("203.0.113.1")
         var emissionCount = 0
         let observation = network.$snapshot.dropFirst().sink { _ in emissionCount += 1 }
         network.applyPublicIP("203.0.113.1")
         XCTAssertEqual(emissionCount, 2, "相同 IP 和 cache 标记仍触发两次实际 snapshot 发布")
+        XCTAssertEqual(settings.defaults.string(forKey: "network.publicIP.cache"), "203.0.113.1")
         presenter.refreshPresentation()
         XCTAssertEqual(network.lastNumericSampleAt, sampleAt)
         XCTAssertEqual(presentations.last?.segments.first?.text, "NET —")
@@ -255,7 +248,7 @@ final class MenuBarStatusPresenterTests: XCTestCase {
                 snapshot: MenuBarStatusSnapshot(health: .critical, readings: [
                     .network: .numeric(Double.greatestFiniteMagnitude, secondary: 999e12, observedAt: timestamp),
                     .thermal: .observedState("critical", observationActive: true),
-                    .accessoryBattery: .numeric(1, observedAt: timestamp),
+                    .accessoryBattery: .battery(1, chargeState: .charging, observedAt: timestamp),
                 ]),
                 now: timestamp
             )
@@ -268,6 +261,120 @@ final class MenuBarStatusPresenterTests: XCTestCase {
                 XCTAssertTrue(layout.title.contains("↑"))
             }
         }
+    }
+
+    func testInternalBatteryChargingTransitionsUpdateMenuBarPresentation() {
+        let settings = makeSettings()
+        settings.menuBarDisplayMode = .focus
+        settings.menuBarSlots = [.internalBattery]
+        let clock = Clock()
+        let battery = BatteryViewModel(settings: settings)
+        var presentations: [MenuBarStatusPresentation] = []
+        let presenter = makeRuntimePresenter(settings: settings, battery: battery, clock: clock) {
+            presentations.append($0)
+        }
+        defer { presenter.invalidate() }
+        XCTAssertEqual(presentations.last?.segments.first?.text, "BAT —")
+
+        battery.apply(
+            BatterySnapshot(
+                availability: .available,
+                level: 0.72,
+                chargeState: .charging,
+                powerSource: .ac
+            ),
+            at: clock.time
+        )
+        XCTAssertEqual(
+            presentations.last?.segments.first?.text,
+            "BAT \(MenuBarStatusFormatter.chargingSymbol)72%"
+        )
+        XCTAssertTrue(presentations.last?.accessibilityLabel.contains("charging") == true)
+        let layout = MenuBarStatusRenderer.layout(for: presentations.last!)
+        XCTAssertLessThanOrEqual(layout.width, CGFloat(MenuBarDisplayMode.focus.widthBudget))
+
+        battery.apply(
+            BatterySnapshot(
+                availability: .available,
+                level: 1.0,
+                chargeState: .charged,
+                powerSource: .ac
+            ),
+            at: clock.time
+        )
+        XCTAssertEqual(presentations.last?.segments.first?.text, "BAT 100%")
+        XCTAssertTrue(presentations.last?.accessibilityLabel.contains("charged") == true)
+
+        battery.apply(
+            BatterySnapshot(
+                availability: .available,
+                level: 0.95,
+                chargeState: .discharging,
+                powerSource: .battery
+            ),
+            at: clock.time
+        )
+        XCTAssertEqual(presentations.last?.segments.first?.text, "BAT 95%")
+        XCTAssertTrue(presentations.last?.accessibilityLabel.contains("discharging") == true)
+
+        battery.apply(BatterySnapshot(), at: clock.time)
+        XCTAssertEqual(presentations.last?.segments.first?.text, "BAT —")
+    }
+
+    func testAccessoryBatteryChargingUpdatesMenuBarSlot() async {
+        let settings = makeSettings()
+        settings.menuBarDisplayMode = .focus
+        settings.menuBarSlots = [.accessoryBattery]
+        let clock = Clock()
+        let adapter = StubAccessoryPowerAdapter(source: .gameController)
+        let accessoryPower = AccessoryPowerViewModel(
+            settings: settings,
+            gameControllerAdapter: adapter,
+            standardBLEAdapter: StubAccessoryPowerAdapter(source: .standardBLE),
+            sleeper: { _ in throw CancellationError() }
+        )
+        var presentations: [MenuBarStatusPresentation] = []
+        let presenter = makeRuntimePresenter(
+            settings: settings,
+            accessoryPower: accessoryPower,
+            clock: clock
+        ) {
+            presentations.append($0)
+        }
+        defer {
+            accessoryPower.stopSampling()
+            presenter.invalidate()
+        }
+
+        accessoryPower.startSampling()
+        let observed = Date()
+        clock.time = observed
+        adapter.emit(AccessoryPowerSourceUpdate(
+            source: .gameController,
+            availability: .available,
+            records: [
+                AccessoryPowerRecord(
+                    identity: AccessoryPowerIdentity(source: .gameController, stableIdentifier: "pad-1"),
+                    displayName: "DualSense",
+                    availability: .available,
+                    parts: [
+                        AccessoryBatteryPart(
+                            kind: .main,
+                            level: 0.64,
+                            chargeState: .charging,
+                            observedAt: observed
+                        ),
+                    ],
+                    observedAt: observed,
+                    staleAfter: 60
+                ),
+            ],
+            observedAt: observed
+        ))
+        await waitUntil {
+            presentations.last?.segments.first?.text == "ACC \(MenuBarStatusFormatter.chargingSymbol)64%"
+        }
+        XCTAssertTrue(presentations.last?.accessibilityLabel.contains("charging") == true)
     }
 
     private func waitUntil(_ condition: @MainActor () -> Bool) async {
@@ -296,7 +403,9 @@ final class MenuBarStatusPresenterTests: XCTestCase {
         settings: Settings,
         gpu: GPUViewModel? = nil,
         network: NetworkViewModel? = nil,
+        battery: BatteryViewModel? = nil,
         thermal: ThermalViewModel? = nil,
+        accessoryPower: AccessoryPowerViewModel? = nil,
         clock: Clock,
         render: @escaping (MenuBarStatusPresentation) -> Void
     ) -> MenuBarStatusPresenter {
@@ -309,9 +418,9 @@ final class MenuBarStatusPresenterTests: XCTestCase {
             disk: DiskViewModel(settings: settings, historyStore: store),
             network: network ?? NetworkViewModel(settings: settings, historyStore: store),
             gpu: gpu ?? GPUViewModel(settings: settings),
-            battery: BatteryViewModel(settings: settings),
+            battery: battery ?? BatteryViewModel(settings: settings),
             thermal: thermal ?? ThermalViewModel(settings: settings),
-            accessoryPower: AccessoryPowerViewModel(settings: settings),
+            accessoryPower: accessoryPower ?? AccessoryPowerViewModel(settings: settings),
             demandCoordinator: MonitoringDemandCoordinator(),
             locale: Locale(identifier: "en_US"),
             now: { clock.time },
@@ -325,5 +434,34 @@ final class MenuBarStatusPresenterTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
         return Settings(defaults: defaults)
+    }
+}
+
+@MainActor
+private final class StubAccessoryPowerAdapter: AccessoryPowerAdapter {
+    let source: AccessoryPowerSource
+    private var receive: (@MainActor (AccessoryPowerSourceUpdate) -> Void)?
+
+    /// Creates a deterministic stub adapter bound to `source`.
+    init(source: AccessoryPowerSource) {
+        self.source = source
+    }
+
+    /// Captures the update callback when sampling begins.
+    func start(receive: @escaping @MainActor (AccessoryPowerSourceUpdate) -> Void) {
+        self.receive = receive
+    }
+
+    /// Clears the stored update callback when sampling stops.
+    func stop() {
+        receive = nil
+    }
+
+    /// No-op refresh hook for tests that emit updates directly.
+    func refresh() {}
+
+    /// Delivers a synthetic `AccessoryPowerSourceUpdate` to the active subscriber.
+    func emit(_ update: AccessoryPowerSourceUpdate) {
+        receive?(update)
     }
 }

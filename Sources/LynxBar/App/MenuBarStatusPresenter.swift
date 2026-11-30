@@ -37,7 +37,7 @@ final class MenuBarStatusPresenter {
             mode: settings.menuBarDisplayMode,
             slots: settings.menuBarSlots
         )
-        liveInterval = settings.updateInterval
+        liveInterval = SamplingPolicy.liveInterval(settings.updateInterval)
         diskCadence = settings.diskCapacityCadence.rawValue
 
         settings.$menuBarDisplayMode
@@ -55,7 +55,7 @@ final class MenuBarStatusPresenter {
             .store(in: &cancellables)
         settings.$updateInterval
             .sink { [weak self] interval in
-                self?.liveInterval = interval
+                self?.liveInterval = SamplingPolicy.liveInterval(interval)
                 self?.refreshPresentation()
             }
             .store(in: &cancellables)
@@ -114,11 +114,11 @@ final class MenuBarStatusPresenter {
                         ? nil : thermal.snapshot.publicState.rawValue,
                     observationActive: thermal.isPublicObservationActive
                 )
-                if let level = accessoryPower.snapshot.preferredMenuBarLevel,
-                   let observedAt = accessoryPower.snapshot.preferredMenuBarObservedAt {
-                    readings[.accessoryBattery] = .numeric(
-                        level,
-                        observedAt: observedAt,
+                if let part = accessoryPower.snapshot.preferredMenuBarPart {
+                    readings[.accessoryBattery] = .battery(
+                        part.level,
+                        chargeState: part.chargeState.menuBarChargeState,
+                        observedAt: part.observedAt,
                         staleAfter: StandardBLEBatteryAdapter.refreshInterval * 3
                     )
                 } else {
@@ -183,7 +183,12 @@ final class MenuBarStatusPresenter {
             samples.record(.gpu, value: gpu.snapshot.usage, at: timestamp)
         }
         observe(battery.$lastNumericSampleAt) { timestamp in
-            samples.record(.internalBattery, value: battery.snapshot.level, at: timestamp)
+            samples.record(
+                .internalBattery,
+                value: battery.snapshot.level,
+                chargeState: battery.snapshot.chargeState,
+                at: timestamp
+            )
         }
         observe(network.$lastNumericSampleAt) { timestamp in
             let snapshot = network.snapshot
@@ -246,7 +251,11 @@ final class MenuBarStatusPresenter {
         render(MenuBarStatusFormatter.format(
             mode: configuration.mode,
             slots: configuration.slots,
-            snapshot: snapshotProvider(timestamp, max(5, liveInterval * 3), diskCadence * 3),
+            snapshot: snapshotProvider(
+                timestamp,
+                max(5, SamplingPolicy.liveInterval(liveInterval) * 3),
+                diskCadence * 3
+            ),
             locale: locale,
             now: timestamp
         ))
@@ -361,29 +370,66 @@ private final class AIUsageMenuBarSettingsMirror {
     }
 }
 
+private extension AccessoryChargeState {
+    /// Maps an accessory battery charge state to the menu bar's shared `BatteryChargeState`.
+    var menuBarChargeState: BatteryChargeState {
+        switch self {
+        case .charging: return .charging
+        case .full: return .charged
+        case .discharging: return .discharging
+        case .unknown: return .unknown
+        }
+    }
+}
+
 /// 单独保存“真正数值发布”的证据，避免读取 @Published 写入前的旧 snapshot。
 @MainActor
 private final class MenuBarSampleCache {
     private struct Sample {
         let value: Double?
         let secondary: Double?
+        let chargeState: BatteryChargeState?
         let observedAt: Date
     }
     private var samples: [MenuBarStatusSlot: Sample] = [:]
 
-    /// Stores or clears the latest numeric sample and observation timestamp for `slot`.
-    func record(_ slot: MenuBarStatusSlot, value: Double?, secondary: Double? = nil, at time: Date?) {
+    /// Stores or clears the latest numeric sample, optional battery charge state, and observation timestamp for `slot`.
+    func record(
+        _ slot: MenuBarStatusSlot,
+        value: Double?,
+        secondary: Double? = nil,
+        chargeState: BatteryChargeState? = nil,
+        at time: Date?
+    ) {
         guard let time else {
             samples.removeValue(forKey: slot)
             return
         }
-        samples[slot] = Sample(value: value, secondary: secondary, observedAt: time)
+        samples[slot] = Sample(
+            value: value,
+            secondary: secondary,
+            chargeState: chargeState,
+            observedAt: time
+        )
     }
 
-    /// Converts cached numeric samples into `MenuBarMetricReading` values tagged with `staleAfter`.
+    /// Converts cached numeric and battery samples into `MenuBarMetricReading` values tagged with `staleAfter`.
     func readings(staleAfter: TimeInterval) -> [MenuBarStatusSlot: MenuBarMetricReading] {
         samples.mapValues { sample in
-            .numeric(sample.value, secondary: sample.secondary, observedAt: sample.observedAt, staleAfter: staleAfter)
+            if let chargeState = sample.chargeState {
+                return .battery(
+                    sample.value,
+                    chargeState: chargeState,
+                    observedAt: sample.observedAt,
+                    staleAfter: staleAfter
+                )
+            }
+            return .numeric(
+                sample.value,
+                secondary: sample.secondary,
+                observedAt: sample.observedAt,
+                staleAfter: staleAfter
+            )
         }
     }
 }
