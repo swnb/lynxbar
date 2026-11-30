@@ -27,12 +27,43 @@ enum NetworkChartCoordinates {
     }
 }
 
+/// 双速率吞吐图表的视觉与辅助功能配置，供网络上下行与磁盘读写趋势共用。
+struct DualRateChartStyle: Sendable {
+    let primaryColor: Color
+    let secondaryColor: Color
+    let primaryTooltipIcon: String
+    let secondaryTooltipIcon: String
+    let accessibilityLabelKey: String
+    let accessibilityValueFormatKey: String
+
+    /// 网络吞吐预设：下载为青色实线带面积填充，上传为琥珀色纯实线。
+    static let network = DualRateChartStyle(
+        primaryColor: Theme.networkInput,
+        secondaryColor: Theme.networkOutput,
+        primaryTooltipIcon: "arrow.down",
+        secondaryTooltipIcon: "arrow.up",
+        accessibilityLabelKey: "Network throughput history",
+        accessibilityValueFormatKey: "Download %@, upload %@"
+    )
+
+    /// 磁盘活动预设：读取为青绿色实线带面积填充，写入为琥珀色纯实线。
+    static let disk = DualRateChartStyle(
+        primaryColor: Theme.diskRead,
+        secondaryColor: Theme.diskWrite,
+        primaryTooltipIcon: "arrow.down.circle",
+        secondaryTooltipIcon: "arrow.up.circle",
+        accessibilityLabelKey: "Disk activity history",
+        accessibilityValueFormatKey: "Read %@, write %@"
+    )
+}
+
 struct NetworkPlaybackSelectionOverlay: View {
     let selection: NetworkChartSelection
     let domainEnd: Date
     let plotFrame: CGRect
     let xDomain: ClosedRange<TimeInterval>
     let yDomain: ClosedRange<Double>
+    var style: DualRateChartStyle = .network
 
     var body: some View {
         let relativeX = NetworkChartCoordinates.relativeX(
@@ -58,27 +89,27 @@ struct NetworkPlaybackSelectionOverlay: View {
                 )
                 drawPoint(
                     selection.downloadBytesPerSecond,
-                    color: Theme.networkInput,
+                    color: style.primaryColor,
                     relativeX: relativeX,
                     context: &context
                 )
                 drawPoint(
                     selection.uploadBytesPerSecond,
-                    color: Theme.networkOutput,
+                    color: style.secondaryColor,
                     relativeX: relativeX,
                     context: &context
                 )
             }
             .allowsHitTesting(false)
 
-            NetworkChartTooltip(selection: selection)
-                .frame(width: 138, alignment: .leading)
+            NetworkChartTooltip(selection: selection, style: style)
+                .frame(width: 146, alignment: .leading)
                 .position(
                     x: NetworkChartTooltipLayout.clampedCenterX(
                         pointX: rulePoint.x,
                         plotMinX: plotFrame.minX,
                         plotMaxX: plotFrame.maxX,
-                        tooltipWidth: 138
+                        tooltipWidth: 146
                     ),
                     y: plotFrame.minY + 22
                 )
@@ -157,6 +188,7 @@ enum NetworkChartInspector {
 
 private struct NetworkChartTooltip: View {
     let selection: NetworkChartSelection
+    let style: DualRateChartStyle
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -165,18 +197,18 @@ private struct NetworkChartTooltip: View {
                 .foregroundStyle(Theme.ink)
             HStack(spacing: 7) {
                 tooltipValue(
-                    systemName: "arrow.down",
+                    systemName: style.primaryTooltipIcon,
                     value: selection.downloadBytesPerSecond,
-                    color: Theme.networkInput
+                    color: style.primaryColor
                 )
                 tooltipValue(
-                    systemName: "arrow.up",
+                    systemName: style.secondaryTooltipIcon,
                     value: selection.uploadBytesPerSecond,
-                    color: Theme.networkOutput
+                    color: style.secondaryColor
                 )
             }
         }
-        // tooltip 固定宽 138pt（见下方 .frame），封顶 xxxLarge 避免超大字号下文字换行/溢出。
+        // tooltip 固定宽 146pt（见上方 .frame），封顶 xxxLarge 避免超大字号下文字换行/溢出。
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .padding(.horizontal, 7)
         .padding(.vertical, 5)
@@ -216,6 +248,19 @@ struct NetworkSeriesLegend: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Network direction styles")
         .accessibilityValue("Download uses cyan solid; upload uses yellow solid")
+    }
+}
+
+/// 磁盘读写双线图例，与 `DualRateChartStyle.disk` 共享同一组色彩与辅助功能语义。
+struct DiskActivitySeriesLegend: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            NetworkSeriesLegendItem(label: "Read", color: Theme.diskRead)
+            NetworkSeriesLegendItem(label: "Write", color: Theme.diskWrite)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Disk activity direction styles")
+        .accessibilityValue("Read uses teal solid; write uses amber solid")
     }
 }
 

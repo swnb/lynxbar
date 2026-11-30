@@ -80,6 +80,7 @@ struct NetworkThroughputChart: View {
     let down: MetricHistoryResult
     let up: MetricHistoryResult
     let cadenceHint: TimeInterval
+    let style: DualRateChartStyle
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selection: NetworkChartSelection?
@@ -92,10 +93,12 @@ struct NetworkThroughputChart: View {
     init(
         down: MetricHistoryResult,
         up: MetricHistoryResult,
-        cadenceHint: TimeInterval? = nil
+        cadenceHint: TimeInterval? = nil,
+        style: DualRateChartStyle = .network
     ) {
         self.down = down
         self.up = up
+        self.style = style
         let resolvedCadence = cadenceHint
             ?? SamplingPolicy.liveInterval(Settings.shared.updateInterval)
         self.cadenceHint = resolvedCadence
@@ -212,7 +215,7 @@ struct NetworkThroughputChart: View {
                                         ContinuousChartCanvasSeries(
                                             frame: downPlayback.frame(at: playhead),
                                             style: ContinuousChartSeriesStyle(
-                                                color: Theme.networkInput,
+                                                color: style.primaryColor,
                                                 areaOpacity: 0.15,
                                                 lineWidth: 1.8,
                                                 markerDiameter: 5.5
@@ -221,7 +224,7 @@ struct NetworkThroughputChart: View {
                                         ContinuousChartCanvasSeries(
                                             frame: upPlayback.frame(at: playhead),
                                             style: ContinuousChartSeriesStyle(
-                                                color: Theme.networkOutput,
+                                                color: style.secondaryColor,
                                                 areaOpacity: 0,
                                                 lineWidth: 1.8,
                                                 markerDiameter: 5.5
@@ -243,7 +246,8 @@ struct NetworkThroughputChart: View {
                                         domainEnd: hoverDomainEnd(for: playhead),
                                         plotFrame: dataFrame,
                                         xDomain: relativeXDomain,
-                                        yDomain: displayedYDomain
+                                        yDomain: displayedYDomain,
+                                        style: style
                                     )
                                 }
 
@@ -278,10 +282,10 @@ struct NetworkThroughputChart: View {
             resetPlayback()
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Network throughput history")
+        .accessibilityLabel(LocalizedStringKey(style.accessibilityLabelKey))
         .accessibilityValue(
             String(
-                format: NSLocalizedString("Download %@, upload %@", comment: ""),
+                format: NSLocalizedString(style.accessibilityValueFormatKey, comment: ""),
                 Formatters.rate(down.points.last?.value ?? 0),
                 Formatters.rate(up.points.last?.value ?? 0)
             )
@@ -515,5 +519,21 @@ struct NetworkThroughputChart: View {
         up: MetricHistoryResult
     ) -> Double {
         (down.points + up.points).map(\.value).max() ?? 0
+    }
+}
+
+/// 磁盘实时读写吞吐双线图表，复用 `NetworkThroughputChart` 的 60fps 平滑播放、滞后缩放与 hover 查值引擎。
+struct DiskActivityThroughputChart: View {
+    let read: MetricHistoryResult
+    let write: MetricHistoryResult
+    var cadenceHint: TimeInterval? = nil
+
+    var body: some View {
+        NetworkThroughputChart(
+            down: read,
+            up: write,
+            cadenceHint: cadenceHint,
+            style: .disk
+        )
     }
 }

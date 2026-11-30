@@ -10,6 +10,8 @@ enum Theme {
         case cpu
         case memory
         case disk
+        case diskRead
+        case diskWrite
         case gpu
         case battery
         case networkInput
@@ -232,6 +234,10 @@ enum Theme {
     static let nsCpu = nsSelection
     static let nsMemory = dynamic(light: (0.46, 0.16, 0.72), dark: (0.68, 0.34, 0.94))
     static let nsDisk = nsWarning
+    /// 磁盘读取采用清透青绿色（浅/深双外观对比度均 ≥ 4.5:1），与琥珀色写入形成高辨识度色相差。
+    static let nsDiskRead = dynamic(light: (0.04, 0.46, 0.38), dark: (0.22, 0.80, 0.66))
+    /// 磁盘写入沿用磁盘主题琥珀色，保持跨模块“读/入=冷色，写/出=暖色”的一致心智。
+    static let nsDiskWrite = nsDisk
     static let nsGpu = dynamic(light: (0.72, 0.10, 0.48), dark: (0.95, 0.38, 0.72))
     static let nsBattery = nsHealth
     static let nsNetworkInput = dynamic(light: (0.00, 0.42, 0.60), dark: (0.18, 0.72, 0.91))
@@ -246,6 +252,8 @@ enum Theme {
     static var cpu: Color { Color(nsColor: nsCpu) }
     static var memory: Color { Color(nsColor: nsMemory) }
     static var disk: Color { Color(nsColor: nsDisk) }
+    static var diskRead: Color { Color(nsColor: nsDiskRead) }
+    static var diskWrite: Color { Color(nsColor: nsDiskWrite) }
     static var gpu: Color { Color(nsColor: nsGpu) }
     static var battery: Color { Color(nsColor: nsBattery) }
     static var aiUsage: Color { Color(nsColor: nsAiUsage) }
@@ -351,6 +359,8 @@ enum Theme {
         case .cpu: return nsCpu
         case .memory: return nsMemory
         case .disk: return nsDisk
+        case .diskRead: return nsDiskRead
+        case .diskWrite: return nsDiskWrite
         case .gpu: return nsGpu
         case .battery: return nsBattery
         case .networkInput: return nsNetworkInput

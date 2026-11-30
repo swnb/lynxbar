@@ -126,6 +126,21 @@ final class Settings: ObservableObject {
     /// Valid bounds for `processTopN`, matching the `SettingsView` Stepper range.
     static let processTopNRange = 5...20
 
+    /// Allowed background refresh intervals for AI subscription quota monitoring.
+    static let aiUsageRefreshIntervals: [ScheduledRefreshInterval] = ScheduledRefreshModule.aiUsage.allowedIntervals
+
+    /// Allowed refresh intervals for opt-in Public IP lookups.
+    static let publicIPRefreshIntervals: [ScheduledRefreshInterval] = [
+        .off,
+        .tenMinutes,
+        .thirtyMinutes,
+        .oneHour,
+        .sixHours,
+    ]
+
+    /// Allowed low-frequency background refresh intervals for Battery and GPU modules.
+    static let hardwareBackgroundRefreshIntervals: [ScheduledRefreshInterval] = ScheduledRefreshModule.battery.allowedIntervals
+
     private static let xctestSuiteName = "com.swnb.LynxBar.xctest.\(ProcessInfo.processInfo.processIdentifier)"
     private static let xctestDefaultStore: UserDefaults = {
         let suite = UserDefaults(suiteName: xctestSuiteName) ?? UserDefaults()
@@ -166,6 +181,10 @@ final class Settings: ObservableObject {
         static let antigravityUsageEnabled = "aiUsage.antigravity.enabled"
         static let aiQuotaDisplayStyle = "aiUsage.displayStyle"
         static let aiUsageSectionVisible = "module.aiUsage.visible"
+        static let aiUsageRefreshInterval = "aiUsage.refreshInterval"
+        static let publicIPRefreshInterval = "network.publicIP.refreshInterval"
+        static let batteryBackgroundRefreshInterval = "battery.backgroundRefreshInterval"
+        static let gpuBackgroundRefreshInterval = "gpu.backgroundRefreshInterval"
     }
 
     private enum AIUsageSyncTarget: Equatable {
@@ -308,6 +327,18 @@ final class Settings: ObservableObject {
         didSet { defaults.set(aiUsageSectionVisible, forKey: Key.aiUsageSectionVisible) }
     }
 
+    /// Background scheduled refresh cadence for enabled AI quota providers (`fiveMinutes` by default; `.off` refreshes once on panel open).
+    @NormalizedPublished var aiUsageRefreshInterval: ScheduledRefreshInterval
+
+    /// Scheduled refresh cadence for opt-in Public IP lookups (`tenMinutes` by default; `.off` refreshes once on Network panel open).
+    @NormalizedPublished var publicIPRefreshInterval: ScheduledRefreshInterval
+
+    /// Optional low-frequency background refresh cadence for internal battery telemetry (`.off` by default).
+    @NormalizedPublished var batteryBackgroundRefreshInterval: ScheduledRefreshInterval
+
+    /// Optional low-frequency background refresh cadence for GPU telemetry (`.off` by default).
+    @NormalizedPublished var gpuBackgroundRefreshInterval: ScheduledRefreshInterval
+
     /// 允许测试使用隔离的 UserDefaults suite；XCTest 宿主默认隔离，生产单例使用 standard。
     init(defaults: UserDefaults = Settings.makeDefaultStore()) {
         self.defaults = defaults
@@ -375,10 +406,62 @@ final class Settings: ObservableObject {
         self.diskCapacityCadence = .validated(
             (defaults.object(forKey: Key.diskCapacityCadence) as? NSNumber)?.doubleValue
         )
+        let initialAIUsageRefresh = ScheduledRefreshInterval.validated(
+            (defaults.object(forKey: Key.aiUsageRefreshInterval) as? NSNumber)?.doubleValue,
+            allowed: Self.aiUsageRefreshIntervals,
+            fallback: ScheduledRefreshModule.aiUsage.defaultInterval
+        )
+        self._aiUsageRefreshInterval = NormalizedPublished(wrappedValue: initialAIUsageRefresh) {
+            ScheduledRefreshInterval.validated(
+                $0.rawValue,
+                allowed: Self.aiUsageRefreshIntervals,
+                fallback: ScheduledRefreshModule.aiUsage.defaultInterval
+            )
+        }
+        let initialPublicIPRefresh = ScheduledRefreshInterval.validated(
+            (defaults.object(forKey: Key.publicIPRefreshInterval) as? NSNumber)?.doubleValue,
+            allowed: Self.publicIPRefreshIntervals,
+            fallback: .tenMinutes
+        )
+        self._publicIPRefreshInterval = NormalizedPublished(wrappedValue: initialPublicIPRefresh) {
+            ScheduledRefreshInterval.validated(
+                $0.rawValue,
+                allowed: Self.publicIPRefreshIntervals,
+                fallback: .tenMinutes
+            )
+        }
+        let initialBatteryBackgroundRefresh = ScheduledRefreshInterval.validated(
+            (defaults.object(forKey: Key.batteryBackgroundRefreshInterval) as? NSNumber)?.doubleValue,
+            allowed: Self.hardwareBackgroundRefreshIntervals,
+            fallback: ScheduledRefreshModule.battery.defaultInterval
+        )
+        self._batteryBackgroundRefreshInterval = NormalizedPublished(wrappedValue: initialBatteryBackgroundRefresh) {
+            ScheduledRefreshInterval.validated(
+                $0.rawValue,
+                allowed: Self.hardwareBackgroundRefreshIntervals,
+                fallback: ScheduledRefreshModule.battery.defaultInterval
+            )
+        }
+        let initialGPUBackgroundRefresh = ScheduledRefreshInterval.validated(
+            (defaults.object(forKey: Key.gpuBackgroundRefreshInterval) as? NSNumber)?.doubleValue,
+            allowed: Self.hardwareBackgroundRefreshIntervals,
+            fallback: ScheduledRefreshModule.gpu.defaultInterval
+        )
+        self._gpuBackgroundRefreshInterval = NormalizedPublished(wrappedValue: initialGPUBackgroundRefresh) {
+            ScheduledRefreshInterval.validated(
+                $0.rawValue,
+                allowed: Self.hardwareBackgroundRefreshIntervals,
+                fallback: ScheduledRefreshModule.gpu.defaultInterval
+            )
+        }
 
         self._updateInterval.onCommit = { defaults.set($0, forKey: Key.updateInterval) }
         self._processTopN.onCommit = { defaults.set($0, forKey: Key.processTopN) }
         self._menuBarSlots.onCommit = { defaults.set($0.map(\.rawValue), forKey: Key.menuBarSlots) }
+        self._aiUsageRefreshInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.aiUsageRefreshInterval) }
+        self._publicIPRefreshInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.publicIPRefreshInterval) }
+        self._batteryBackgroundRefreshInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.batteryBackgroundRefreshInterval) }
+        self._gpuBackgroundRefreshInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.gpuBackgroundRefreshInterval) }
     }
 
     /// 修改一个槽时交换重复项，保持用户选择的有序三槽，而不是静默丢弃另一槽。

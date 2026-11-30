@@ -26,6 +26,52 @@ enum Formatters {
         humanReadable(bytesPerSecond, base: 1000, suffix: "B/s")
     }
 
+    /// 磁盘每秒 I/O 操作次数 -> "0 ops/s"、"680 ops/s"、"1.4k ops/s"。
+    static func iops(_ opsPerSecond: Double) -> String {
+        guard opsPerSecond.isFinite, opsPerSecond > 0 else { return "0 ops/s" }
+        if opsPerSecond < 1_000 {
+            return "\(Int(opsPerSecond.rounded())) ops/s"
+        }
+        if opsPerSecond < 1_000_000 {
+            let scaled = opsPerSecond / 1_000
+            let digits = scaled < 10 ? 1 : 0
+            return String(format: "%.\(digits)fk ops/s", scaled)
+        }
+        let scaled = opsPerSecond / 1_000_000
+        let digits = scaled < 10 ? 1 : 0
+        return String(format: "%.\(digits)fM ops/s", scaled)
+    }
+
+    /// 将文件最近修改时间格式化为紧凑相对时长（如“刚刚更新”“5 秒前”“3 分钟前”）。
+    static func relativeModifiedTime(_ date: Date, relativeTo now: Date = Date()) -> String {
+        let elapsed = max(0, now.timeIntervalSince(date))
+        if elapsed < 3 {
+            return NSLocalizedString("Updated just now", comment: "")
+        }
+        if elapsed < 60 {
+            return String(
+                format: NSLocalizedString("%llds ago", comment: ""),
+                Int64(elapsed.rounded(.down))
+            )
+        }
+        if elapsed < 3_600 {
+            return String(
+                format: NSLocalizedString("%lldm ago", comment: ""),
+                Int64((elapsed / 60).rounded(.down))
+            )
+        }
+        if elapsed < 86_400 {
+            return String(
+                format: NSLocalizedString("%lldh ago", comment: ""),
+                Int64((elapsed / 3_600).rounded(.down))
+            )
+        }
+        return String(
+            format: NSLocalizedString("%lldd ago", comment: ""),
+            Int64((elapsed / 86_400).rounded(.down))
+        )
+    }
+
     /// 图表 hover 使用固定的时分秒密度，避免系统的短时间格式在不同区域设置下
     /// 省略秒数，导致相邻实时样本无法区分。
     static func clockTime(_ date: Date, calendar: Calendar = .current) -> String {

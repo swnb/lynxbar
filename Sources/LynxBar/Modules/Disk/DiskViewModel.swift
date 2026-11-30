@@ -2,8 +2,12 @@ import Combine
 import Foundation
 
 @MainActor
-final class DiskViewModel: ObservableObject, DemandDrivenModule {
+final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRefreshable {
     static let allowedRanges: [HistoryRange] = [.hour, .day, .week]
+    static let allowedActivityRanges: [HistoryRange] = [.minute, .hour, .fiveHours, .day]
+    static let processAttributionRefreshInterval: TimeInterval = 2
+
+    // MARK: - 磁盘容量状态（低频）
 
     @Published private(set) var snapshot = DiskSnapshot()
     @Published private(set) var selectedRange: HistoryRange = .day
@@ -12,12 +16,28 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule {
     @Published private(set) var lastSampleFailed = false
     @Published private(set) var lastSuccessfulSampleAt: Date?
 
+    // MARK: - 磁盘活动与进程归因状态（按需实时）
+
+    @Published private(set) var activitySnapshot = DiskActivitySnapshot()
+    @Published private(set) var selectedActivityRange: HistoryRange = .minute
+    @Published private(set) var readHistoryResult = MetricHistoryResult.empty(.minute)
+    @Published private(set) var writeHistoryResult = MetricHistoryResult.empty(.minute)
+    @Published private(set) var selectedActivityTotals = DiskRangeTransferTotals.empty(.minute)
+    @Published private(set) var processActivity: [DiskProcessProvider.Usage] = []
+    @Published private(set) var processAttributionAvailability: DiskProcessAttributionAvailability = .collecting
+
     var history: [Double] { historyResult.points.map(\.value) }
 
     private let historyStore: MetricHistoryStore
     private let settings: Settings
     private let sampler: @Sendable () async -> DiskSnapshot
+    private let activitySampler: @Sendable () async -> DiskActivityProvider.RawSnapshot
+    private let processSampler: @Sendable () async -> DiskProcessProvider.Snapshot
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
+    private let now: @Sendable () -> Date
+    private let nameCache: ProcessDisplayNameCache
+
+    // 容量采样状态
     private var task: Task<Void, Never>?
     private var cadenceCancellable: AnyCancellable?
     private var isRunning = false
@@ -25,20 +45,42 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule {
     private var activeSampleCount = 0
     private var refreshRequestPending = false
 
+    // 实时活动与进程归因状态
+    private var activityTask: Task<Void, Never>?
+    private var isActivityRunning = false
+    private var activityGeneration: UInt64 = 0
+    private var previousDiskCounters: [String: DiskActivityProvider.RawDiskCounter] = [:]
+    private var previousDiskCounterAt: Date?
+    private var processAttributionTracker = DiskProcessAttributionTracker()
+    private var attributionDemanded = false
+
+    /// 初始化磁盘视图模型，分别维护低频容量采样与按需实时读写活动采样两条独立管线。
     init(
         settings: Settings,
         historyStore: MetricHistoryStore = .shared,
         sampler: (@Sendable () async -> DiskSnapshot)? = nil,
-        sleeper: (@Sendable (TimeInterval) async throws -> Void)? = nil
+        activitySampler: (@Sendable () async -> DiskActivityProvider.RawSnapshot)? = nil,
+        processSampler: (@Sendable () async -> DiskProcessProvider.Snapshot)? = nil,
+        sleeper: (@Sendable (TimeInterval) async throws -> Void)? = nil,
+        now: (@Sendable () -> Date)? = nil,
+        nameCache: ProcessDisplayNameCache = .shared
     ) {
         self.settings = settings
         self.historyStore = historyStore
+        self.nameCache = nameCache
         self.sampler = sampler ?? {
             await Task.detached { DiskProvider.sample() }.value
+        }
+        self.activitySampler = activitySampler ?? {
+            await Task.detached { DiskActivityProvider.readCounters() }.value
+        }
+        self.processSampler = processSampler ?? {
+            await Task.detached { DiskProcessProvider.sampleCounters() }.value
         }
         self.sleeper = sleeper ?? { interval in
             try await Task.sleep(for: .seconds(interval))
         }
+        self.now = now ?? { Date() }
         self.cadenceCancellable = settings.$diskCapacityCadence
             .dropFirst()
             .removeDuplicates()
@@ -49,6 +91,9 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule {
             }
     }
 
+    // MARK: - 低频容量采样生命周期（`.disk` demand）
+
+    /// 启动磁盘容量低频采样；遵循 `0 -> 1` 边沿立即采集一次样本。
     func startSampling() {
         guard !isRunning else { return }
         isRunning = true
@@ -81,10 +126,6 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule {
 
     /// 低频容量采样的显式用户入口。取消当前等待并从本次完成时间重新计时，
     /// 因此不会在手动刷新后立刻叠加一次旧计划中的自动采样。
-    ///
-    /// 调用点只在 Disk 面板内（DiskPanelView），面板可见即意味着
-    /// .panel(.disk) demand 存在、模块在跑，因此 `guard isRunning` 不会
-    /// 在真实调用路径上静默拦截。
     func refreshNow() {
         guard isRunning, !isRefreshing else { return }
         refreshRequestPending = true
@@ -113,7 +154,7 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule {
             return
         }
 
-        let timestamp = Date()
+        let timestamp = now()
         await historyStore.record(
             .diskCapacityUsage,
             value: next.usage,
@@ -146,6 +187,7 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule {
         scheduleSampling()
     }
 
+    /// 切换磁盘容量趋势的时间窗口（`1h / 1d / 1w`）。
     func selectRange(_ range: HistoryRange) {
         guard Self.allowedRanges.contains(range) else { return }
         selectedRange = range
@@ -153,11 +195,26 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule {
             guard let self else { return }
             self.historyResult = await self.historyStore.query(
                 .diskCapacityUsage,
-                range: range
+                range: range,
+                now: self.now()
             )
         }
     }
 
+    /// 系统唤醒后若距离上次成功磁盘容量采样已超过设定慢频率周期，则触发一次单飞补采并重新计时。
+    func refreshAfterSystemWakeIfDue() {
+        guard isRunning, !isRefreshing else { return }
+        let cadence = SamplingPolicy.diskCapacityInterval(settings.diskCapacityCadence)
+        if let lastSuccess = lastSuccessfulSampleAt {
+            let elapsed = now().timeIntervalSince(lastSuccess)
+            if elapsed >= 0, elapsed < cadence {
+                return
+            }
+        }
+        scheduleSampling()
+    }
+
+    /// 停止磁盘容量低频采样，保留已积累的有界历史。
     func stopSampling() {
         isRunning = false
         samplingGeneration &+= 1
@@ -165,5 +222,236 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule {
         task = nil
         refreshRequestPending = false
         updateRefreshingState()
+    }
+
+    // MARK: - 按需实时读写活动采样生命周期（`.diskActivity` / `.diskProcessAttribution`）
+
+    /// 启动物理磁盘实时读写活动采样（仅在 `.diskActivity` demand 激活时运行）。
+    ///
+    /// 每次重新启动时重置原始计数器基线，防止面板长期关闭后重开把关闭期间的累计字节稀释进首个实时样本；
+    /// 历史趋势与累计汇总桶不会被清空。
+    func startActivitySampling() {
+        guard !isActivityRunning else { return }
+        isActivityRunning = true
+        previousDiskCounters = [:]
+        previousDiskCounterAt = nil
+        activityGeneration &+= 1
+        let generation = activityGeneration
+        activityTask?.cancel()
+        activityTask = Task { [weak self] in
+            guard let self else { return }
+            await self.refreshActivityHistoryViews(at: self.now(), generation: generation)
+            while !Task.isCancelled {
+                guard generation == self.activityGeneration else { return }
+                let interval = SamplingPolicy.liveInterval(self.settings.updateInterval)
+                guard await self.performActivitySampleOnce(generation: generation) else {
+                    return
+                }
+                guard !Task.isCancelled,
+                      generation == self.activityGeneration else {
+                    return
+                }
+                do {
+                    try await self.sleeper(interval)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    /// 停止物理磁盘实时读写活动采样，不清空已积累的有界历史。
+    func stopActivitySampling() {
+        isActivityRunning = false
+        activityGeneration &+= 1
+        activityTask?.cancel()
+        activityTask = nil
+        processAttributionTracker.cancelAttempt()
+    }
+
+    /// 启动进程级磁盘读写归因（由 `.diskProcessAttribution` demand 独立控制）。
+    ///
+    /// 重置归因 tracker 基线，确保重开面板后首个样本进入 `.collecting` 冷启动，不稀释关闭期间累计量。
+    func startProcessAttribution() {
+        processAttributionTracker = DiskProcessAttributionTracker()
+        attributionDemanded = true
+    }
+
+    /// 停止后续进程级磁盘读写采样，保留最后展示结果与历史不清空。
+    func stopProcessAttribution() {
+        attributionDemanded = false
+        processAttributionTracker.cancelAttempt()
+    }
+
+    /// 切换磁盘读写活动趋势与累计读写汇总的时间窗口（`1m / 1h / 5h / 1d`）。
+    func selectActivityRange(_ range: HistoryRange) {
+        guard Self.allowedActivityRanges.contains(range) else { return }
+        selectedActivityRange = range
+        Task { [weak self] in
+            guard let self else { return }
+            let timestamp = self.now()
+            async let read = self.historyStore.query(
+                .diskRead,
+                range: range,
+                now: timestamp
+            )
+            async let write = self.historyStore.query(
+                .diskWrite,
+                range: range,
+                now: timestamp
+            )
+            async let totals = self.historyStore.queryDiskTransfers(
+                range: range,
+                now: timestamp
+            )
+            let readResult = await read
+            let writeResult = await write
+            let totalsResult = await totals
+            guard self.selectedActivityRange == range else { return }
+            self.readHistoryResult = readResult
+            self.writeHistoryResult = writeResult
+            self.selectedActivityTotals = self.presentableActivityTotals(totalsResult)
+        }
+    }
+
+    /// 执行单次磁盘实时活动与（若已请求）进程归因采样。
+    private func performActivitySampleOnce(generation: UInt64) async -> Bool {
+        let attributionTask = beginProcessAttributionIfNeeded()
+
+        let raw = await activitySampler()
+        let timestamp = now()
+        guard !Task.isCancelled, generation == activityGeneration else {
+            attributionTask?.cancel()
+            processAttributionTracker.cancelAttempt()
+            return false
+        }
+
+        switch raw {
+        case let .success(counters):
+            let evaluation = DiskActivityProvider.evaluate(
+                current: counters,
+                currentAt: timestamp,
+                previous: previousDiskCounters,
+                previousAt: previousDiskCounterAt
+            )
+            previousDiskCounters = Dictionary(
+                uniqueKeysWithValues: counters.map { ($0.bsdName, $0) }
+            )
+            previousDiskCounterAt = timestamp
+            activitySnapshot = evaluation.snapshot
+
+            if evaluation.snapshot.availability == .ready {
+                if let delta = evaluation.transferDelta {
+                    await historyStore.recordDiskTransfer(delta)
+                }
+                await historyStore.record(
+                    .diskRead,
+                    value: evaluation.snapshot.readBytesPerSecond,
+                    at: timestamp
+                )
+                await historyStore.record(
+                    .diskWrite,
+                    value: evaluation.snapshot.writeBytesPerSecond,
+                    at: timestamp
+                )
+            }
+        case .unavailable:
+            previousDiskCounters = [:]
+            previousDiskCounterAt = nil
+            activitySnapshot = DiskActivitySnapshot(availability: .unavailable)
+        }
+
+        guard !Task.isCancelled, generation == activityGeneration else {
+            attributionTask?.cancel()
+            processAttributionTracker.cancelAttempt()
+            return false
+        }
+
+        await refreshActivityHistoryViews(at: timestamp, generation: generation)
+        guard !Task.isCancelled, generation == activityGeneration else {
+            attributionTask?.cancel()
+            processAttributionTracker.cancelAttempt()
+            return false
+        }
+
+        return await finishProcessAttribution(attributionTask, generation: generation)
+    }
+
+    private func beginProcessAttributionIfNeeded() -> Task<
+        (DiskProcessProvider.Snapshot, Date),
+        Never
+    >? {
+        let attemptAt = now()
+        let shouldSample = attributionDemanded
+            && processAttributionTracker.beginAttempt(
+                at: attemptAt,
+                minimumInterval: Self.processAttributionRefreshInterval
+            )
+        guard shouldSample else { return nil }
+        return Task {
+            let processSnapshot = await self.processSampler()
+            return (processSnapshot, self.now())
+        }
+    }
+
+    private func finishProcessAttribution(
+        _ attributionTask: Task<(DiskProcessProvider.Snapshot, Date), Never>?,
+        generation: UInt64
+    ) async -> Bool {
+        guard let attributionTask else { return true }
+        let (processSnapshot, sampledAt) = await attributionTask.value
+        guard !Task.isCancelled, generation == activityGeneration else {
+            processAttributionTracker.cancelAttempt()
+            return false
+        }
+        processAttributionTracker.finish(processSnapshot, at: sampledAt)
+        publishProcessAttribution()
+        return true
+    }
+
+    private func publishProcessAttribution() {
+        processAttributionAvailability = processAttributionTracker.availability
+        processActivity = processAttributionTracker.usages
+            .prefix(settings.processTopN)
+            .map { usage in
+                usage.replacingName(
+                    with: nameCache.name(for: usage.identity, fallback: usage.name)
+                )
+            }
+    }
+
+    /// 锁定单次 `selectedActivityRange` 串行查询读写历史与区间累计量，防止切换范围时的撕裂读。
+    private func refreshActivityHistoryViews(at timestamp: Date, generation: UInt64) async {
+        let range = selectedActivityRange
+        let read = await historyStore.query(
+            .diskRead,
+            range: range,
+            now: timestamp
+        )
+        let write = await historyStore.query(
+            .diskWrite,
+            range: range,
+            now: timestamp
+        )
+        let totals = await historyStore.queryDiskTransfers(
+            range: range,
+            now: timestamp
+        )
+        guard !Task.isCancelled,
+              generation == activityGeneration,
+              selectedActivityRange == range else {
+            return
+        }
+        readHistoryResult = read
+        writeHistoryResult = write
+        selectedActivityTotals = presentableActivityTotals(totals)
+    }
+
+    private func presentableActivityTotals(
+        _ totals: DiskRangeTransferTotals
+    ) -> DiskRangeTransferTotals {
+        activitySnapshot.availability == .unavailable
+            ? totals.markingUnavailableWhenEmpty()
+            : totals
     }
 }

@@ -25,6 +25,8 @@ enum MetricSeries: String, Codable, Sendable, CaseIterable {
     case cpuUsage
     case memoryUsage
     case diskCapacityUsage
+    case diskRead
+    case diskWrite
     case networkDownload
     case networkUpload
 }
@@ -136,6 +138,44 @@ struct NetworkRangeTransferTotals: Sendable, Equatable {
     }
 }
 
+/// 所选时间窗口内的物理磁盘累计读写总量及真实覆盖时长。
+struct DiskRangeTransferTotals: Sendable, Equatable {
+    let range: HistoryRange
+    let readBytes: UInt64?
+    let writeBytes: UInt64?
+    let readCoveredDuration: TimeInterval
+    let writeCoveredDuration: TimeInterval
+    let status: NetworkTransferCoverageStatus
+
+    /// 创建无累计样本的初始磁盘读写汇总对象。
+    static func empty(
+        _ range: HistoryRange,
+        status: NetworkTransferCoverageStatus = .collecting
+    ) -> Self {
+        Self(
+            range: range,
+            readBytes: nil,
+            writeBytes: nil,
+            readCoveredDuration: 0,
+            writeCoveredDuration: 0,
+            status: status
+        )
+    }
+
+    /// 当物理磁盘统计源不可用且无历史样本时，将 `.collecting` 切换为 `.unavailable`。
+    func markingUnavailableWhenEmpty() -> Self {
+        guard status == .collecting else { return self }
+        return Self(
+            range: range,
+            readBytes: readBytes,
+            writeBytes: writeBytes,
+            readCoveredDuration: readCoveredDuration,
+            writeCoveredDuration: writeCoveredDuration,
+            status: .unavailable
+        )
+    }
+}
+
 enum SamplingPolicy {
     static let historyWriteDebounce: Duration = .seconds(300)
 
@@ -207,6 +247,14 @@ private struct NetworkTransferBucket: Codable, Sendable, Equatable {
     var uploadCoveredDuration: TimeInterval
 }
 
+private struct DiskTransferBucket: Codable, Sendable, Equatable {
+    let timestamp: Date
+    var readBytes: UInt64
+    var writeBytes: UInt64
+    var readCoveredDuration: TimeInterval
+    var writeCoveredDuration: TimeInterval
+}
+
 /// 纯值归档模型。每条样本只进入真实时间桶；不插值、不补点。
 ///
 /// `live` 有意不参与 Codable：重新启动后 1m 视图必须重新 warm up，
@@ -222,6 +270,8 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
     private var live: [MetricSeries: [MetricPoint]] = [:]
     private var networkTransferBuckets: [NetworkTransferBucket] = []
     private var liveNetworkTransfers: [NetworkTransferDelta] = []
+    private var diskTransferBuckets: [DiskTransferBucket] = []
+    private var liveDiskTransfers: [DiskTransferDelta] = []
 
     init() {}
 
@@ -233,12 +283,15 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
             && lhs.live == rhs.live
             && lhs.networkTransferBuckets == rhs.networkTransferBuckets
             && lhs.liveNetworkTransfers == rhs.liveNetworkTransfers
+            && lhs.diskTransferBuckets == rhs.diskTransferBuckets
+            && lhs.liveDiskTransfers == rhs.liveDiskTransfers
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion
         case series
         case networkTransferBuckets
+        case diskTransferBuckets
     }
 
     init(from decoder: Decoder) throws {
@@ -257,8 +310,13 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
             [NetworkTransferBucket].self,
             forKey: .networkTransferBuckets
         ) ?? []
+        diskTransferBuckets = try container.decodeIfPresent(
+            [DiskTransferBucket].self,
+            forKey: .diskTransferBuckets
+        ) ?? []
         live = [:]
         liveNetworkTransfers = []
+        liveDiskTransfers = []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -266,6 +324,7 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         try container.encode(schemaVersion, forKey: .schemaVersion)
         try container.encode(series, forKey: .series)
         try container.encode(networkTransferBuckets, forKey: .networkTransferBuckets)
+        try container.encode(diskTransferBuckets, forKey: .diskTransferBuckets)
     }
 
     #if DEBUG
@@ -410,6 +469,59 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         #endif
     }
 
+    /// 记录一次物理磁盘连续采样之间的真实读写字节增量，维护 5 分钟内存明细与 24 小时有界 15 秒桶。
+    mutating func recordDiskTransfer(_ delta: DiskTransferDelta) {
+        guard delta.duration.isFinite, delta.duration > 0 else { return }
+
+        liveDiskTransfers.append(delta)
+        #if DEBUG
+        dropExpiredPrefixCallCount += 1
+        dropExpiredPrefixEvaluationCount += Self.dropExpiredPrefix(
+            &liveDiskTransfers,
+            cutoff: delta.end.addingTimeInterval(-Self.liveRetention),
+            timestamp: \.end
+        )
+        #else
+        Self.dropExpiredPrefix(
+            &liveDiskTransfers,
+            cutoff: delta.end.addingTimeInterval(-Self.liveRetention),
+            timestamp: \.end
+        )
+        #endif
+
+        let bucketTime = floor(
+            delta.end.timeIntervalSince1970 / Self.transferBucketWidth
+        ) * Self.transferBucketWidth
+        let bucketDate = Date(timeIntervalSince1970: bucketTime)
+
+        if let last = diskTransferBuckets.indices.last,
+           diskTransferBuckets[last].timestamp == bucketDate {
+            Self.add(delta, to: &diskTransferBuckets[last])
+        } else {
+            var bucket = DiskTransferBucket(
+                timestamp: bucketDate,
+                readBytes: 0,
+                writeBytes: 0,
+                readCoveredDuration: 0,
+                writeCoveredDuration: 0
+            )
+            Self.add(delta, to: &bucket)
+            diskTransferBuckets.append(bucket)
+        }
+
+        let cutoff = delta.end.addingTimeInterval(-Self.transferRetention)
+        #if DEBUG
+        dropExpiredPrefixCallCount += 1
+        dropExpiredPrefixEvaluationCount += Self.dropExpiredPrefix(
+            &diskTransferBuckets,
+            cutoff: cutoff,
+            timestamp: \.timestamp
+        )
+        #else
+        Self.dropExpiredPrefix(&diskTransferBuckets, cutoff: cutoff, timestamp: \.timestamp)
+        #endif
+    }
+
     func query(_ metric: MetricSeries, range: HistoryRange, now: Date) -> MetricHistoryResult {
         let cutoff = now.addingTimeInterval(-range.duration)
         let points: [MetricPoint]
@@ -518,6 +630,104 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
 
     func persistedNetworkTransferBucketCount() -> Int {
         networkTransferBuckets.count
+    }
+
+    /// 查询所选时间窗口内物理磁盘累计读取与写入总量及覆盖状态。
+    func queryDiskTransfers(
+        range: HistoryRange,
+        now: Date
+    ) -> DiskRangeTransferTotals {
+        let cutoff = now.addingTimeInterval(-range.duration)
+        let readBytes: UInt64?
+        let writeBytes: UInt64?
+        let readCoverage: TimeInterval
+        let writeCoverage: TimeInterval
+
+        if range == .minute {
+            let deltas = liveDiskTransfers.filter {
+                $0.end > cutoff && $0.end <= now
+            }
+            (readBytes, readCoverage) = Self.sumDirection(
+                deltas.compactMap { delta in
+                    delta.readBytes.map { ($0, delta.duration) }
+                }
+            )
+            (writeBytes, writeCoverage) = Self.sumDirection(
+                deltas.compactMap { delta in
+                    delta.writeBytes.map { ($0, delta.duration) }
+                }
+            )
+        } else {
+            let bucketCutoff = floor(
+                cutoff.timeIntervalSince1970 / Self.transferBucketWidth
+            ) * Self.transferBucketWidth
+            let buckets = diskTransferBuckets.filter {
+                $0.timestamp.timeIntervalSince1970 >= bucketCutoff
+                    && $0.timestamp <= now
+            }
+            (readBytes, readCoverage) = Self.sumDirection(
+                buckets.compactMap { bucket in
+                    bucket.readCoveredDuration > 0
+                        ? (bucket.readBytes, bucket.readCoveredDuration)
+                        : nil
+                }
+            )
+            (writeBytes, writeCoverage) = Self.sumDirection(
+                buckets.compactMap { bucket in
+                    bucket.writeCoveredDuration > 0
+                        ? (bucket.writeBytes, bucket.writeCoveredDuration)
+                        : nil
+                }
+            )
+        }
+
+        let boundedReadCoverage = min(range.duration, readCoverage)
+        let boundedWriteCoverage = min(range.duration, writeCoverage)
+        let hasCoverage = boundedReadCoverage > 0 || boundedWriteCoverage > 0
+        let completeThreshold = range.duration * 0.9
+        let status: NetworkTransferCoverageStatus
+        if boundedReadCoverage >= completeThreshold,
+           boundedWriteCoverage >= completeThreshold {
+            status = .complete
+        } else if hasCoverage {
+            status = .partial
+        } else {
+            status = .collecting
+        }
+
+        return DiskRangeTransferTotals(
+            range: range,
+            readBytes: readBytes,
+            writeBytes: writeBytes,
+            readCoveredDuration: boundedReadCoverage,
+            writeCoveredDuration: boundedWriteCoverage,
+            status: status
+        )
+    }
+
+    /// 返回当前已持久化的磁盘读写汇总桶数量（供测试校验有界性）。
+    func persistedDiskTransferBucketCount() -> Int {
+        diskTransferBuckets.count
+    }
+
+    private static func add(
+        _ delta: DiskTransferDelta,
+        to bucket: inout DiskTransferBucket
+    ) {
+        if let readBytes = delta.readBytes {
+            let addition = bucket.readBytes.addingReportingOverflow(readBytes)
+            if !addition.overflow {
+                bucket.readBytes = addition.partialValue
+                bucket.readCoveredDuration += delta.duration
+            }
+        }
+        if let writeBytes = delta.writeBytes {
+            let addition = bucket.writeBytes.addingReportingOverflow(writeBytes)
+            if !addition.overflow {
+                bucket.writeBytes = addition.partialValue
+                bucket.writeCoveredDuration += delta.duration
+            }
+        }
     }
 
     private static func add(
@@ -711,6 +921,13 @@ actor MetricHistoryStore {
         scheduleSaveIfNeeded()
     }
 
+    /// 记录一次物理磁盘连续采样之间的真实读写字节增量并触发去抖落盘。
+    func recordDiskTransfer(_ delta: DiskTransferDelta) {
+        archive.recordDiskTransfer(delta)
+        isDirty = true
+        scheduleSaveIfNeeded()
+    }
+
     func query(
         _ metric: MetricSeries,
         range: HistoryRange,
@@ -724,6 +941,14 @@ actor MetricHistoryStore {
         now: Date = Date()
     ) -> NetworkRangeTransferTotals {
         archive.queryNetworkTransfers(range: range, now: now)
+    }
+
+    /// 查询指定时间窗口内的物理磁盘累计读写总量及覆盖时长。
+    func queryDiskTransfers(
+        range: HistoryRange,
+        now: Date = Date()
+    ) -> DiskRangeTransferTotals {
+        archive.queryDiskTransfers(range: range, now: now)
     }
 
     func flush() throws {

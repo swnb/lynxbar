@@ -103,12 +103,24 @@ struct NetworkPanelView: View {
 
                         Divider().overlay(Theme.divider)
                         VStack(spacing: 0) {
-                            CopyableValueRow(
-                                label: "Public IP",
-                                value: settings.showPublicIP ? viewModel.snapshot.publicIP : nil,
-                                detail: publicIPDetail,
-                                minHeight: 27
-                            )
+                            HStack(spacing: 4) {
+                                CopyableValueRow(
+                                    label: "Public IP",
+                                    value: settings.showPublicIP ? viewModel.snapshot.publicIP : nil,
+                                    detail: publicIPDetail,
+                                    minHeight: 27
+                                )
+                                if settings.showPublicIP {
+                                    CompactRefreshButton(
+                                        isRefreshing: viewModel.isRefreshingPublicIP,
+                                        hasError: false,
+                                        tint: Theme.networkInput,
+                                        accessibilityLabel: NSLocalizedString("Refresh public IP", comment: ""),
+                                        helpText: publicIPRefreshHelp,
+                                        action: { viewModel.refreshPublicIPNow() }
+                                    )
+                                }
+                            }
                             Divider().overlay(Theme.divider)
                             CopyableValueRow(
                                 label: "Private IP",
@@ -176,6 +188,17 @@ struct NetworkPanelView: View {
         if !settings.showPublicIP { return "Disabled in Settings" }
         if viewModel.snapshot.publicIPIsCached { return "Cached · refreshing" }
         return nil
+    }
+
+    /// Tooltip describing Public IP manual refresh and its configured scheduled interval.
+    private var publicIPRefreshHelp: String {
+        if viewModel.isRefreshingPublicIP {
+            return NSLocalizedString("Refreshing public IP…", comment: "")
+        }
+        return String(
+            format: NSLocalizedString("Refresh now · %@", comment: ""),
+            NSLocalizedString(settings.publicIPRefreshInterval.scheduleLabelKey, comment: "")
+        )
     }
 
     private var displayedProcessTraffic: [NetworkProcessProvider.Usage] {

@@ -14,7 +14,7 @@ struct NetworkSnapshot: Sendable {
 }
 
 @MainActor
-final class NetworkViewModel: ObservableObject, DemandDrivenModule {
+final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRefreshable {
     static let allowedRanges: [HistoryRange] = [.minute, .hour, .fiveHours, .day]
 
     @Published private(set) var snapshot = NetworkSnapshot()
@@ -32,6 +32,8 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
     @Published private(set) var processTraffic: [NetworkProcessProvider.Usage] = []
     @Published private(set) var processAttributionAvailability:
         NetworkProcessAttributionAvailability = .collecting
+    /// 指示当前是否有公网 IP 查询在途，供网络详情页手动刷新按钮呈现状态。
+    @Published private(set) var isRefreshingPublicIP = false
 
     var downHistory: [Double] { downHistoryResult.points.map(\.value) }
     var upHistory: [Double] { upHistoryResult.points.map(\.value) }
@@ -50,10 +52,13 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
     private var previousInterfaceName: String?
     private var previousCounterAt: Date?
     private var lastPublicIPFetch = Date.distantPast
+    private var lastManualPublicIPRefreshAt: Date?
     private var publicIPFetchGeneration: UInt64 = 0
+    private var publicIPRefreshInterval: ScheduledRefreshInterval
     private var processAttributionTracker = NetworkProcessAttributionTracker()
     private var task: Task<Void, Never>?
     private var showPublicIPObservation: AnyCancellable?
+    private var publicIPRefreshObservation: AnyCancellable?
     /// networkProcessAttribution 是独立于 network 本身的 demand（只有 Network
     /// 面板打开才 acquire）；network 常驻于 overviewHealth，因此 nettop 归因
     /// 不能只靠 `startSampling()`/`stopSampling()` 控制，否则面板关闭后
@@ -72,7 +77,8 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
     var downloadQueryInterleavedRangeForTesting: HistoryRange?
     #endif
 
-    private static let publicIPRefreshInterval: TimeInterval = 600
+    static let publicIPOnOpenCooldown: TimeInterval = 60
+    static let publicIPManualThrottle: TimeInterval = 5
     private static let publicIPCacheKey = "network.publicIP.cache"
     static let processAttributionRefreshInterval: TimeInterval = 3
 
@@ -107,6 +113,7 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
             try await Task.sleep(for: .seconds(interval))
         }
         self.now = now ?? { Date() }
+        self.publicIPRefreshInterval = settings.publicIPRefreshInterval
         if settings.showPublicIP {
             snapshot.publicIP = resolvedDefaults.string(forKey: Self.publicIPCacheKey)
             snapshot.publicIPIsCached = snapshot.publicIP != nil
@@ -121,6 +128,13 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
             .sink { [weak self] enabled in
                 guard let self, !enabled else { return }
                 self.clearPublicIPCache()
+            }
+        self.publicIPRefreshObservation = settings.$publicIPRefreshInterval
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] interval in
+                self?.publicIPRefreshInterval = interval
+                self?.refreshPublicIPIfDue()
             }
     }
 
@@ -327,26 +341,62 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
         return true
     }
 
-    /// Schedules a public IP lookup when `settings.showPublicIP` is enabled and the refresh
-    /// cooldown has elapsed, guarding completion with both the opt-in flag and a monotonic
-    /// generation token so stale pre-opt-out responses cannot commit after rapid re-enabling.
+    /// Schedules a public IP lookup when `settings.showPublicIP` is enabled and the configured
+    /// scheduled refresh interval has elapsed, guarding completion with both the opt-in flag
+    /// and a monotonic generation token so stale pre-opt-out responses cannot commit after rapid re-enabling.
     private func refreshPublicIPIfDue() {
-        if settings.showPublicIP,
-           now().timeIntervalSince(lastPublicIPFetch)
-            > Self.publicIPRefreshInterval {
-            lastPublicIPFetch = now()
-            let generation = publicIPFetchGeneration
-            let fetcher = publicIPFetcher
-            Task { @MainActor [weak self] in
-                let ip = await fetcher()
-                guard let self,
-                      self.settings.showPublicIP,
-                      self.publicIPFetchGeneration == generation,
-                      let ip else {
-                    return
-                }
-                self.applyPublicIP(ip)
+        guard settings.showPublicIP,
+              let intervalSeconds = publicIPRefreshInterval.seconds else {
+            return
+        }
+        if now().timeIntervalSince(lastPublicIPFetch) > intervalSeconds {
+            triggerPublicIPFetch()
+        }
+    }
+
+    /// Triggers an explicit user-initiated public IP lookup with 5-second anti-spam throttling and single-flight deduplication.
+    func refreshPublicIPNow() {
+        guard settings.showPublicIP, !isRefreshingPublicIP else { return }
+        let currentTime = now()
+        if let lastManual = lastManualPublicIPRefreshAt {
+            let elapsed = currentTime.timeIntervalSince(lastManual)
+            if elapsed >= 0, elapsed < Self.publicIPManualThrottle {
+                return
             }
+        }
+        lastManualPublicIPRefreshAt = currentTime
+        triggerPublicIPFetch()
+    }
+
+    /// Refreshes the public IP after macOS wakes from sleep when opt-in and the configured scheduled interval has elapsed.
+    func refreshAfterSystemWakeIfDue() {
+        guard settings.showPublicIP,
+              let intervalSeconds = publicIPRefreshInterval.seconds else {
+            return
+        }
+        if now().timeIntervalSince(lastPublicIPFetch) >= intervalSeconds {
+            triggerPublicIPFetch()
+        }
+    }
+
+    /// Starts a single-flight public IP lookup bound to the current `publicIPFetchGeneration`.
+    private func triggerPublicIPFetch() {
+        guard settings.showPublicIP, !isRefreshingPublicIP else { return }
+        lastPublicIPFetch = now()
+        isRefreshingPublicIP = true
+        let generation = publicIPFetchGeneration
+        let fetcher = publicIPFetcher
+        Task { @MainActor [weak self] in
+            let ip = await fetcher()
+            guard let self,
+                  self.publicIPFetchGeneration == generation else {
+                return
+            }
+            self.isRefreshingPublicIP = false
+            guard self.settings.showPublicIP, let ip else {
+                return
+            }
+            self.applyPublicIP(ip)
         }
     }
 
@@ -356,6 +406,8 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
     private func clearPublicIPCache() {
         publicIPFetchGeneration &+= 1
         lastPublicIPFetch = .distantPast
+        lastManualPublicIPRefreshAt = nil
+        isRefreshingPublicIP = false
         defaults.removeObject(forKey: Self.publicIPCacheKey)
         snapshot.publicIP = nil
         snapshot.publicIPIsCached = false
@@ -415,6 +467,13 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule {
     func startAttribution() {
         processAttributionTracker = NetworkProcessAttributionTracker()
         attributionDemanded = true
+        // 当公网 IP 定时更新设为 `.off`（仅打开时刷新）且用户开启了公网 IP 时，
+        // 每次打开网络页面按 60 秒冷却触发一次最新公网 IP 查询。
+        if settings.showPublicIP,
+           !publicIPRefreshInterval.isEnabled,
+           now().timeIntervalSince(lastPublicIPFetch) >= Self.publicIPOnOpenCooldown {
+            triggerPublicIPFetch()
+        }
     }
 
     /// 只停止后续新的 nettop 尝试；已积累的 `processTraffic`/

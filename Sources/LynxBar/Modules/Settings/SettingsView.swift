@@ -123,6 +123,27 @@ struct SettingsView: View {
                     Divider().overlay(Theme.divider)
 
                     SettingsValueRow(
+                        systemName: "sparkles",
+                        color: Theme.aiUsage,
+                        title: "AI quota refresh",
+                        detail: "Background updates for enabled providers"
+                    ) {
+                        Picker(
+                            "AI quota refresh interval",
+                            selection: $settings.aiUsageRefreshInterval
+                        ) {
+                            ForEach(Settings.aiUsageRefreshIntervals) { interval in
+                                Text(LocalizedStringKey(interval.onOpenShortLabelKey))
+                                    .tag(interval)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 116)
+                    }
+
+                    Divider().overlay(Theme.divider)
+
+                    SettingsValueRow(
                         systemName: "externaldrive",
                         color: Theme.disk,
                         title: "Disk capacity",
@@ -135,6 +156,69 @@ struct SettingsView: View {
                             ForEach(DiskCapacityCadence.allCases) { cadence in
                                 Text(LocalizedStringKey(cadence.shortLabel))
                                     .tag(cadence)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 116)
+                    }
+
+                    Divider().overlay(Theme.divider)
+
+                    SettingsValueRow(
+                        systemName: "network",
+                        color: Theme.networkInput,
+                        title: "Public IP refresh",
+                        detail: "Slow-frequency lookup when enabled"
+                    ) {
+                        Picker(
+                            "Public IP refresh interval",
+                            selection: $settings.publicIPRefreshInterval
+                        ) {
+                            ForEach(Settings.publicIPRefreshIntervals) { interval in
+                                Text(LocalizedStringKey(interval.onOpenShortLabelKey))
+                                    .tag(interval)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 116)
+                    }
+
+                    Divider().overlay(Theme.divider)
+
+                    SettingsValueRow(
+                        systemName: "battery.75percent",
+                        color: Theme.battery,
+                        title: "Battery background",
+                        detail: "Low-frequency updates while panel is closed"
+                    ) {
+                        Picker(
+                            "Battery background refresh interval",
+                            selection: $settings.batteryBackgroundRefreshInterval
+                        ) {
+                            ForEach(Settings.hardwareBackgroundRefreshIntervals) { interval in
+                                Text(LocalizedStringKey(interval.shortLabelKey))
+                                    .tag(interval)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 116)
+                    }
+
+                    Divider().overlay(Theme.divider)
+
+                    SettingsValueRow(
+                        systemName: "square.stack.3d.up",
+                        color: Theme.gpu,
+                        title: "GPU background",
+                        detail: "Low-frequency updates while panel is closed"
+                    ) {
+                        Picker(
+                            "GPU background refresh interval",
+                            selection: $settings.gpuBackgroundRefreshInterval
+                        ) {
+                            ForEach(Settings.hardwareBackgroundRefreshIntervals) { interval in
+                                Text(LocalizedStringKey(interval.shortLabelKey))
+                                    .tag(interval)
                             }
                         }
                         .labelsHidden()
@@ -232,11 +316,11 @@ struct SettingsView: View {
                             systemName: "hand.raised",
                             color: Theme.health,
                             title: "Show public IP",
-                            detail: "Off by default · HTTPS lookup every 10 min"
+                            detail: "Off by default · HTTPS lookup on your schedule"
                         )
                     }
                     .toggleStyle(SwitchToggleStyle(tint: Theme.selection))
-                    Text("No outbound network requests by default. When enabled, LynxBar queries ipify, ifconfig.me, or icanhazip over HTTPS every 10 minutes and caches the last successful IP locally.")
+                    Text("No outbound network requests by default. When enabled, LynxBar queries ipify, ifconfig.me, or icanhazip over HTTPS on your chosen schedule and caches the last successful IP locally.")
                         .font(Theme.Font.micro)
                         .foregroundStyle(Theme.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)
@@ -252,7 +336,7 @@ struct SettingsView: View {
                         )
                     }
                     .toggleStyle(SwitchToggleStyle(tint: Theme.selection))
-                    Text("Reads local Claude Code OAuth credentials read-only (Keychain or ~/.claude/.credentials.json) and queries api.anthropic.com every 5 minutes only while viewed or shown in the menu bar. Never reads browser cookies or stores passwords.")
+                    Text("Reads local Claude Code OAuth credentials read-only (Keychain or ~/.claude/.credentials.json) and queries api.anthropic.com on your configured schedule while enabled. Never reads browser cookies or stores passwords.")
                         .font(Theme.Font.micro)
                         .foregroundStyle(Theme.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)
@@ -268,7 +352,7 @@ struct SettingsView: View {
                         )
                     }
                     .toggleStyle(SwitchToggleStyle(tint: Theme.selection))
-                    Text("Reads local Codex CLI OAuth credentials read-only ($CODEX_HOME/auth.json or ~/.codex/auth.json) and queries chatgpt.com every 5 minutes only while viewed or shown in the menu bar. Never reads browser cookies or refreshes tokens.")
+                    Text("Reads local Codex CLI OAuth credentials read-only ($CODEX_HOME/auth.json or ~/.codex/auth.json) and queries chatgpt.com on your configured schedule while enabled. Never reads browser cookies or refreshes tokens.")
                         .font(Theme.Font.micro)
                         .foregroundStyle(Theme.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)
@@ -284,7 +368,7 @@ struct SettingsView: View {
                         )
                     }
                     .toggleStyle(SwitchToggleStyle(tint: Theme.selection))
-                    Text("Queries your local Antigravity app, IDE, or agy CLI session every 5 minutes via CodexBarCore only while viewed or shown in the menu bar. Never reads browser cookies or stores passwords.")
+                    Text("Queries your local Antigravity app, IDE, or agy CLI session via CodexBarCore on your configured schedule while enabled. Never reads browser cookies or stores passwords.")
                         .font(Theme.Font.micro)
                         .foregroundStyle(Theme.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)

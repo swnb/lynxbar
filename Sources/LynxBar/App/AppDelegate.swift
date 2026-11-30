@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
 
     private let settings: Settings
     private let demandCoordinator: MonitoringDemandCoordinator
+    private let scheduledRefreshCoordinator: ScheduledRefreshCoordinator
     private let cpu: CPUViewModel
     private let memory: MemoryViewModel
     private let disk: DiskViewModel
@@ -72,16 +73,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         self.settings = settings
         let demandCoordinator = MonitoringDemandCoordinator()
         self.demandCoordinator = demandCoordinator
-        self.cpu = CPUViewModel(settings: settings)
-        self.memory = MemoryViewModel(settings: settings)
-        self.disk = DiskViewModel(settings: settings)
-        self.network = NetworkViewModel(settings: settings)
-        self.gpu = GPUViewModel(settings: settings)
-        self.battery = BatteryViewModel(settings: settings)
-        self.process = ProcessViewModel(settings: settings)
-        self.thermal = ThermalViewModel(settings: settings)
-        self.accessoryPower = AccessoryPowerViewModel(settings: settings)
-        self.aiUsage = AIUsageViewModel(settings: settings)
+        let cpu = CPUViewModel(settings: settings)
+        let memory = MemoryViewModel(settings: settings)
+        let disk = DiskViewModel(settings: settings)
+        let network = NetworkViewModel(settings: settings)
+        let gpu = GPUViewModel(settings: settings)
+        let battery = BatteryViewModel(settings: settings)
+        let process = ProcessViewModel(settings: settings)
+        let thermal = ThermalViewModel(settings: settings)
+        let accessoryPower = AccessoryPowerViewModel(settings: settings)
+        let aiUsage = AIUsageViewModel(settings: settings)
+        self.cpu = cpu
+        self.memory = memory
+        self.disk = disk
+        self.network = network
+        self.gpu = gpu
+        self.battery = battery
+        self.process = process
+        self.thermal = thermal
+        self.accessoryPower = accessoryPower
+        self.aiUsage = aiUsage
+        self.scheduledRefreshCoordinator = ScheduledRefreshCoordinator(
+            settings: settings,
+            demandCoordinator: demandCoordinator,
+            wakeRefreshables: [aiUsage, network, disk, battery, gpu]
+        )
         self.diskCleanup = DiskCleanupFeature(demandCoordinator: demandCoordinator)
         let processBridge = RemediationDemandBridge(demandCoordinator: demandCoordinator)
         self.processRemediationDemandBridge = processBridge
@@ -97,11 +113,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         demandCoordinator.onDemandChange = { [weak self] module, isDemanded in
             self?.handleDemandChange(module: module, isDemanded: isDemanded)
         }
+        demandCoordinator.onSamplingModeChange = { [weak self] module, mode in
+            self?.handleSamplingModeChange(module: module, mode: mode)
+        }
     }
 
     /// 把「谁还需要这个模块」的 0↔1 边沿路由到对应 ViewModel 的
-    /// start/stop。networkProcessAttribution 没有独立 ViewModel,路由到
-    /// NetworkViewModel 上与基础采样正交的 startAttribution/stopAttribution。
+    /// start/stop。双速模块（GPU / Battery）由 `handleSamplingModeChange` 驱动；
+    /// `networkProcessAttribution` 路由到 `NetworkViewModel` 的独立归因控制。
     private func handleDemandChange(module: MonitoringModule, isDemanded: Bool) {
         switch module {
         case .cpu:
@@ -110,12 +129,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             isDemanded ? memory.startSampling() : memory.stopSampling()
         case .disk:
             isDemanded ? disk.startSampling() : disk.stopSampling()
+        case .diskActivity:
+            isDemanded ? disk.startActivitySampling() : disk.stopActivitySampling()
+        case .diskProcessAttribution:
+            isDemanded ? disk.startProcessAttribution() : disk.stopProcessAttribution()
         case .network:
             isDemanded ? network.startSampling() : network.stopSampling()
-        case .gpu:
-            isDemanded ? gpu.startSampling() : gpu.stopSampling()
-        case .battery:
-            isDemanded ? battery.startSampling() : battery.stopSampling()
+        case .gpu, .battery:
+            break
         case .process:
             isDemanded ? process.startSampling() : process.stopSampling()
         case .networkProcessAttribution:
@@ -128,6 +149,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             isDemanded ? accessoryPower.startSampling() : accessoryPower.stopSampling()
         case .aiUsage:
             isDemanded ? aiUsage.startSampling() : aiUsage.stopSampling()
+        }
+    }
+
+    /// 将双速模块（Battery / GPU）在 `.stopped` / `.scheduled` / `.live` 间的档位切换路由至对应 ViewModel。
+    private func handleSamplingModeChange(module: MonitoringModule, mode: SamplingMode) {
+        switch module {
+        case .gpu:
+            gpu.setSamplingMode(mode)
+        case .battery:
+            battery.setSamplingMode(mode)
+        default:
+            break
         }
     }
 
@@ -160,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 // 菜单发布订阅可以先建立，但 acquire 必须排在 history load 后。
                 // XCTest 宿主不进入本分支，因此不会因 compact 默认值启动真实采样。
                 menuBarPresenter?.startDemand()
+                scheduledRefreshCoordinator.start()
                 overviewHealthTokens = MonitoringDemandBinding.overviewHealthModules.map { module in
                     demandCoordinator.acquire(module: module, reason: .overviewHealth, owner: self)
                 }
@@ -379,6 +413,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        scheduledRefreshCoordinator.invalidate()
         menuBarPresenter?.invalidate()
         panelHost?.close()
         thermal.stopSampling()

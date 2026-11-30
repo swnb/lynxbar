@@ -333,7 +333,8 @@ actor CodexBarUsageProvider: AIUsageProvider {
         case extra
     }
 
-    /// Normalizes a `CodexBarCore.RateWindow` (`0...100` percent) into a clamped `0...1` `AIQuotaWindow`.
+    /// Normalizes a `CodexBarCore.RateWindow` (`0...100` percent) into a clamped `0...1` `AIQuotaWindow`
+    /// and discards non-positive Unix epoch sentinel reset timestamps (e.g., `1970-01-01T00:00:00Z`).
     private nonisolated static func mapRateWindow(
         _ window: RateWindow,
         defaultID: String,
@@ -351,7 +352,7 @@ actor CodexBarUsageProvider: AIUsageProvider {
             kind: defaultKind,
             title: title,
             usedRatio: ratio,
-            resetsAt: window.resetsAt
+            resetsAt: AIQuotaWindow.sanitizedResetDate(window.resetsAt)
         )
     }
 

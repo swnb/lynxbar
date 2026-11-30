@@ -41,15 +41,32 @@ struct AIUsageProviderState: Equatable, Sendable {
 }
 
 /// Demand-driven view model coordinating privacy-gated multi-provider AI subscription quota polling,
-/// per-provider single-flight deduplication, cooldown/throttling, 429 exponential backoff, and stale-while-error retention.
+/// configurable background refresh cadences, per-provider single-flight deduplication, cooldown/throttling,
+/// 429 exponential backoff, and stale-while-error retention.
 @MainActor
-final class AIUsageViewModel: ObservableObject, DemandDrivenModule {
+final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRefreshable {
     static let normalPollInterval: TimeInterval = 300
     static let cooldownInterval: TimeInterval = 60
     static let manualRefreshThrottle: TimeInterval = 5
     static let backoffSchedule: [TimeInterval] = [300, 600, 1_200, 1_800]
     static let maxRetryAfterDelay: TimeInterval = 3_600
     static let menuBarTTL: TimeInterval = 900
+
+    /// Computes the menu bar freshness TTL for `interval`, keeping at least 15 minutes (900s) and `3x` the active cadence.
+    static func menuBarTTL(for interval: ScheduledRefreshInterval) -> TimeInterval {
+        guard let seconds = interval.seconds else {
+            return menuBarTTL
+        }
+        return max(menuBarTTL, seconds * 3)
+    }
+
+    /// Computes the effective cooldown interval used to throttle rapid reopen bursts without blocking short user cadences.
+    static func effectiveCooldownInterval(for interval: ScheduledRefreshInterval) -> TimeInterval {
+        guard let seconds = interval.seconds else {
+            return cooldownInterval
+        }
+        return min(cooldownInterval, seconds * 0.5)
+    }
 
     /// Isolated per-provider background task and backoff/cache runtime state.
     private struct ProviderRuntime: Sendable {
@@ -63,6 +80,7 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule {
 
     @Published private(set) var providerStates: [AIUsageProviderID: AIUsageProviderState]
     @Published private(set) var displayStyle: AIQuotaDisplayStyle
+    @Published private(set) var refreshInterval: ScheduledRefreshInterval
 
     // MARK: - Temporary Single-Provider Compatibility Shims
 
@@ -112,6 +130,7 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule {
         self.sleeper = sleeper
         self.now = now
         self.displayStyle = settings.aiQuotaDisplayStyle
+        self.refreshInterval = settings.aiUsageRefreshInterval
 
         let initialEnabled = Set(settings.enabledAIUsageProviders)
         self.enabledProviders = initialEnabled
@@ -231,6 +250,32 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule {
     /// Updates the quota display style (`remaining` vs `used`) on this view model's injected `Settings`.
     func setDisplayStyle(_ style: AIQuotaDisplayStyle) {
         settings.aiQuotaDisplayStyle = style
+    }
+
+    /// Updates the background scheduled refresh interval on this view model's injected `Settings`.
+    func setRefreshInterval(_ interval: ScheduledRefreshInterval) {
+        settings.aiUsageRefreshInterval = interval
+    }
+
+    /// Triggers a single-flight catch-up refresh after macOS wakes from sleep for enabled providers whose interval has elapsed.
+    func refreshAfterSystemWakeIfDue() {
+        guard isRunning, let intervalSeconds = refreshInterval.seconds else { return }
+        let currentTime = now()
+        for providerID in enabledProviderIDs where providers[providerID] != nil {
+            if runtimeStates[providerID]?.inFlightFetchTask != nil {
+                continue
+            }
+            if providerStates[providerID]?.lastError?.stopsAutomaticRetry == true {
+                continue
+            }
+            if let lastSuccess = providerStates[providerID]?.lastSuccessfulFetchAt {
+                let elapsed = currentTime.timeIntervalSince(lastSuccess)
+                if elapsed >= 0, elapsed < intervalSeconds {
+                    continue
+                }
+            }
+            schedulePolling(for: providerID, respectCooldown: false, initialWait: nil)
+        }
     }
 
     /// Returns currently enabled provider identifiers in canonical `AIUsageProviderID.allCases` order.
@@ -529,6 +574,54 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule {
                 self?.displayStyle = style
             }
             .store(in: &cancellables)
+
+        settings.$aiUsageRefreshInterval
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] interval in
+                self?.handleRefreshIntervalChange(interval)
+            }
+            .store(in: &cancellables)
+    }
+
+    /// Reconciles active per-provider polling timers when the user changes `aiUsageRefreshInterval`.
+    private func handleRefreshIntervalChange(_ interval: ScheduledRefreshInterval) {
+        refreshInterval = interval
+        guard isRunning else { return }
+
+        let currentTime = now()
+        for providerID in enabledProviderIDs where providers[providerID] != nil {
+            guard let intervalSeconds = interval.seconds else {
+                var runtime = runtimeStates[providerID] ?? ProviderRuntime()
+                if runtime.inFlightFetchTask == nil {
+                    runtime.pollingTask?.cancel()
+                    runtime.pollingTask = nil
+                    runtimeStates[providerID] = runtime
+                }
+                continue
+            }
+
+            if providerStates[providerID]?.lastError?.stopsAutomaticRetry == true {
+                continue
+            }
+
+            if runtimeStates[providerID]?.inFlightFetchTask != nil {
+                schedulePolling(for: providerID, respectCooldown: false, initialWait: nil)
+                continue
+            }
+
+            if providerStates[providerID]?.lastError == nil,
+               let lastSuccess = providerStates[providerID]?.lastSuccessfulFetchAt {
+                let elapsed = currentTime.timeIntervalSince(lastSuccess)
+                if elapsed >= 0, elapsed < intervalSeconds {
+                    let remaining = max(1, intervalSeconds - elapsed)
+                    schedulePolling(for: providerID, respectCooldown: false, initialWait: remaining)
+                    continue
+                }
+            }
+
+            schedulePolling(for: providerID, respectCooldown: false, initialWait: nil)
+        }
     }
 
     /// Handles live changes for a single provider toggle without disturbing sibling providers.
@@ -611,14 +704,22 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule {
            let lastSuccess = providerStates[providerID]?.lastSuccessfulFetchAt,
            let cached = runtimeStates[providerID]?.lastCachedSnapshot {
             let elapsed = now().timeIntervalSince(lastSuccess)
-            if elapsed >= 0, elapsed < Self.cooldownInterval {
+            let cooldown = Self.effectiveCooldownInterval(for: refreshInterval)
+            if elapsed >= 0, elapsed < cooldown {
                 if var current = providerStates[providerID] {
                     current.state = .loaded(cached)
                     current.lastError = nil
                     providerStates[providerID] = current
                 }
                 syncCompatibilityShims()
-                effectiveInitialWait = max(1, Self.normalPollInterval - elapsed)
+                guard let activeSeconds = refreshInterval.seconds else {
+                    var runtime = runtimeStates[providerID] ?? ProviderRuntime()
+                    runtime.pollingTask?.cancel()
+                    runtime.pollingTask = nil
+                    runtimeStates[providerID] = runtime
+                    return
+                }
+                effectiveInitialWait = max(1, activeSeconds - elapsed)
             }
         }
 
@@ -803,14 +904,15 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule {
         switch result {
         case .success:
             runtime.consecutiveFailureCount = 0
-            return Self.normalPollInterval
+            return refreshInterval.seconds
 
         case .failure(let error):
-            guard !error.stopsAutomaticRetry else {
+            guard let activeSeconds = refreshInterval.seconds,
+                  !error.stopsAutomaticRetry else {
                 return nil
             }
             let index = min(runtime.consecutiveFailureCount, Self.backoffSchedule.count - 1)
-            let backoffDelay = Self.backoffSchedule[index]
+            let backoffDelay = max(Self.backoffSchedule[index], activeSeconds)
             runtime.consecutiveFailureCount += 1
 
             if case .rateLimited(let retryAfter) = error,

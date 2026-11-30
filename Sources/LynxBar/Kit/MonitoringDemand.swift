@@ -9,6 +9,10 @@ enum MonitoringModule: String, CaseIterable, Sendable {
     case cpu
     case memory
     case disk
+    /// 物理磁盘秒级读写吞吐与 IOPS（IOKit）；仅在磁盘详情页可见时按需采样。
+    case diskActivity
+    /// 进程级磁盘读写归因（libproc）；仅在磁盘详情页可见时按需采样。
+    case diskProcessAttribution
     case network
     case gpu
     case battery
@@ -35,7 +39,24 @@ enum DemandReason: Hashable, Sendable {
     case menuBar
     /// 修复动作的预览与验证期间的临时采样。
     case remediation(HealthIssueKind)
+    /// 后台定时更新租约：隐藏窗口或切换 Tab 时不中断在途请求与周期更新。
+    case scheduledRefresh
     // 未来：case alert(AlertRuleID) —— 本 change 不实现通知。
+}
+
+/// 模块当前的采样档位。
+///
+/// 用于支持双速采样（例如 Battery / GPU）：前台或菜单栏可见时跑实时频率（`.live`），
+/// 仅后台定时更新存活时自动降档为低频采样（`.scheduled`），避免后台高功耗空转。
+enum SamplingMode: Equatable, Sendable {
+    case stopped
+    case scheduled
+    case live
+
+    /// 指示模块当前是否处于活跃采样状态（`.scheduled` 或 `.live`）。
+    var isActive: Bool {
+        self != .stopped
+    }
 }
 
 /// demand 的持有者。用对象身份参与幂等键，因此必须是引用类型。
@@ -74,6 +95,8 @@ final class DemandToken {
 final class MonitoringDemandCoordinator {
     /// 模块的 demand 从 0 变 1 时传 true，从 1 变 0 时传 false。
     var onDemandChange: ((MonitoringModule, Bool) -> Void)?
+    /// 模块的采样档位在 `.stopped` / `.scheduled` / `.live` 之间变化时触发。
+    var onSamplingModeChange: ((MonitoringModule, SamplingMode) -> Void)?
 
     private struct DemandKey: Hashable {
         let module: MonitoringModule
@@ -111,9 +134,12 @@ final class MonitoringDemandCoordinator {
     /// key 的 token 数 0→1／1→0 时才增减，幂等性体现为模块级 count 不为同一 key 重复累加。
     private var issuedTokens: [DemandKey: Int] = [:]
     private var counts: [MonitoringModule: Int] = [:]
+    private var liveCounts: [MonitoringModule: Int] = [:]
+    private var scheduledCounts: [MonitoringModule: Int] = [:]
 
     init() {}
 
+    /// 为指定模块登记一份按需或后台定时更新租约，必要时触发 `0 -> 1` 启停边沿与采样档位切换。
     func acquire(
         module: MonitoringModule,
         reason: DemandReason,
@@ -124,10 +150,20 @@ final class MonitoringDemandCoordinator {
         let updatedKeyCount = (issuedTokens[key] ?? 0) + 1
         issuedTokens[key] = updatedKeyCount
         if updatedKeyCount == 1 {
+            let previousMode = samplingMode(for: module)
             let updatedModuleCount = (counts[module] ?? 0) + 1
             counts[module] = updatedModuleCount
+            if reason == .scheduledRefresh {
+                scheduledCounts[module] = (scheduledCounts[module] ?? 0) + 1
+            } else {
+                liveCounts[module] = (liveCounts[module] ?? 0) + 1
+            }
+            let nextMode = samplingMode(for: module)
             if updatedModuleCount == 1 {
                 onDemandChange?(module, true)
+            }
+            if nextMode != previousMode {
+                onSamplingModeChange?(module, nextMode)
             }
         }
 
@@ -141,15 +177,36 @@ final class MonitoringDemandCoordinator {
         counts[module] ?? 0
     }
 
+    /// 返回指定模块当前的采样档位：存在非后台需求时为 `.live`，仅后台定时时为 `.scheduled`，否则 `.stopped`。
+    func samplingMode(for module: MonitoringModule) -> SamplingMode {
+        if (liveCounts[module] ?? 0) > 0 {
+            return .live
+        }
+        if (scheduledCounts[module] ?? 0) > 0 {
+            return .scheduled
+        }
+        return .stopped
+    }
+
     private func release(_ key: DemandKey) {
         guard let currentKeyCount = issuedTokens[key], currentKeyCount > 0 else { return }
 
         guard currentKeyCount > 1 else {
+            let previousMode = samplingMode(for: key.module)
             issuedTokens.removeValue(forKey: key)
             let updatedModuleCount = max(0, (counts[key.module] ?? 0) - 1)
             counts[key.module] = updatedModuleCount
+            if key.reason == .scheduledRefresh {
+                scheduledCounts[key.module] = max(0, (scheduledCounts[key.module] ?? 0) - 1)
+            } else {
+                liveCounts[key.module] = max(0, (liveCounts[key.module] ?? 0) - 1)
+            }
+            let nextMode = samplingMode(for: key.module)
             if updatedModuleCount == 0 {
                 onDemandChange?(key.module, false)
+            }
+            if nextMode != previousMode {
+                onSamplingModeChange?(key.module, nextMode)
             }
             return
         }
@@ -166,4 +223,11 @@ final class MonitoringDemandCoordinator {
 protocol DemandDrivenModule: AnyObject {
     func startSampling()
     func stopSampling()
+}
+
+/// 支持区分前台实时档（`.live`）与后台低频定时档（`.scheduled`）的双速采样模块。
+@MainActor
+protocol DualRateDemandModule: DemandDrivenModule {
+    /// 切换模块采样档位；`.stopped` 停止新采样但不清空历史，`.scheduled` 与 `.live` 分别使用后台低频与前台实时节奏。
+    func setSamplingMode(_ mode: SamplingMode)
 }

@@ -58,6 +58,58 @@ final class AIUsageModelsTests: XCTestCase {
         XCTAssertEqual(normal.displayedRatio(style: .remaining), 0.65, accuracy: 0.0001)
     }
 
+    /// Verifies `AIQuotaWindow` strips epoch-zero and negative sentinel `resetsAt` timestamps
+    /// and `AIUsagePanelView.resetText` suppresses missing, sentinel, or elapsed timestamps.
+    func testQuotaWindowAndPanelResetTextSuppressEpochSentinelsAndElapsedDates() {
+        let epochZeroWindow = AIQuotaWindow(
+            id: "epoch0",
+            kind: .session5h,
+            title: "Claude/GPT 5-hour",
+            usedRatio: 0.0,
+            resetsAt: Date(timeIntervalSince1970: 0)
+        )
+        XCTAssertNil(epochZeroWindow.resetsAt)
+
+        let negativeEpochWindow = AIQuotaWindow(
+            id: "neg_epoch",
+            kind: .weekly7d,
+            title: "Claude/GPT weekly",
+            usedRatio: 0.0,
+            resetsAt: Date(timeIntervalSince1970: -3_600)
+        )
+        XCTAssertNil(negativeEpochWindow.resetsAt)
+
+        let distantPastWindow = AIQuotaWindow(
+            id: "past",
+            kind: .modelQuota,
+            title: "Claude and GPT",
+            usedRatio: 0.0,
+            resetsAt: .distantPast
+        )
+        XCTAssertNil(distantPastWindow.resetsAt)
+
+        let validReset = baseNow.addingTimeInterval(41 * 60)
+        let activeWindow = AIQuotaWindow(
+            id: "active",
+            kind: .session5h,
+            title: "Gemini 5-hour",
+            usedRatio: 0.834,
+            resetsAt: validReset
+        )
+        XCTAssertEqual(activeWindow.resetsAt, validReset)
+
+        XCTAssertNil(AIUsagePanelView.resetText(for: nil, now: baseNow))
+        XCTAssertNil(AIUsagePanelView.resetText(for: Date(timeIntervalSince1970: 0), now: baseNow))
+        XCTAssertNil(AIUsagePanelView.resetText(for: .distantPast, now: baseNow))
+        XCTAssertNil(AIUsagePanelView.resetText(for: baseNow, now: baseNow))
+        XCTAssertNil(AIUsagePanelView.resetText(for: baseNow.addingTimeInterval(-1), now: baseNow))
+
+        let formatted = AIUsagePanelView.resetText(for: validReset, now: baseNow)
+        XCTAssertNotNil(formatted)
+        XCTAssertTrue(formatted?.contains("41m") == true, "Expected future reset label to include duration, got \(String(describing: formatted))")
+        XCTAssertFalse(formatted?.contains("1970") == true)
+    }
+
     /// Verifies backward-compatible `AIProviderQuotaSnapshot` initializer and new `credits`/`accountLabel` fields.
     func testQuotaSnapshotInitializerAndCreditsSummary() {
         let primary = AIQuotaWindow(id: "p", kind: .session5h, title: "5h", usedRatio: 0.2, resetsAt: nil)

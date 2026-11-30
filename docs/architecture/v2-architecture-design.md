@@ -3,7 +3,7 @@
 > **状态**：V2 核心架构、`LynxBar` 品牌重命名（M2）、Change F 技术债收尾（M3）及 Opt-in AI 订阅配额模块（M4）均已实施；当前架构基线与实现规格对齐 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)  
 > **实施边界说明**：按需采样、双外观语义 `Theme`、GPU / 电池 / 热状态、`AccessoryPower`、Trash-safe `DiskCleanup`、`history-v3.plist` 有界历史、`LynxBar` 全局品牌与图标脚手架（`com.swnb.LynxBar`）、`os.Logger` 结构化诊断、`Public IP` 默认关闭、`LynxBar.entitlements`、外观偏好（`System / Dark / Light`）及 AI 订阅配额模块（`AIUsage`）均已在当前代码基线落地。  
 > **适用范围**：LynxBar macOS 菜单栏系统监控面板（`App/`、`Kit/`、`Providers/`、`Modules/`）  
-> **关联规划**：AI 订阅配额监控、Change F 收尾与开源标准化方案见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)；CPU 进程排行与本地持久化加固方案见 [`cpu-ranking-and-persistence-plan.md`](./cpu-ranking-and-persistence-plan.md)
+> **关联规划**：统一后台定时更新方案见 [`background-scheduled-refresh-plan.md`](./background-scheduled-refresh-plan.md)；AI 订阅配额监控、Change F 收尾与开源标准化方案见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)；CPU 进程排行与本地持久化加固方案见 [`cpu-ranking-and-persistence-plan.md`](./cpu-ranking-and-persistence-plan.md)
 
 ---
 
@@ -33,7 +33,7 @@
 ### 边界与非目标
 
 - 不将“内存容量已用比例”伪装成 macOS memory pressure。
-- 不伪造未建立可靠系统来源的指标（如磁盘 I/O 吞吐 / IOPS 曲线）；磁盘面板只展示真实容量与历史。
+- 不伪造未建立可靠系统来源的指标（如单文件精确写入速率或私有 SMART 寿命）；磁盘容量与物理磁盘 I/O 吞吐、进程磁盘归因严格分口径展示。
 - 不静默终止进程、不静默自动删除文件（所有磁盘清理仅通过确认后移至废纸篓执行）、不修改系统网络或内存配置。
 - 不引入 Web UI、常驻后台 daemon、远程数据库或第三方运行时依赖。
 
@@ -63,7 +63,7 @@
 
 - **CPU**：当前总使用率与 `1m / 1h / 5h / 1d` 趋势、per-core 占用分布（识别“总体不高但单核饱和”）、简洁 load average 摘要、高占用进程排行，以及公开系统热状态上下文。
 - **Memory**：以 macOS 事件驱动的 memory pressure 作为首要状态；容量占用趋势、Swap、compressed memory 与高内存进程作为次级解释，不把容量比例误称为压力。
-- **Disk**：聚焦根挂载点 `/` 的 `used / free / total` 与容量趋势（`1h / 1d / 1w`），采用独立低频采样 cadence（默认 10 分钟，可选 1 小时 / 1 天）并明确标注“容量趋势 · 非磁盘 I/O”；其余挂载卷折叠在 `Advanced volumes`；提供 Trash-safe `DiskCleanup`（`Review Files…`）入口，先预览普通文件并由用户确认后再移入废纸篓。
+- **Disk**：首屏同页融合“慢变量容量 + 快变量读写活动”——顶部聚焦根挂载点 `/` 的 `used / free / total` 与健康状态，紧接物理磁盘实时读取/写入速率与 IOPS、读写吞吐趋势（独立 `1m / 1h / 5h / 1d` 范围 + 区间累计读/写总量，读取青绿带面积填充、写入琥珀实线）与当前用户进程磁盘读写排行（点击进程行可按需打开「写入目标」Sheet 查看该进程当前持有的可写常规文件句柄与工作目录）；下滑查看 Trash-safe `DiskCleanup`（`Review Files…`，空间紧张时自动置顶至容量卡正下方）、独立低频采样（默认 10 分钟，可选 1 小时 / 1 天）的容量趋势（`1h / 1d / 1w`），以及折叠的 `Disks & volumes`（物理盘明细 + 其余挂载卷）。
 - **Network**：聚焦系统默认路由所对应的主物理接口，展示下载 / 上传速率、双方向趋势（下载固定青色实线配柔和面积填充 `areaOpacity: 0.15`、上传固定琥珀/黄色实线 `areaOpacity: 0`，并通过 `NetworkSeriesLegend` 提供图例与 VoiceOver 方向语义 `"Download uses cyan solid; upload uses yellow solid"`）、`1m / 1h / 5h / 1d` 范围、可一键精确复制的 `Public IP`（默认关闭的 opt-in 查询）、`Primary private IP` 与 `MAC address`，以及折叠的 `Advanced interfaces`。
 - **GPU / Battery / Thermal / AccessoryPower（V2 后扩展）**：
   - `GPU`：GPU 利用率与硬件状态趋势，配合热状态上下文。
@@ -78,12 +78,13 @@
 
 LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 UI 可见性、菜单栏状态槽、常驻健康评估和临时修复预览解耦为引用计数式的按需采样驱动：
 
-- **模块与页面分离**：`MonitoringModule`（采样单元，如 `.cpu`、`.memory`、`.disk`、`.network`、`.gpu`、`.battery`、`.process`、`.networkProcessAttribution`、`.thermal`、`.numericTemperature`、`.accessoryPower`、`.aiUsage`）与 `DashboardSection`（导航目的地）独立建模，避免单页切换触发无关的昂贵采样（例如仅在 `.network` 面板打开时才按需启用 `networkProcessAttribution`，`.aiUsage` 不在 `overviewHealthModules` 中且受 `aiUsageEnabled` 默认关闭门控）。
-- **四类需求来源（`DemandReason`）**：
+- **模块与页面分离**：`MonitoringModule`（采样单元，如 `.cpu`、`.memory`、`.disk`、`.diskActivity`、`.diskProcessAttribution`、`.network`、`.gpu`、`.battery`、`.process`、`.networkProcessAttribution`、`.thermal`、`.numericTemperature`、`.accessoryPower`、`.aiUsage`）与 `DashboardSection`（导航目的地）独立建模，避免单页切换触发无关的昂贵采样（例如仅在 `.disk` 面板打开时才按需启用 `.diskActivity` / `.diskProcessAttribution`，仅在 `.network` 面板打开时才按需启用 `networkProcessAttribution`，`.aiUsage` 不在 `overviewHealthModules` 中且受 `aiUsageEnabled` 默认关闭门控）。
+- **五类需求来源（`DemandReason`）与双速采样档位（`SamplingMode`）**：
   - `.panel(DashboardSection)`：当前面板打开且可见的详情页；面板关闭后自动释放对应 token。
   - `.overviewHealth`：`Overview` 健康评估所需的常驻低开销信号（`[.cpu, .memory, .disk, .network, .thermal]`，不包含 `process` 或其他高成本轮询模块）。
   - `.menuBar`：菜单栏已启用状态槽所持有的长生命周期 lease token。
   - `.remediation(HealthIssueKind)`：修复动作预览与复测期间的临时采样。
+  - `.scheduledRefresh`：由 `ScheduledRefreshCoordinator` 持有的后台定时更新租约；窗口隐藏或切换 Tab 时不中断在途请求与周期更新。当模块仅持有 `.scheduledRefresh` 而无前台/菜单栏需求时，实时型模块（如 `Battery` / `GPU`）自动降档为 `.scheduled` 低频采样，可见时再切回 `.live` 实时采样。
 - **生命周期约束**：
   - 仅由长生命周期宿主（如 `AppDelegate`、`PanelHost`、协调器对象）作为 `MonitoringDemandOwner` 持有 `DemandToken`，禁止短生命周期的 SwiftUI `View` 结构体直接持有或调用 `acquire`。
   - `startSampling()` 在需求 `0 → 1` 边沿触发并立即采集一次样本；`stopSampling()` 在 `1 → 0` 边沿触发，只停止新采样，不得清空已积累的有界历史或差值基线。
@@ -100,6 +101,8 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **Memory pressure** | 系统发布的 `normal / warning / critical` 事件；首次事件前为 `unknown` | `DispatchSource.makeMemoryPressureSource` | 自定义容量阈值 |
 | **Swap** | 当前 `used / total` | `vm.swapusage` | 物理内存占用 |
 | **Disk capacity** | 根挂载点 `/` 的 `total`、`available` 与 `used`（`used = total - available`） | `getmntinfo` 真实文件系统记录 | 吞吐、IOPS、读写延迟 |
+| **Disk activity & IOPS** | 全部真实物理块设备（排除 `.dmg`/RAM disk 等虚拟介质）相邻采样间的 64 位读写字节与操作计数差值 / 实际采样间隔；热插拔或回退时重建单盘基线 | IOKit `IOBlockStorageDriver` (`Statistics`) + `IOMedia` | 单文件写入速率、SSD SMART 寿命 |
+| **Disk process I/O & write targets** | 当前登录用户进程的累计磁盘读写字节差值速率，以及按需点击单进程时其当前持有的可写常规文件句柄（`FWRITE` + `S_IFREG`）与工作目录 | `libproc`（`proc_pid_rusage` / `RUSAGE_INFO_V4`、`PROC_PIDLISTFDS`、`PROC_PIDFDVNODEPATHINFO`、`PROC_PIDVNODEPATHINFO`） | `root`/系统守护进程 I/O、极短命临时文件、单文件 MB/s |
 | **Network rate** | 同一主接口相邻累计 byte counter 差值 / 实际采样间隔；接口切换时重建 baseline | `sysctl`（`IFMIB_IFDATA` / `ifmibdata`，64 位字节计数）+ `getifaddrs`（地址 / MAC / flags） | 所有接口总流量、网络质量 |
 | **Primary interface** | 优先取默认 IPv4 路由的 `PrimaryInterface`；否则从 up、running、有地址的物理接口中按名称确定性选择 | `SystemConfiguration` + `getifaddrs` | 永远固定为 `en0` |
 | **Public IP** | 默认关闭的 opt-in HTTPS 查询结果；关闭开关或关闭状态启动时清除本地缓存 | 公网 IP 查询端点 | 本地接口地址 |
@@ -186,7 +189,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **各资源详情与视图模型** | `Modules/CPU/`、`Modules/Memory/`、`Modules/Disk/`、`Modules/Network/`、`Modules/GPU/`、`Modules/Battery/`、`Modules/Process/`、`Modules/Thermal/`、`Modules/Settings/`、`Modules/About/` |
 | **Trash-safe 磁盘安全清理** | `Modules/DiskCleanup/`、`Providers/DiskCleanup/` |
 | **AI 订阅额度监控（Opt-in）** | `Providers/AIUsage/`、`Modules/AIUsage/` |
-| **系统指标 Providers** | `Providers/CPUProvider.swift`、`Providers/MemoryProvider.swift`、`Providers/DiskProvider.swift`、`Providers/NetworkProvider.swift`、`Providers/NetworkProcessProvider.swift`、`Providers/GPUProvider.swift`、`Providers/BatteryProvider.swift`、`Providers/ProcessProvider.swift`、`Providers/Thermal/`、`Providers/AccessoryPower/` |
+| **系统指标 Providers** | `Providers/CPUProvider.swift`、`Providers/MemoryProvider.swift`、`Providers/DiskProvider.swift`、`Providers/DiskActivityProvider.swift`、`Providers/DiskProcessProvider.swift`、`Providers/NetworkProvider.swift`、`Providers/NetworkProcessProvider.swift`、`Providers/GPUProvider.swift`、`Providers/BatteryProvider.swift`、`Providers/ProcessProvider.swift`、`Providers/Thermal/`、`Providers/AccessoryPower/` |
 
 ---
 

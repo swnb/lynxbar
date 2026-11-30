@@ -95,7 +95,7 @@ struct AIUsagePanelView: View {
                     }
                     .padding(.vertical, 4)
 
-                    Text("No credential files or Keychain items are read while a provider is off. Quota fetches only run while this tab, Overview, or a menu bar AI slot is active.")
+                    Text("No credential files or Keychain items are read while a provider is off. Enabled providers refresh in the background on your chosen schedule, or only when opened if set to On open.")
                         .font(Theme.Font.micro)
                         .foregroundStyle(Theme.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)
@@ -356,7 +356,7 @@ struct AIUsagePanelView: View {
 
                 Spacer(minLength: 4)
 
-                if let resetLabel = resetText(for: window.resetsAt) {
+                if let resetLabel = Self.resetText(for: window.resetsAt) {
                     Text(resetLabel)
                         .font(Theme.Font.micro)
                         .foregroundStyle(Theme.mutedInk)
@@ -434,7 +434,7 @@ struct AIUsagePanelView: View {
         }
     }
 
-    /// Footer card exposing inline display-style switching (`LynxSegmentedPill`), Settings jump, and privacy boundary.
+    /// Footer card exposing inline display-style switching, background refresh interval picker, Settings jump, and privacy boundary.
     private var footerCard: some View {
         V2Card {
             V2InsetCardContent(verticalPadding: 8) {
@@ -454,6 +454,30 @@ struct AIUsagePanelView: View {
                             itemHeight: 19,
                             onSelect: { viewModel.setDisplayStyle($0) }
                         )
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Background refresh")
+                            .font(Theme.Font.micro.weight(.medium))
+                            .foregroundStyle(Theme.secondaryInk)
+
+                        Spacer()
+
+                        Picker(
+                            "AI quota refresh interval",
+                            selection: Binding(
+                                get: { viewModel.refreshInterval },
+                                set: { viewModel.setRefreshInterval($0) }
+                            )
+                        ) {
+                            ForEach(Settings.aiUsageRefreshIntervals) { interval in
+                                Text(LocalizedStringKey(interval.onOpenShortLabelKey))
+                                    .tag(interval)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.mini)
+                        .frame(width: 96)
                     }
 
                     HStack(alignment: .center, spacing: 8) {
@@ -498,8 +522,9 @@ struct AIUsagePanelView: View {
         return windows
     }
 
-    /// Tooltip text describing refresh status for one provider or across all enabled providers.
+    /// Tooltip text describing refresh status and active background schedule for one provider or all enabled providers.
     private func refreshHelp(for state: AIUsageProviderState?) -> String {
+        let schedule = NSLocalizedString(viewModel.refreshInterval.scheduleLabelKey, comment: "")
         if let state {
             if state.isRefreshing {
                 return NSLocalizedString("Refreshing AI quota…", comment: "")
@@ -509,11 +534,15 @@ struct AIUsagePanelView: View {
             }
             if let fetchedAt = state.lastSuccessfulFetchAt {
                 return String(
-                    format: NSLocalizedString("Refresh now · last updated %@", comment: ""),
-                    Formatters.clockTime(fetchedAt)
+                    format: NSLocalizedString("Refresh now · last updated %@ · %@", comment: ""),
+                    Formatters.clockTime(fetchedAt),
+                    schedule
                 )
             }
-            return NSLocalizedString("Refresh AI quota", comment: "")
+            return String(
+                format: NSLocalizedString("Refresh now · %@", comment: ""),
+                schedule
+            )
         }
 
         if enabledProviderIDs.contains(where: { viewModel.isRefreshing(for: $0) }) {
@@ -524,11 +553,15 @@ struct AIUsagePanelView: View {
         }
         if let latest = enabledProviderIDs.compactMap({ viewModel.lastSuccessfulFetchAt(for: $0) }).max() {
             return String(
-                format: NSLocalizedString("Refresh now · last updated %@", comment: ""),
-                Formatters.clockTime(latest)
+                format: NSLocalizedString("Refresh now · last updated %@ · %@", comment: ""),
+                Formatters.clockTime(latest),
+                schedule
             )
         }
-        return NSLocalizedString("Refresh AI quota", comment: "")
+        return String(
+            format: NSLocalizedString("Refresh now · %@", comment: ""),
+            schedule
+        )
     }
 
     /// Maps remaining ratio to green (`>30%`), amber (`10%...30%`), or red (`<=10%`).
@@ -538,20 +571,16 @@ struct AIUsagePanelView: View {
         return Theme.health
     }
 
-    /// Formats a window's reset countdown and timestamp using `Date.FormatStyle` without allocating formatters.
-    private func resetText(for date: Date?) -> String? {
-        guard let date else { return nil }
-        let remaining = date.timeIntervalSinceNow
-        if remaining > 0 {
-            return String(
-                format: NSLocalizedString("Resets in %@ · %@", comment: ""),
-                Formatters.duration(remaining),
-                date.formatted(date: .omitted, time: .shortened)
-            )
-        }
+    /// Formats a future window reset countdown and local clock time using `Date.FormatStyle`,
+    /// returning `nil` for missing, epoch-sentinel (`<= 0`), or already-elapsed timestamps.
+    nonisolated static func resetText(for date: Date?, now: Date = Date()) -> String? {
+        guard let validDate = AIQuotaWindow.sanitizedResetDate(date) else { return nil }
+        let remaining = validDate.timeIntervalSince(now)
+        guard remaining.isFinite, remaining > 0 else { return nil }
         return String(
-            format: NSLocalizedString("Resets %@", comment: ""),
-            date.formatted(date: .numeric, time: .shortened)
+            format: NSLocalizedString("Resets in %@ · %@", comment: ""),
+            Formatters.duration(remaining),
+            validDate.formatted(date: .omitted, time: .shortened)
         )
     }
 

@@ -36,6 +36,20 @@ final class MonitoringDemandBindingTests: XCTestCase {
         }
     }
 
+    func testOnlyDiskPanelDemandsDiskActivityAndProcessAttribution() {
+        for section in DashboardSection.allCases {
+            let modules = MonitoringDemandBinding.modules(for: section)
+            XCTAssertEqual(
+                modules.contains(.diskActivity), section == .disk,
+                "\(section) 对磁盘实时活动的需求判定错误"
+            )
+            XCTAssertEqual(
+                modules.contains(.diskProcessAttribution), section == .disk,
+                "\(section) 对磁盘进程归因的需求判定错误"
+            )
+        }
+    }
+
     func testSettingsSectionDemandsNothing() {
         XCTAssertTrue(MonitoringDemandBinding.modules(for: .settings).isEmpty)
     }
@@ -49,7 +63,7 @@ final class MonitoringDemandBindingTests: XCTestCase {
 
     func testOverviewHealthDoesNotDemandExpensiveModules() {
         let health = Set(MonitoringDemandBinding.overviewHealthModules)
-        for expensive in [MonitoringModule.gpu, .battery, .process, .networkProcessAttribution, .numericTemperature, .accessoryPower, .aiUsage] {
+        for expensive in [MonitoringModule.gpu, .battery, .process, .diskActivity, .diskProcessAttribution, .networkProcessAttribution, .numericTemperature, .accessoryPower, .aiUsage] {
             XCTAssertFalse(
                 health.contains(expensive),
                 "\(expensive) 是昂贵模块，不得由常驻的 overviewHealth 需求"

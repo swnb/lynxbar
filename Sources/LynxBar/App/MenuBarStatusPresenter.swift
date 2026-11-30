@@ -90,7 +90,8 @@ final class MenuBarStatusPresenter {
             claudeEnabled: settings.claudeUsageEnabled,
             codexEnabled: settings.codexUsageEnabled,
             antigravityEnabled: settings.antigravityUsageEnabled,
-            displayStyle: settings.aiQuotaDisplayStyle
+            displayStyle: settings.aiQuotaDisplayStyle,
+            refreshInterval: settings.aiUsageRefreshInterval
         )
         self.init(
             settings: settings,
@@ -144,7 +145,7 @@ final class MenuBarStatusPresenter {
                         : .aiQuotas(
                             entries,
                             displayStyle: aiSettingsMirror.displayStyle,
-                            staleAfter: AIUsageViewModel.menuBarTTL
+                            staleAfter: AIUsageViewModel.menuBarTTL(for: aiSettingsMirror.refreshInterval)
                         )
                 } else {
                     readings[.aiUsage] = .unavailable
@@ -212,6 +213,9 @@ final class MenuBarStatusPresenter {
         }
         observe(settings.$aiQuotaDisplayStyle.removeDuplicates()) { style in
             aiSettingsMirror.displayStyle = style
+        }
+        observe(settings.$aiUsageRefreshInterval.removeDuplicates()) { interval in
+            aiSettingsMirror.refreshInterval = interval
         }
         observeAfterPublication(disk.$lastSuccessfulSampleAt)
         observeAfterPublication(disk.$lastSampleFailed)
@@ -341,18 +345,21 @@ private final class AIUsageMenuBarSettingsMirror {
     var codexEnabled: Bool
     var antigravityEnabled: Bool
     var displayStyle: AIQuotaDisplayStyle
+    var refreshInterval: ScheduledRefreshInterval
 
     /// Creates a synchronous snapshot of AI quota settings for the menu bar presenter.
     init(
         claudeEnabled: Bool,
         codexEnabled: Bool,
         antigravityEnabled: Bool,
-        displayStyle: AIQuotaDisplayStyle
+        displayStyle: AIQuotaDisplayStyle,
+        refreshInterval: ScheduledRefreshInterval
     ) {
         self.claudeEnabled = claudeEnabled
         self.codexEnabled = codexEnabled
         self.antigravityEnabled = antigravityEnabled
         self.displayStyle = displayStyle
+        self.refreshInterval = refreshInterval
     }
 
     /// Returns `true` when at least one AI subscription provider is enabled.

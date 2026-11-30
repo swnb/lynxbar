@@ -1,0 +1,417 @@
+import AppKit
+import SwiftUI
+
+/// 单进程「写入目标」检查视图模型，仅在 Sheet 打开期间按 2 秒周期轮询目标 PID 的可写文件句柄。
+@MainActor
+final class DiskProcessWriteTargetsViewModel: ObservableObject {
+    @Published private(set) var snapshot: ProcessWriteTargetSnapshot?
+    @Published private(set) var copiedPath: String?
+
+    let process: DiskProcessProvider.Usage
+
+    private let inspector: @Sendable (Int32, [String: ProcessWriteTarget]) async -> ProcessWriteTargetSnapshot
+    private let sleeper: @Sendable (TimeInterval) async throws -> Void
+    private var previousTargetsByPath: [String: ProcessWriteTarget] = [:]
+    private var task: Task<Void, Never>?
+    private var copyResetTask: Task<Void, Never>?
+
+    /// 创建指定进程的写入目标检查视图模型。
+    init(
+        process: DiskProcessProvider.Usage,
+        inspector: (@Sendable (Int32, [String: ProcessWriteTarget]) async -> ProcessWriteTargetSnapshot)? = nil,
+        sleeper: (@Sendable (TimeInterval) async throws -> Void)? = nil
+    ) {
+        self.process = process
+        self.inspector = inspector ?? { pid, previous in
+            await Task.detached {
+                DiskProcessProvider.inspectWriteTargets(
+                    pid: pid,
+                    previousTargets: previous
+                )
+            }.value
+        }
+        self.sleeper = sleeper ?? { interval in
+            try await Task.sleep(for: .seconds(interval))
+        }
+    }
+
+    /// 启动按需轮询：立即抓取首帧并每隔 2 秒更新可写文件与增长状态。
+    func start() {
+        guard task == nil else { return }
+        let pid = process.pid
+        task = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let prior = self.previousTargetsByPath
+                let next = await self.inspector(pid, prior)
+                guard !Task.isCancelled else { return }
+                self.snapshot = next
+                self.previousTargetsByPath = Dictionary(
+                    uniqueKeysWithValues: next.targets.map { ($0.path, $0) }
+                )
+                // 进程已退出或权限受限时停止继续轮询。
+                if next.state != .ready {
+                    return
+                }
+                do {
+                    try await self.sleeper(2)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    /// 关闭检查面板时立即终止轮询任务与复制反馈计时器。
+    func stop() {
+        task?.cancel()
+        task = nil
+        copyResetTask?.cancel()
+        copyResetTask = nil
+    }
+
+    /// 复制指定路径至系统剪贴板并展示限时“已复制”确认态。
+    func copyPath(_ path: String) {
+        guard ClipboardAction.copyToPasteboard(path) else { return }
+        copiedPath = path
+        copyResetTask?.cancel()
+        copyResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            if self?.copiedPath == path {
+                self?.copiedPath = nil
+            }
+        }
+    }
+
+    /// 在 Finder 中定位该文件；若文件刚刚被进程关闭删除则回退打开其所在父目录。
+    func revealInFinder(_ path: String) {
+        let fileManager = FileManager.default
+        let targetURL = URL(fileURLWithPath: path)
+        if fileManager.fileExists(atPath: path) {
+            NSWorkspace.shared.activateFileViewerSelecting([targetURL])
+            return
+        }
+        let parentURL = targetURL.deletingLastPathComponent()
+        if fileManager.fileExists(atPath: parentURL.path) {
+            NSWorkspace.shared.open(parentURL)
+        }
+    }
+}
+
+/// 进程磁盘写入目标检查弹窗，展示工作目录与当前打开的可写常规文件句柄。
+struct DiskProcessWriteTargetsSheet: View {
+    @StateObject private var viewModel: DiskProcessWriteTargetsViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    /// 为选中的磁盘读写进程构造写入目标检查弹窗。
+    @MainActor
+    init(process: DiskProcessProvider.Usage) {
+        _viewModel = StateObject(
+            wrappedValue: DiskProcessWriteTargetsViewModel(process: process)
+        )
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider().overlay(Theme.divider)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let cwd = viewModel.snapshot?.currentWorkingDirectory {
+                        workingDirectoryCard(cwd: cwd)
+                    }
+                    openWritableFilesCard
+                    scopeNoticeCard
+                }
+                .padding(14)
+            }
+            Divider().overlay(Theme.divider)
+            footer
+        }
+        .frame(width: 460, height: 440)
+        .background(Theme.surface)
+        .foregroundStyle(Theme.ink)
+        .onAppear { viewModel.start() }
+        .onDisappear { viewModel.stop() }
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            ApplicationProcessIconView(pid: viewModel.process.pid, size: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(viewModel.process.name)
+                        .font(Theme.Font.title3.weight(.semibold))
+                        .lineLimit(1)
+                    Text("PID \(viewModel.process.pid)")
+                        .font(Theme.Font.microMono)
+                        .foregroundStyle(Theme.mutedInk)
+                }
+                HStack(spacing: 10) {
+                    Label(
+                        Formatters.rate(viewModel.process.readBytesPerSecond),
+                        systemImage: "arrow.down.circle"
+                    )
+                    .foregroundStyle(Theme.diskRead)
+                    Label(
+                        Formatters.rate(viewModel.process.writeBytesPerSecond),
+                        systemImage: "arrow.up.circle"
+                    )
+                    .foregroundStyle(Theme.diskWrite)
+                }
+                .font(Theme.Font.captionMono)
+                .monospacedDigit()
+            }
+            Spacer()
+            Button("Close") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    private func workingDirectoryCard(cwd: String) -> some View {
+        V2Card {
+            VStack(alignment: .leading, spacing: 6) {
+                IconSectionHeader(
+                    systemName: "folder",
+                    title: "Working directory",
+                    tint: Theme.disk,
+                    accessibilityLabel: "Process working directory"
+                ) {
+                    HStack(spacing: 6) {
+                        pathActionButton(
+                            systemName: viewModel.copiedPath == cwd ? "checkmark" : "doc.on.doc",
+                            helpText: viewModel.copiedPath == cwd ? "Copied" : "Copy path",
+                            tint: viewModel.copiedPath == cwd ? Theme.health : Theme.secondaryInk,
+                            action: { viewModel.copyPath(cwd) }
+                        )
+                        pathActionButton(
+                            systemName: "arrow.up.forward.square",
+                            helpText: "Reveal in Finder",
+                            tint: Theme.secondaryInk,
+                            action: { viewModel.revealInFinder(cwd) }
+                        )
+                    }
+                }
+                Text(DiskProcessProvider.abbreviatedPath(cwd))
+                    .font(Theme.Font.captionMono)
+                    .foregroundStyle(Theme.secondaryInk)
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+            }
+            .padding(10)
+        }
+    }
+
+    private var openWritableFilesCard: some View {
+        let targets = viewModel.snapshot?.targets ?? []
+        return V2Card {
+            VStack(alignment: .leading, spacing: 0) {
+                IconSectionHeader(
+                    systemName: "doc.badge.gearshape",
+                    title: String(
+                        format: NSLocalizedString("Open writable files (%lld)", comment: ""),
+                        targets.count
+                    ),
+                    tint: Theme.diskWrite,
+                    accessibilityLabel: "Open writable files"
+                ) {
+                    Label("Live snapshot", systemImage: "clock.arrow.circlepath")
+                        .font(Theme.Font.micro.weight(.medium))
+                        .foregroundStyle(Theme.mutedInk)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+
+                Divider().overlay(Theme.divider)
+
+                if let snapshot = viewModel.snapshot {
+                    switch snapshot.state {
+                    case .exited:
+                        emptyMessage("This process has exited.", tint: Theme.mutedInk)
+                    case .permissionDenied:
+                        emptyMessage(
+                            "macOS restricts inspecting open files for this process.",
+                            tint: Theme.warning
+                        )
+                    case .ready where snapshot.targets.isEmpty:
+                        emptyMessage(
+                            "No open writable files captured right now. Short-lived temporary writes may finish between snapshots.",
+                            tint: Theme.mutedInk
+                        )
+                    case .ready:
+                        VStack(spacing: 0) {
+                            ForEach(Array(snapshot.targets.enumerated()), id: \.element.id) { index, target in
+                                WriteTargetRow(
+                                    target: target,
+                                    sampledAt: snapshot.sampledAt,
+                                    isCopied: viewModel.copiedPath == target.path,
+                                    onCopy: { viewModel.copyPath(target.path) },
+                                    onReveal: { viewModel.revealInFinder(target.path) }
+                                )
+                                if index < snapshot.targets.count - 1 {
+                                    Divider().overlay(Theme.divider)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Inspecting open writable files…")
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(Theme.mutedInk)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(18)
+                }
+            }
+        }
+    }
+
+    private var scopeNoticeCard: some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "info.circle")
+                .font(Theme.Font.caption)
+                .foregroundStyle(Theme.mutedInk)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            Text("Shows regular files currently opened with write access by this process. Exact per-file byte rates and transient temporary files are not exposed without root privileges.")
+                .font(Theme.Font.micro)
+                .foregroundStyle(Theme.mutedInk)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private var footer: some View {
+        HStack {
+            if let sampledAt = viewModel.snapshot?.sampledAt {
+                Text(
+                    String(
+                        format: NSLocalizedString("Snapshot %@", comment: ""),
+                        Formatters.clockTime(sampledAt)
+                    )
+                )
+                .font(Theme.Font.microMono)
+                .foregroundStyle(Theme.mutedInk)
+            }
+            Spacer()
+            Button("Open Activity Monitor") {
+                ActivityMonitor.open()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private func emptyMessage(_ key: LocalizedStringKey, tint: Color) -> some View {
+        Text(key)
+            .font(Theme.Font.caption)
+            .foregroundStyle(tint)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(18)
+    }
+
+    private func pathActionButton(
+        systemName: String,
+        helpText: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(Theme.Font.caption.weight(.medium))
+                .foregroundStyle(tint)
+                .frame(width: 22, height: 22)
+                .v2InteractiveSurface()
+        }
+        .buttonStyle(.plain)
+        .help(NSLocalizedString(helpText, comment: ""))
+        .accessibilityLabel(LocalizedStringKey(helpText))
+    }
+}
+
+private struct WriteTargetRow: View {
+    let target: ProcessWriteTarget
+    let sampledAt: Date
+    let isCopied: Bool
+    let onCopy: () -> Void
+    let onReveal: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Circle()
+                .fill(target.isGrowing ? Theme.diskWrite : Theme.mutedInk.opacity(0.45))
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(target.fileName)
+                        .font(Theme.Font.caption.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    if target.isGrowing {
+                        Text("Growing")
+                            .font(Theme.Font.micro.weight(.semibold))
+                            .foregroundStyle(Theme.diskWrite)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Theme.diskWrite.opacity(0.14))
+                            .clipShape(Capsule())
+                    } else if let modifiedAt = target.lastModifiedAt {
+                        Text(Formatters.relativeModifiedTime(modifiedAt, relativeTo: sampledAt))
+                            .font(Theme.Font.micro)
+                            .foregroundStyle(Theme.mutedInk)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Text(Formatters.bytes(target.fileSizeBytes))
+                        .font(Theme.Font.microMono)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .monospacedDigit()
+                }
+
+                Text(target.displayDirectory)
+                    .font(Theme.Font.microMono)
+                    .foregroundStyle(Theme.mutedInk)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            HStack(spacing: 4) {
+                Button(action: onCopy) {
+                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        .font(Theme.Font.micro.weight(.medium))
+                        .foregroundStyle(isCopied ? Theme.health : Theme.secondaryInk)
+                        .frame(width: 22, height: 22)
+                        .v2InteractiveSurface()
+                }
+                .buttonStyle(.plain)
+                .help(NSLocalizedString(isCopied ? "Copied" : "Copy path", comment: ""))
+                .accessibilityLabel(LocalizedStringKey(isCopied ? "Copied" : "Copy path"))
+
+                Button(action: onReveal) {
+                    Image(systemName: "folder")
+                        .font(Theme.Font.micro.weight(.medium))
+                        .foregroundStyle(Theme.secondaryInk)
+                        .frame(width: 22, height: 22)
+                        .v2InteractiveSurface()
+                }
+                .buttonStyle(.plain)
+                .help(NSLocalizedString("Reveal in Finder", comment: ""))
+                .accessibilityLabel("Reveal in Finder")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(isHovered ? Theme.hoverFill : Color.clear)
+        .onHover { isHovered = $0 }
+    }
+}

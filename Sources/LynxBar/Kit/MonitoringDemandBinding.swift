@@ -8,7 +8,7 @@ enum MonitoringDemandBinding {
         case .overview: return [.cpu, .memory, .disk, .network, .process, .aiUsage]
         case .cpu: return [.cpu, .process, .thermal, .numericTemperature]
         case .memory: return [.memory, .process]
-        case .disk: return [.disk]
+        case .disk: return [.disk, .diskActivity, .diskProcessAttribution]
         case .network: return [.network, .networkProcessAttribution]
         case .gpu: return [.gpu, .thermal, .numericTemperature]
         case .battery: return [.battery, .accessoryPower]

@@ -94,7 +94,17 @@ struct AIQuotaWindow: Equatable, Sendable {
     /// Exact reset timestamp if reported by the provider.
     let resetsAt: Date?
 
-    /// Creates a quota window while clamping `usedRatio` defensively into `0...1`.
+    /// Normalizes a reported reset timestamp by discarding non-finite or non-positive Unix epoch sentinels
+    /// (such as `1970-01-01T00:00:00Z` emitted for inactive or 100%-remaining quota windows).
+    static func sanitizedResetDate(_ date: Date?) -> Date? {
+        guard let date else { return nil }
+        let timestamp = date.timeIntervalSince1970
+        guard timestamp.isFinite, timestamp > 0 else { return nil }
+        return date
+    }
+
+    /// Creates a quota window while clamping `usedRatio` defensively into `0...1`
+    /// and stripping non-positive Unix epoch sentinel timestamps from `resetsAt`.
     init(
         id: String,
         kind: Kind,
@@ -110,7 +120,7 @@ struct AIQuotaWindow: Equatable, Sendable {
         } else {
             self.usedRatio = 0
         }
-        self.resetsAt = resetsAt
+        self.resetsAt = Self.sanitizedResetDate(resetsAt)
     }
 
     /// Remaining capacity ratio in `0...1` (`1.0 - usedRatio`).

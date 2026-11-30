@@ -211,4 +211,55 @@ final class CodexBarUsageProviderTests: XCTestCase {
         let result = await provider.fetchQuota(now: referenceNow)
         XCTAssertEqual(result, .failure(.credentialsMissing))
     }
+
+    /// Verifies Antigravity inactive (100% remaining) windows reporting Unix epoch-0 reset timestamps
+    /// normalize `resetsAt` to `nil` while preserving valid future reset timestamps on active windows.
+    func testAntigravityEpochZeroResetTimestampsNormalizeToNil() async throws {
+        let validReset = referenceNow.addingTimeInterval(41 * 60)
+        let usage = UsageSnapshot(
+            primary: nil,
+            secondary: nil,
+            tertiary: nil,
+            extraRateWindows: [
+                NamedRateWindow(
+                    id: "antigravity-quota-summary-gemini",
+                    title: "Gemini Models",
+                    window: RateWindow(usedPercent: 83.4, windowMinutes: 300, resetsAt: validReset, resetDescription: nil),
+                    usageKnown: true
+                ),
+                NamedRateWindow(
+                    id: "antigravity-quota-summary-3p",
+                    title: "Claude and GPT",
+                    window: RateWindow(usedPercent: 0, windowMinutes: 300, resetsAt: Date(timeIntervalSince1970: 0), resetDescription: nil),
+                    usageKnown: true
+                ),
+                NamedRateWindow(
+                    id: "antigravity-quota-summary-3p-weekly",
+                    title: "Claude/GPT weekly",
+                    window: RateWindow(usedPercent: 0, windowMinutes: 10_080, resetsAt: Date(timeIntervalSince1970: -1), resetDescription: nil),
+                    usageKnown: true
+                ),
+            ],
+            updatedAt: referenceNow
+        )
+
+        let fetchResult = ProviderFetchResult(
+            usage: usage,
+            credits: nil,
+            dashboard: nil,
+            sourceLabel: "antigravity.app-local",
+            strategyID: "antigravity.app-local",
+            strategyKind: .localProbe
+        )
+
+        let provider = CodexBarUsageProvider(providerID: .antigravity, environment: [:]) { _, _ in
+            ProviderFetchOutcome(result: .success(fetchResult), attempts: [])
+        }
+
+        let snapshot = try await provider.fetchQuota(now: referenceNow).get()
+        XCTAssertEqual(snapshot.primaryWindow?.resetsAt, validReset)
+        XCTAssertNil(snapshot.secondaryWindow?.resetsAt, "Unix epoch-0 sentinel must not leak as a 1970 reset date")
+        XCTAssertEqual(snapshot.additionalWindows.count, 1)
+        XCTAssertNil(snapshot.additionalWindows.first?.resetsAt, "Negative Unix sentinel must normalize to nil")
+    }
 }
