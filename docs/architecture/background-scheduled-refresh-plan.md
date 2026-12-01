@@ -96,7 +96,7 @@ flowchart TD
 | **Disk (`disk`)** | `10m / 1h / 1d`（慢频率） | `10m` | `overviewHealthModules` 常驻 | 保留现有 `DiskCapacityCadence` 兼容 | TTL `diskCadence * 3` |
 | **Battery (`battery`)** | `Off / 1m / 5m / 15m / 30m` | `Off` | `interval != .off` | 仅打开面板或菜单栏槽位可见时按 `liveInterval` 采样（充电图标仍由零轮询 `IOPSNotification` 实时驱动） | 双速：后台低频、前台实时 |
 | **GPU (`gpu`)** | `Off / 1m / 5m / 15m / 30m` | `Off` | `interval != .off` | 仅打开面板或菜单栏槽位可见时按 `liveInterval` 采样 | 双速：后台低频、前台实时 |
-| **CPU Attribution (`cpuAttribution`)** | `Off / 30s / 1m / 5m` | `30s` | `interval != .off` | 仅面板打开时在内存中累积；关闭后保留已有有界桶并在 `Recent` 空态提示去设置开启 | 双速：后台纯 `libproc`（高负载 ≥ 35% 时加密至 15s）、前台混合实时；写入 `history-v3.plist` 1m/5m 归因桶 |
+| **CPU Attribution (`cpuAttribution`)** | `Off / 30s / 1m / 5m` | `30s` | `interval != .off` | 仅面板打开时在内存中累积；关闭后保留已有有界桶并在 `Recent` 空态提示去设置开启 | 双速：后台默认纯 `libproc`（整机 CPU ≥ 35% 时按同周期补充 `/bin/ps` 覆盖系统进程）、前台混合实时；按时间交集分摊写入 `history-v3.plist` 1m/5m 归因桶 |
 
 ---
 

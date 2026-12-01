@@ -201,7 +201,7 @@ final class SettingsPrivacyAndAppearanceTests: XCTestCase {
 
         XCTAssertEqual(Settings(defaults: defaults).cpuAttributionInterval, .thirtySeconds)
 
-        defaults.set(999.0, forKey: "scheduledRefresh.cpuAttributionInterval")
+        defaults.set(999.0, forKey: "process.cpuAttribution.interval")
         XCTAssertEqual(Settings(defaults: defaults).cpuAttributionInterval, .thirtySeconds)
 
         let settings = Settings(defaults: defaults)

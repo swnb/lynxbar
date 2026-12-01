@@ -598,7 +598,7 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         #endif
     }
 
-    /// 将 CPU 归因增量合并至指定宽度的有界时间桶数组，并按保留期裁剪头部过期桶。
+    /// 将 CPU 归因增量按时间交集比例切分到所覆盖的每个有界时间桶，并保持桶时间戳严格递增以抵御系统时钟回拨。
     @discardableResult
     private static func recordCPUAttributionTier(
         _ delta: CPUAttributionDelta,
@@ -606,25 +606,148 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         bucketWidth: TimeInterval,
         retention: TimeInterval
     ) -> Int {
-        let bucketTime = floor(delta.end.timeIntervalSince1970 / bucketWidth) * bucketWidth
-        let bucketDate = Date(timeIntervalSince1970: bucketTime)
+        let totalDuration = delta.duration
+        guard totalDuration > 0, bucketWidth > 0 else { return 0 }
 
-        if let last = buckets.indices.last, buckets[last].timestamp == bucketDate {
-            Self.mergeCPUAttribution(delta, into: &buckets[last], bucketWidth: bucketWidth)
-        } else {
+        let startSec = delta.start.timeIntervalSince1970
+        let endSec = delta.end.timeIntervalSince1970
+        let firstSlotStart = floor(startSec / bucketWidth) * bucketWidth
+        let maxSlotCount = max(1, Int(ceil(retention / bucketWidth)) + 2)
+
+        var slotStart = firstSlotStart
+        var slotCount = 0
+        while slotStart < endSec, slotCount < maxSlotCount {
+            let slotEnd = slotStart + bucketWidth
+            let overlapStart = max(startSec, slotStart)
+            let overlapEnd = min(endSec, slotEnd)
+            let overlap = overlapEnd - overlapStart
+            if overlap > 0 {
+                let fraction = min(1.0, max(0.0, overlap / totalDuration))
+                let sliced = Self.proratedCPUAttributionDelta(
+                    delta,
+                    fraction: fraction,
+                    start: Date(timeIntervalSince1970: overlapStart),
+                    end: Date(timeIntervalSince1970: overlapEnd)
+                )
+                let bucketDate = Date(timeIntervalSince1970: slotStart)
+                Self.insertOrMergeCPUAttributionBucket(
+                    sliced,
+                    bucketDate: bucketDate,
+                    bucketWidth: bucketWidth,
+                    buckets: &buckets
+                )
+            }
+            slotStart = slotEnd
+            slotCount += 1
+        }
+
+        let referenceEnd = max(delta.end, buckets.last?.timestamp ?? delta.end)
+        let cutoff = referenceEnd.addingTimeInterval(-retention)
+        // 对齐到桶起点的裁剪边界：只有整个 [timestamp, timestamp + bucketWidth) 均早于 cutoff 时才驱逐，
+        // 避免提前丢弃仍覆盖窗口首部边界分钟的桶（最多保留 retention / bucketWidth + 1 个桶）。
+        let alignedCutoff = Date(
+            timeIntervalSince1970: floor(cutoff.timeIntervalSince1970 / bucketWidth) * bucketWidth
+        )
+        return Self.dropExpiredPrefix(&buckets, cutoff: alignedCutoff, timestamp: \.timestamp)
+    }
+
+    /// 按重叠时间比例生成切片增量，用于跨桶分摊或窗口边界裁剪。
+    private static func proratedCPUAttributionDelta(
+        _ delta: CPUAttributionDelta,
+        fraction: Double,
+        start: Date,
+        end: Date
+    ) -> CPUAttributionDelta {
+        if fraction >= 1.0, start == delta.start, end == delta.end {
+            return delta
+        }
+        var contributedSum: UInt64 = 0
+        let scaledContributions: [AppCPUDeltaContribution] = delta.contributions.map { item in
+            let scaledNs = Self.scaledNanoseconds(item.cpuTimeNs, fraction: fraction)
+            contributedSum = Self.saturatingAdd(contributedSum, scaledNs)
+            return AppCPUDeltaContribution(
+                key: item.key,
+                displayName: item.displayName,
+                bundlePath: item.bundlePath,
+                cpuTimeNs: scaledNs,
+                instantRatio: item.instantRatio,
+                processCount: item.processCount
+            )
+        }
+        let scaledTracked = max(
+            Self.scaledNanoseconds(delta.totalTrackedCPUTimeNs, fraction: fraction),
+            contributedSum
+        )
+        return CPUAttributionDelta(
+            start: start,
+            end: end,
+            logicalCores: delta.logicalCores,
+            contributions: scaledContributions,
+            totalTrackedCPUTimeNs: scaledTracked
+        )
+    }
+
+    /// 按严格递增时间戳将归因切片写入或合并到目标时间桶，兼容正常追加与时钟回拨乱序写入。
+    private static func insertOrMergeCPUAttributionBucket(
+        _ sliced: CPUAttributionDelta,
+        bucketDate: Date,
+        bucketWidth: TimeInterval,
+        buckets: inout [CPUAttributionBucket]
+    ) {
+        if let lastIndex = buckets.indices.last {
+            let lastTimestamp = buckets[lastIndex].timestamp
+            if lastTimestamp == bucketDate {
+                Self.mergeCPUAttribution(sliced, into: &buckets[lastIndex], bucketWidth: bucketWidth)
+                return
+            }
+            if bucketDate > lastTimestamp {
+                var bucket = CPUAttributionBucket(
+                    timestamp: bucketDate,
+                    observedDuration: 0,
+                    logicalCores: sliced.logicalCores,
+                    entries: [],
+                    otherCPUTimeNs: 0
+                )
+                Self.mergeCPUAttribution(sliced, into: &bucket, bucketWidth: bucketWidth)
+                buckets.append(bucket)
+                return
+            }
+            if let existingIndex = buckets.lastIndex(where: { $0.timestamp == bucketDate }) {
+                Self.mergeCPUAttribution(sliced, into: &buckets[existingIndex], bucketWidth: bucketWidth)
+                return
+            }
             var bucket = CPUAttributionBucket(
                 timestamp: bucketDate,
                 observedDuration: 0,
-                logicalCores: delta.logicalCores,
+                logicalCores: sliced.logicalCores,
                 entries: [],
                 otherCPUTimeNs: 0
             )
-            Self.mergeCPUAttribution(delta, into: &bucket, bucketWidth: bucketWidth)
-            buckets.append(bucket)
+            Self.mergeCPUAttribution(sliced, into: &bucket, bucketWidth: bucketWidth)
+            let insertionIndex = buckets.firstIndex(where: { $0.timestamp > bucketDate }) ?? buckets.endIndex
+            buckets.insert(bucket, at: insertionIndex)
+            return
         }
 
-        let cutoff = delta.end.addingTimeInterval(-retention)
-        return Self.dropExpiredPrefix(&buckets, cutoff: cutoff, timestamp: \.timestamp)
+        var bucket = CPUAttributionBucket(
+            timestamp: bucketDate,
+            observedDuration: 0,
+            logicalCores: sliced.logicalCores,
+            entries: [],
+            otherCPUTimeNs: 0
+        )
+        Self.mergeCPUAttribution(sliced, into: &bucket, bucketWidth: bucketWidth)
+        buckets.append(bucket)
+    }
+
+    /// 按比例缩放纳秒计数并做非负与上界饱和保护。
+    private static func scaledNanoseconds(_ value: UInt64, fraction: Double) -> UInt64 {
+        guard value > 0, fraction.isFinite, fraction > 0 else { return 0 }
+        if fraction >= 1.0 { return value }
+        let scaled = (Double(value) * fraction).rounded()
+        guard scaled.isFinite, scaled > 0 else { return 0 }
+        if scaled >= Double(UInt64.max) { return .max }
+        return UInt64(scaled)
     }
 
     func query(_ metric: MetricSeries, range: HistoryRange, now: Date) -> MetricHistoryResult {
@@ -850,8 +973,21 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         var totalTrackedCPUTimeNs: UInt64 = 0
 
         if range == .minute {
-            let deltas = liveCPUAttributions.filter { $0.end > cutoff && $0.end <= now }
-            for delta in deltas {
+            let overlappingDeltas = liveCPUAttributions.filter { $0.end > cutoff && $0.start < now }
+            for rawDelta in overlappingDeltas {
+                guard rawDelta.duration > 0 else { continue }
+                let overlapStart = max(rawDelta.start, cutoff)
+                let overlapEnd = min(rawDelta.end, now)
+                let overlap = overlapEnd.timeIntervalSince(overlapStart)
+                guard overlap > 0 else { continue }
+
+                let fraction = min(1.0, max(0.0, overlap / rawDelta.duration))
+                let delta = Self.proratedCPUAttributionDelta(
+                    rawDelta,
+                    fraction: fraction,
+                    start: overlapStart,
+                    end: overlapEnd
+                )
                 rawObservedDuration += delta.duration
                 weightedCoreSeconds += delta.duration * Double(max(1, delta.logicalCores))
                 totalTrackedCPUTimeNs = Self.saturatingAdd(totalTrackedCPUTimeNs, delta.totalTrackedCPUTimeNs)
@@ -927,7 +1063,8 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         let effectiveCores = rawObservedDuration > 0
             ? max(1.0, weightedCoreSeconds / rawObservedDuration)
             : Double(ProcessProvider.logicalCores)
-        let capacityCoreSeconds = boundedObserved * effectiveCores
+        // 分母使用与累计 `cpuSeconds` 严格同口径的真实观测总核秒数，避免边界桶导致均值虚高。
+        let capacityCoreSeconds = rawObservedDuration * effectiveCores
         let sortedAggregates = aggregatesByKey.values
             .filter { $0.cpuTimeNs > 0 || $0.peakRatio > 0 }
             .sorted { lhs, rhs in
@@ -988,7 +1125,17 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         bucket.logicalCores = max(1, delta.logicalCores)
 
         var entriesByKey = Dictionary(
-            uniqueKeysWithValues: bucket.entries.map { ($0.key, $0) }
+            bucket.entries.map { ($0.key, $0) },
+            uniquingKeysWith: { lhs, rhs in
+                CPUAttributionBucketEntry(
+                    key: lhs.key,
+                    displayName: rhs.displayName.isEmpty ? lhs.displayName : rhs.displayName,
+                    bundlePath: rhs.bundlePath ?? lhs.bundlePath,
+                    cpuTimeNs: saturatingAdd(lhs.cpuTimeNs, rhs.cpuTimeNs),
+                    peakRatio: max(lhs.peakRatio, rhs.peakRatio),
+                    maxProcessCount: max(lhs.maxProcessCount, rhs.maxProcessCount)
+                )
+            }
         )
         var accountedNs: UInt64 = 0
         for item in delta.contributions {
@@ -1366,7 +1513,9 @@ actor MetricHistoryStore {
     }
 
     private static func defaultFileURL() -> URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+        // XCTest 宿主进程严禁读写用户的真实 history-v3.plist（与 Settings.makeDefaultStore 同源隔离策略）。
+        guard !AppDelegate.isRunningUnderXCTest else { return nil }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first?
             .appendingPathComponent("LynxBar", isDirectory: true)
             .appendingPathComponent("history-v3.plist", isDirectory: false)

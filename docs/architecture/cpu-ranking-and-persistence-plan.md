@@ -241,8 +241,8 @@ let written = proc_listallpids(&pids, pidCount)
    - 沿用 `history-v3.plist`（`schemaVersion = 2`，向后兼容旧档可选字段）：内存保留 5 分钟实时归因增量（服务 `1m`），落盘维护 `1m` 桶（保留 1 小时，服务 `1h`）与 `5m` 桶（保留 24 小时，服务 `5h` / `1d`）。
    - 每桶按累计 `cpuTimeNs` 仅保留 Top 16 应用明细，长尾归入 `otherCPUTimeNs`，兼顾总消耗占比分母准确性与体积有界。
 3. **双速后台归因采样（`Providers/ProcessProvider.swift`、`Modules/Process/ProcessViewModel.swift`）**：
-   - `ProcessViewModel` 实现 `DualRateDemandModule` 与 `ScheduledWakeRefreshable`，接入 `ScheduledRefreshModule.cpuAttribution`（默认 `30s`，可选 `Off / 30s / 1m / 5m`，整机 CPU ≥ 35% 时后台自适应加密至 `15s`）。
-   - 后台 `.scheduled` 档位仅调用无特权 `libproc`（跳过 `/bin/ps` 与图标解析），通过 `lastAttributionSampledAt` 独立时钟与休眠跨度门限防止唤醒长间隔污染桶。
+   - `ProcessViewModel` 实现 `DualRateDemandModule` 与 `ScheduledWakeRefreshable`，接入 `ScheduledRefreshModule.cpuAttribution`（默认 `30s`，可选 `Off / 30s / 1m / 5m`）。
+   - 后台 `.scheduled` 档位空闲时（整机 CPU < 35%）仅调用无特权 `libproc`（跳过 `/bin/ps` 与图标解析）；当整机 CPU ≥ 35% 时按同一后台周期补充 `/bin/ps` 以归因跨用户与系统高负载进程；同时通过 `lastAttributionSampledAt` / `lastAttributionStepInterval` 独立时钟与休眠跨度门限防止唤醒长间隔污染桶。
 4. **P/E 核心拓扑与双分布 UI（`Providers/CPUProvider.swift`、`Modules/CPU/CPUPanelView.swift`、`Modules/CPU/CPUAppAttributionSheet.swift`）**：
    - 启动时缓存 `sysctlbyname(hw.perflevel*)` 与 `IODeviceTree:/cpus` 逐核 `cluster-type` 交叉校验结果；仅完全一致时启用 P-Core / E-Core 分组核心视图，否则诚实回退统一网格。
    - `CPUPanelView` 顶部 `RangePicker(1m / 1h / 5h / 1d)` 同步驱动系统趋势图与 `Recent` 近期大头应用榜；`Live` 视图支持 `Apps / PIDs` 切换；点击近期大头行打开 `CPUAppAttributionSheet` 查看窗口均值、累计 CPU 时间、占比、观测覆盖时长与活跃子进程并安全衔接 `ProcessRemediationSheet`。

@@ -75,7 +75,8 @@ struct CPUPanelView: View {
                 entry: entry,
                 range: recentRanking.range,
                 observedDuration: recentRanking.observedDuration,
-                remediationContextProvider: remediationContextProvider
+                remediationContextProvider: remediationContextProvider,
+                resolveActionProcess: { processViewModel.resolvedActionProcess(for: $0) }
             )
         }
         .sheet(item: $selectedLiveProcess) { process in
@@ -320,7 +321,9 @@ struct CPUPanelView: View {
                     ) {
                         ForEach(liveApps) { app in
                             LiveAppCPURow(entry: app) {
-                                if let target = app.primaryActionProcess ?? app.processes.first {
+                                if let target = processViewModel.resolvedActionProcess(for: app.processes)
+                                    ?? app.primaryActionProcess
+                                    ?? app.processes.first {
                                     selectedLiveProcess = target
                                 }
                             }
@@ -376,11 +379,11 @@ struct CPUPanelView: View {
             && coreUsages.count == topology.coreKindsByIndex.count
     }
 
-    /// 核心拓扑摘要文案（异构芯片显示 `12 cores · 6P + 6E`，其余显示 `N cores`）。
+    /// 核心拓扑摘要文案（异构芯片且核心数与观测一致时显示 `12 cores · 6P + 6E`，其余显示 `N cores`）。
     private var coreSummaryText: String {
         let topology = viewModel.snapshot.topology
         let coreCount = max(coreUsages.count, topology.totalLogicalCores)
-        if topology.hasHeterogeneousSummary {
+        if topology.hasHeterogeneousSummary, coreCount == topology.totalLogicalCores {
             return String(
                 format: NSLocalizedString("%lld cores · %lldP + %lldE", comment: ""),
                 Int64(coreCount),

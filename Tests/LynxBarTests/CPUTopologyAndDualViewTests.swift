@@ -130,4 +130,18 @@ final class CPUTopologyAndDualViewTests: XCTestCase {
         XCTAssertEqual(host.bounds.width, 420)
         XCTAssertEqual(host.bounds.height, 496)
     }
+
+    /// 回归锁：当 `perflevel` 声明的 P+E 核数之和与 `totalLogicalCores` 不等时，禁止展示矛盾的 `N cores · XP + YE` 摘要。
+    func testMismatchedPerfLevelSumDisablesHeterogeneousSummary() {
+        let mismatched = CPUProvider.resolveTopology(
+            totalLogicalCores: 12,
+            perfLevels: [
+                (name: "Performance", logicalCores: 4),
+                (name: "Efficiency", logicalCores: 4),
+            ],
+            deviceTreeEntries: []
+        )
+        XCTAssertFalse(mismatched.hasHeterogeneousSummary)
+        XCTAssertFalse(mismatched.hasPerCoreClusterMapping)
+    }
 }

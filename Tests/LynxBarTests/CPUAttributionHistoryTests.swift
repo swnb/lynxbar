@@ -272,4 +272,118 @@ final class CPUAttributionHistoryTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.persistedCPUAttribution1mBucketCount(), 0)
         XCTAssertEqual(decodedLegacy.persistedCPUAttribution5mBucketCount(), 0)
     }
+
+    /// 回归锁：5 分钟周期归因增量必须按时间交集比例分摊至所跨越的 1 分钟桶，防止 1h 窗口覆盖度被压低且均值虚高 5 倍。
+    func testFiveMinuteCadenceDeltasProrateAcrossOneMinuteBucketsWithoutInflatingAverage() {
+        var archive = MetricHistoryArchive()
+        let key = AppAttributionKey(rawKey: "bundle:com.example.steady", kind: .application)
+        let origin = Date(timeIntervalSince1970: 1_760_100_000) // 对齐 300s 边界
+        let cores = 10
+
+        // 连续 12 个 5 分钟增量（共 1 小时），应用持续占整机 20% CPU（每 300s 消耗 600 核秒 = 600e9 ns）。
+        for step in 0..<12 {
+            let start = origin.addingTimeInterval(Double(step) * 300)
+            let end = start.addingTimeInterval(300)
+            archive.recordCPUAttribution(
+                CPUAttributionDelta(
+                    start: start,
+                    end: end,
+                    logicalCores: cores,
+                    contributions: [
+                        AppCPUDeltaContribution(
+                            key: key,
+                            displayName: "Steady App",
+                            bundlePath: "/Applications/Steady.app",
+                            cpuTimeNs: 600 * 1_000_000_000,
+                            instantRatio: 0.20,
+                            processCount: 2
+                        ),
+                    ],
+                    totalTrackedCPUTimeNs: 600 * 1_000_000_000
+                )
+            )
+        }
+
+        let queryNow = origin.addingTimeInterval(3_600)
+        let ranking = archive.queryCPUAttribution(range: .hour, now: queryNow, limit: 10)
+        XCTAssertEqual(ranking.status, .complete)
+        XCTAssertEqual(ranking.observedDuration, 3_600, accuracy: 1.0)
+        XCTAssertEqual(ranking.entries.count, 1)
+        XCTAssertEqual(ranking.entries[0].windowAverageRatio, 0.20, accuracy: 0.005)
+        XCTAssertEqual(ranking.entries[0].cpuSeconds, 7_200, accuracy: 1.0)
+    }
+
+    /// 回归锁：1 分钟实时查询必须按 `[now - 60, now]` 裁剪跨界增量，避免 300s 增量结束于窗口内时均值虚高。
+    func testOneMinuteLiveQueryClipsStraddlingDeltaProportionally() {
+        var archive = MetricHistoryArchive()
+        let key = AppAttributionKey(rawKey: "bundle:com.example.clip", kind: .application)
+        let now = Date(timeIntervalSince1970: 1_760_200_000)
+
+        // 一个跨度 300s、结束于 10s 前的增量（其中仅有 50s 落在 `[now - 60, now]` 内），持续占整机 20% CPU。
+        archive.recordCPUAttribution(
+            CPUAttributionDelta(
+                start: now.addingTimeInterval(-310),
+                end: now.addingTimeInterval(-10),
+                logicalCores: 10,
+                contributions: [
+                    AppCPUDeltaContribution(
+                        key: key,
+                        displayName: "Clipped App",
+                        bundlePath: "/Applications/Clipped.app",
+                        cpuTimeNs: 600 * 1_000_000_000,
+                        instantRatio: 0.20,
+                        processCount: 1
+                    ),
+                ],
+                totalTrackedCPUTimeNs: 600 * 1_000_000_000
+            )
+        )
+
+        let ranking = archive.queryCPUAttribution(range: .minute, now: now, limit: 10)
+        XCTAssertEqual(ranking.observedDuration, 50, accuracy: 0.5)
+        XCTAssertEqual(ranking.entries.count, 1)
+        XCTAssertEqual(ranking.entries[0].windowAverageRatio, 0.20, accuracy: 0.005)
+        XCTAssertEqual(ranking.entries[0].cpuSeconds, 100, accuracy: 0.5)
+    }
+
+    /// 回归锁：系统时钟回拨写入早期时间桶时，分桶数组须保持有序合并而非追加重复乱序桶；
+    /// 且无 ownerUID 的系统路径进程应归类为 `.systemDaemon`。
+    func testBackwardClockRollbackAndSystemPathWithoutOwnerUID() {
+        var archive = MetricHistoryArchive()
+        let key = AppAttributionKey(rawKey: "proc:windowserver", kind: .systemDaemon)
+        let base = Date(timeIntervalSince1970: 1_760_300_000)
+
+        for offset in [300.0, 120.0, 120.0, 360.0] {
+            let start = base.addingTimeInterval(offset)
+            archive.recordCPUAttribution(
+                CPUAttributionDelta(
+                    start: start,
+                    end: start.addingTimeInterval(30),
+                    logicalCores: 8,
+                    contributions: [
+                        AppCPUDeltaContribution(
+                            key: key,
+                            displayName: "WindowServer",
+                            bundlePath: nil,
+                            cpuTimeNs: 10_000_000_000,
+                            instantRatio: 0.05,
+                            processCount: 1
+                        ),
+                    ],
+                    totalTrackedCPUTimeNs: 10_000_000_000
+                )
+            )
+        }
+
+        // 120s 重复两次应合并到同一桶，总计 3 个唯一 1m 桶（120 / 300 / 360）。
+        XCTAssertEqual(archive.persistedCPUAttribution1mBucketCount(), 3)
+
+        let systemIdentity = AppAttributionResolver.resolve(
+            executablePath: "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer",
+            processName: "WindowServer",
+            ownerUID: nil
+        )
+        XCTAssertEqual(systemIdentity.key.kind, .systemDaemon)
+        XCTAssertEqual(systemIdentity.key.rawKey, "proc:windowserver")
+    }
 }

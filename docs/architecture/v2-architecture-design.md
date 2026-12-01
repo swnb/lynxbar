@@ -107,7 +107,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **CPU core topology** | Apple Silicon P-Core / E-Core 数量与逐核归属（交叉校验通过才分组，否则仅展示核数摘要并回退统一网格） | `sysctlbyname(hw.perflevel*)` + IOKit `IODeviceTree:/cpus`（`logical-cpu-id` / `cluster-type`） | 猜测索引顺序 |
 | **Primary interface** | 优先取默认 IPv4 路由的 `PrimaryInterface`；否则从 up、running、有地址的物理接口中按名称确定性选择；结合 `SCNetworkInterfaceCopyAll` 分类介质 | `SystemConfiguration` + `getifaddrs` | 永远固定为 `en0` 或硬编码 Wi-Fi |
 | **Public IP** | 默认关闭的 opt-in HTTPS 查询结果；关闭开关或关闭状态启动时清除本地缓存 | 公网 IP 查询端点 | 本地接口地址 |
-| **Process CPU / memory & app attribution** | 实时视图采用 `/bin/ps`（`setuid root`，全用户即时 `%CPU` 按逻辑核心数归一化至整机 `0%–100%` 口径 + RSS）与 `libproc` 混合采样；后台低频归因仅用无特权 `libproc`（跳过 `/bin/ps` 与图标解析）按 `.app` 边界与可执行路径增量聚合应用级 CPU 消耗并写入有界分桶 | `/bin/ps`（`LC_ALL=C`）、`proc_listallpids`、`proc_pidinfo`、`proc_pidpath`、`mach_timebase_info`、`NSRunningApplication` | 应用能耗、未运行期间回填或内核完整诊断 |
+| **Process CPU / memory & app attribution** | 实时视图采用 `/bin/ps`（`setuid root`，全用户即时 `%CPU` 按逻辑核心数归一化至整机 `0%–100%` 口径 + RSS）与 `libproc` 混合采样；后台低频归因默认仅用无特权 `libproc`（跳过 `/bin/ps` 与图标解析），当整机 CPU ≥ 35% 时按既定后台周期补充 `/bin/ps` 以覆盖跨用户/系统进程，按 `.app` 边界与可执行路径增量聚合应用级 CPU 消耗并按时间交集比例分摊写入有界分桶 | `/bin/ps`（`LC_ALL=C`）、`proc_listallpids`、`proc_pidinfo`、`proc_pidpath`、`mach_timebase_info`、`NSRunningApplication` | 应用能耗、未运行期间回填或内核完整诊断 |
 
 ---
 

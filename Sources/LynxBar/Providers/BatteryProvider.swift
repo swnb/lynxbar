@@ -163,9 +163,12 @@ enum BatteryProvider {
 /// 基于 `IOPSNotificationCreateRunLoopSource` 的零轮询系统电源事件监听器。
 ///
 /// 仅在充电器插拔、充电状态变更或电量阶跃时由系统内核推送回调，平时不产生任何定时器唤醒功耗。
+/// 所有 RunLoop 源注册、回调分发、停用标记与托管指针释放均严格串行在主线程（`CFRunLoopGetMain()`），
+/// 从根源消除非主线程 `deinit` 释放上下文导致的 Use-After-Free 与 `stop()` 后幻影回调。
 @MainActor
 final class PowerSourceNotificationMonitor {
     private final class CallbackContext {
+        var isActive = true
         let onChange: @MainActor () -> Void
 
         init(onChange: @escaping @MainActor () -> Void) {
@@ -173,7 +176,28 @@ final class PowerSourceNotificationMonitor {
         }
     }
 
-    /// 独立管理 CoreFoundation RunLoop 源与回调指针生命周期，确保在 `stop()` 或 `deinit` 中安全释放。
+    /// 跨线程传递到主队列串行销毁的 CoreFoundation 句柄载荷。
+    private struct TeardownPayload: @unchecked Sendable {
+        let source: CFRunLoopSource?
+        let pointer: UnsafeMutableRawPointer?
+
+        /// 必须在主线程执行：同步关闭回调门控、移出主 RunLoop、失效源并释放托管指针。
+        func releaseOnMainThread() {
+            if let pointer {
+                let box = Unmanaged<CallbackContext>.fromOpaque(pointer).takeUnretainedValue()
+                box.isActive = false
+            }
+            if let source {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+                CFRunLoopSourceInvalidate(source)
+            }
+            if let pointer {
+                Unmanaged<CallbackContext>.fromOpaque(pointer).release()
+            }
+        }
+    }
+
+    /// 独立管理 CoreFoundation RunLoop 源与回调指针生命周期，确保在 `stop()` 或任意线程 `deinit` 中安全释放。
     private final class Registration: @unchecked Sendable {
         private let lock = NSLock()
         private var runLoopSource: CFRunLoopSource?
@@ -184,7 +208,7 @@ final class PowerSourceNotificationMonitor {
             self.contextPointer = contextPointer
         }
 
-        /// 幂等注销 `CFRunLoopSource` 并释放托管回调上下文。
+        /// 幂等注销并失效 `CFRunLoopSource`，并确保回调指针始终在主线程串行释放。
         func invalidate() {
             lock.lock()
             let source = runLoopSource
@@ -193,11 +217,14 @@ final class PowerSourceNotificationMonitor {
             contextPointer = nil
             lock.unlock()
 
-            if let source {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            }
-            if let pointer {
-                Unmanaged<CallbackContext>.fromOpaque(pointer).release()
+            guard source != nil || pointer != nil else { return }
+            let payload = TeardownPayload(source: source, pointer: pointer)
+            if Thread.isMainThread {
+                payload.releaseOnMainThread()
+            } else {
+                DispatchQueue.main.async {
+                    payload.releaseOnMainThread()
+                }
             }
         }
 
@@ -208,7 +235,7 @@ final class PowerSourceNotificationMonitor {
 
     private var registration: Registration?
 
-    /// 启动系统电源通知监听（幂等）；每次电源状态变更在主线程回调 `onChange`。
+    /// 启动系统电源通知监听（幂等）；每次电源状态变更在主线程同步回调 `onChange`。
     func start(onChange: @escaping @MainActor () -> Void) {
         guard registration == nil else { return }
         let context = CallbackContext(onChange: onChange)
@@ -216,7 +243,8 @@ final class PowerSourceNotificationMonitor {
         let callback: IOPowerSourceCallbackType = { rawPointer in
             guard let rawPointer else { return }
             let box = Unmanaged<CallbackContext>.fromOpaque(rawPointer).takeUnretainedValue()
-            Task { @MainActor in
+            MainActor.assumeIsolated {
+                guard box.isActive else { return }
                 box.onChange()
             }
         }
@@ -228,7 +256,7 @@ final class PowerSourceNotificationMonitor {
         registration = Registration(source: source, contextPointer: retained)
     }
 
-    /// 停止监听并释放 RunLoop 源与回调上下文（幂等）。
+    /// 停止监听、同步关闭回调门控并释放 RunLoop 源与回调上下文（幂等）。
     func stop() {
         registration?.invalidate()
         registration = nil

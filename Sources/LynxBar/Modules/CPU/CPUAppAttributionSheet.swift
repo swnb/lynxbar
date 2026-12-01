@@ -56,6 +56,7 @@ struct CPUAppAttributionSheet: View {
     let range: HistoryRange
     let observedDuration: TimeInterval
     let remediationContextProvider: @MainActor () -> ProcessRemediationContext
+    var resolveActionProcess: @MainActor ([DisplayProcess]) -> DisplayProcess? = { $0.first }
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedProcessForRemediation: DisplayProcess?
@@ -172,13 +173,15 @@ struct CPUAppAttributionSheet: View {
                         )
                         .font(Theme.Font.subheadline.weight(.semibold))
                         Spacer()
-                        if let primary = entry.primaryActionProcess {
+                        if entry.primaryActionProcess != nil || !entry.activeProcesses.isEmpty {
                             LynxActionPillButton(
                                 title: "Inspect & Manage…",
                                 tint: Theme.cpu,
                                 isProminent: true
                             ) {
-                                selectedProcessForRemediation = primary
+                                selectedProcessForRemediation = resolveActionProcess(entry.activeProcesses)
+                                    ?? entry.primaryActionProcess
+                                    ?? entry.activeProcesses.first
                             }
                         }
                     }
@@ -186,7 +189,7 @@ struct CPUAppAttributionSheet: View {
                     VStack(spacing: 0) {
                         ForEach(Array(entry.activeProcesses.prefix(8))) { process in
                             Button {
-                                selectedProcessForRemediation = process
+                                selectedProcessForRemediation = resolveActionProcess([process]) ?? process
                             } label: {
                                 HStack(spacing: 8) {
                                     Text(process.name)

@@ -79,9 +79,12 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
     private var lastSampledAt: Date?
     /// 仅用于近期大头累计 CPU 时间积分的时间锚点，与瞬时锚点解耦并在超长休眠间隙后重建基线。
     private var lastAttributionSampledAt: Date?
+    /// 上一次归因锚点所属档位的采样周期，用于在 `.scheduled -> .live` 切档时保留合法长周期增量。
+    private var lastAttributionStepInterval: TimeInterval?
     private var contributionTracker = ProcessContributionTracker()
     private let applicationResolver: @MainActor (Int32) -> RunningApplicationSnapshot?
     private var latestLiveProcessesByAppKey: [AppAttributionKey: [DisplayProcess]] = [:]
+    private var latestActionIdentitiesByPID: [Int32: ProcessKernelIdentity] = [:]
     private var backgroundAttributionInterval: ScheduledRefreshInterval
     private var attributionIntervalObservation: AnyCancellable?
     private var samplingGeneration: UInt64 = 0
@@ -159,15 +162,24 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         }
 
         if mode == .live {
-            // 只丢弃明显跨越停机或低频后台间隔的瞬时锚点，避免切 section 毫秒级停启导致列表闪烁，
-            // 同时确保长时间关窗或刚从后台低频切回前台时，libproc 降级首帧不会用跨长间隔分母稀释瞬时占比。
+            // 只丢弃明显跨越停机或低频后台间隔的瞬时锚点与陈旧在线进程索引，避免切 section 毫秒级停启导致闪烁，
+            // 同时确保长时间关窗或从后台切回前台时不会用陈旧 PID 冒充当前活跃进程。
             let staleThreshold = SamplingPolicy.liveInterval(settings.updateInterval) * 3
             if let anchor = lastSampledAt, now().timeIntervalSince(anchor) > staleThreshold {
                 lastSampledAt = nil
                 contributionTracker = ProcessContributionTracker()
+                latestLiveProcessesByAppKey = [:]
+                latestActionIdentitiesByPID = [:]
+            }
+            // 当后台归因关闭（previousMode == .stopped）且关窗已超实时阈值时，清空旧归因锚点，
+            // 防止重新开窗时把关窗期间的空白时段误算入归因增量。
+            if previousMode == .stopped,
+               let lastAttr = lastAttributionSampledAt,
+               now().timeIntervalSince(lastAttr) > staleThreshold {
+                lastAttributionSampledAt = nil
+                lastAttributionStepInterval = nil
             }
             scheduleLoop(mode: .live, initialWait: nil)
-            refreshRecentAttribution(for: recentAttributionRange)
             return
         }
 
@@ -281,10 +293,11 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
                 self.cpuTimes = result.cpuTimes
                 let sampledAt = self.now()
 
-                // 1. 记录近期大头应用历史增量：休眠或长停机跨度只重建基线，绝不伪造覆盖时长。
+                // 1. 记录近期大头应用历史增量：结合上一锚点档位周期判断合法上限，休眠或长停机跨度只重建基线。
                 if let prevAttrAt = self.lastAttributionSampledAt {
                     let attrElapsed = sampledAt.timeIntervalSince(prevAttrAt)
-                    let maxValidStep = Self.maxValidAttributionStep(for: activeInterval)
+                    let referenceInterval = max(activeInterval, self.lastAttributionStepInterval ?? activeInterval)
+                    let maxValidStep = Self.maxValidAttributionStep(for: referenceInterval)
                     if attrElapsed > 0,
                        attrElapsed <= maxValidStep,
                        let delta = ProcessProvider.buildAttributionDelta(
@@ -297,6 +310,7 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
                     }
                 }
                 self.lastAttributionSampledAt = sampledAt
+                self.lastAttributionStepInterval = activeInterval
 
                 guard !Task.isCancelled, self.samplingGeneration == generation else { return }
 
@@ -305,7 +319,8 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
                     await self.publishLiveSample(
                         result: result,
                         sampledAt: sampledAt,
-                        cores: cores
+                        cores: cores,
+                        generation: generation
                     )
                 }
 
@@ -331,11 +346,12 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         }
     }
 
-    /// 处理一帧前台 `.live` 采样：发布 `byCpu`、`byMemory`、`liveAppsByCpu` 并刷新近期大头榜。
+    /// 处理一帧前台 `.live` 采样：发布 `byCpu`、`byMemory`、`liveAppsByCpu` 并带代次门控刷新近期大头榜。
     private func publishLiveSample(
         result: (raw: [ProcessProvider.RawProcess], cpuTimes: [ProcessProvider.ProcessIdentity: UInt64]),
         sampledAt: Date,
-        cores: Int
+        cores: Int,
+        generation: UInt64
     ) async {
         let topN = settings.processTopN
         // 用实测经过时间而非设定间隔做分母：采样本身要枚举全部进程，真实耗时可能大于设定间隔。
@@ -370,6 +386,7 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
             },
             uniquingKeysWith: { _, latest in latest }
         )
+        latestActionIdentitiesByPID = actionIdentities
 
         var targets: [Int32: ProcessActionTarget] = [:]
         for pid in observedPIDs where pid > 0 {
@@ -432,11 +449,20 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         )
         liveAppsByCpu = liveApps
 
+        let targetRange = recentAttributionRange
+        recentQueryGeneration &+= 1
+        let queryGen = recentQueryGeneration
         let ranking = await historyStore.queryCPUAttribution(
-            range: recentAttributionRange,
+            range: targetRange,
             now: sampledAt,
             limit: topN
         )
+        guard !Task.isCancelled,
+              samplingGeneration == generation,
+              recentQueryGeneration == queryGen,
+              recentAttributionRange == targetRange else {
+            return
+        }
         recentAppsRanking = enrichRecentRanking(ranking)
     }
 
@@ -539,6 +565,41 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
             otherCPUSeconds: ranking.otherCPUSeconds,
             status: ranking.status
         )
+    }
+
+    /// 按需为指定应用的活跃进程列表解析完整 `ProcessActionTarget`，优先选中 `.regular` GUI 主进程。
+    ///
+    /// 仅在用户点击应用行或「检查与管理…」时执行，避免每帧对非 Top-N 进程产生额外 AppKit 查询开销。
+    func resolvedActionProcess(for processes: [DisplayProcess]) -> DisplayProcess? {
+        guard !processes.isEmpty else { return nil }
+        if let alreadyRegular = processes.first(where: {
+            $0.actionTarget?.application.activationPolicy == .regular
+        }) {
+            return alreadyRegular
+        }
+        var firstWithTarget = processes.first(where: { $0.actionTarget != nil })
+        for process in processes where process.pid > 0 && process.actionTarget == nil {
+            guard let identity = latestActionIdentitiesByPID[process.pid],
+                  let app = applicationResolver(process.pid) else {
+                continue
+            }
+            let resolved = DisplayProcess(
+                pid: process.pid,
+                name: process.name,
+                cpuUsage: process.cpuUsage,
+                memoryBytes: process.memoryBytes,
+                identity: process.identity,
+                actionTarget: ProcessActionTarget(process: identity, application: app),
+                contribution: process.contribution
+            )
+            if app.activationPolicy == .regular {
+                return resolved
+            }
+            if firstWithTarget == nil {
+                firstWithTarget = resolved
+            }
+        }
+        return firstWithTarget ?? processes.first
     }
 
     /// 从应用名下的存活进程中挑选最适合进入 `ProcessRemediationSheet` 的主实例（优先 GUI `.regular` 应用）。

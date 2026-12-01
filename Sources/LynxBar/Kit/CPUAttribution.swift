@@ -343,22 +343,26 @@ enum AppAttributionResolver {
         }
 
         // 3. 当前用户命令行工具：按规范化可执行路径归因，保留工具粒度以便编译/脚本排障。
+        // 系统内置路径（/System/、/sbin/、/usr/sbin/、/usr/libexec/）即便在进程刚退出导致 ownerUID 缺失时
+        // 也应稳定归入 systemDaemon，避免同一守护进程在 `exec:` 与 `proc:` 两个主键间分裂。
         if !isSystemOwner,
            let rawExecPath = normalizedNonEmpty(executablePath),
            rawExecPath.hasPrefix("/") {
             let standardized = URL(fileURLWithPath: rawExecPath).standardizedFileURL.path
-            let basename = URL(fileURLWithPath: standardized).lastPathComponent
-            let displayName = cleanedProcessName.isEmpty
-                ? (basename.isEmpty ? fallbackName : basename)
-                : cleanedProcessName
-            return AppAttributionIdentity(
-                key: AppAttributionKey(
-                    rawKey: "exec:\(standardized)",
-                    kind: .commandLine
-                ),
-                displayName: displayName,
-                bundlePath: nil
-            )
+            if !isSystemExecutablePath(standardized) {
+                let basename = URL(fileURLWithPath: standardized).lastPathComponent
+                let displayName = cleanedProcessName.isEmpty
+                    ? (basename.isEmpty ? fallbackName : basename)
+                    : cleanedProcessName
+                return AppAttributionIdentity(
+                    key: AppAttributionKey(
+                        rawKey: "exec:\(standardized)",
+                        kind: .commandLine
+                    ),
+                    displayName: displayName,
+                    bundlePath: nil
+                )
+            }
         }
 
         // 4. 跨用户系统守护进程或无路径元数据的进程。
@@ -370,6 +374,14 @@ enum AppAttributionResolver {
             displayName: fallbackName,
             bundlePath: nil
         )
+    }
+
+    /// 判断标准化路径是否属于 macOS 系统守护进程目录前缀。
+    private static func isSystemExecutablePath(_ standardizedPath: String) -> Bool {
+        standardizedPath.hasPrefix("/System/")
+            || standardizedPath.hasPrefix("/sbin/")
+            || standardizedPath.hasPrefix("/usr/sbin/")
+            || standardizedPath.hasPrefix("/usr/libexec/")
     }
 
     /// 规范化 `.app` 包路径；仅接受以 `.app` 结尾的绝对路径。

@@ -34,9 +34,11 @@ struct CPUCoreTopology: Sendable, Equatable {
             && coreKindsByIndex.contains(.efficiency)
     }
 
-    /// 指示硬件是否具备可信的 P+E 异构核数摘要（即使逐核映射降级时仍可在标题展示 `6P + 6E`）。
+    /// 指示硬件是否具备可信且总和自洽的 P+E 异构核数摘要（即使逐核映射降级时仍可在标题展示 `6P + 6E`）。
     var hasHeterogeneousSummary: Bool {
-        performanceCoreCount > 0 && efficiencyCoreCount > 0
+        performanceCoreCount > 0
+            && efficiencyCoreCount > 0
+            && performanceCoreCount + efficiencyCoreCount == totalLogicalCores
     }
 }
 

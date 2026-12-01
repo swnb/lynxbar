@@ -36,7 +36,8 @@ final class ProcessViewModelTests: XCTestCase {
                 clock.advance(by: interval)
                 try await probe.sleep()
             },
-            now: { clock.now() }
+            now: { clock.now() },
+            historyStore: MetricHistoryStore(fileURL: nil)
         )
 
         // 阶段一：建立真实基线（2 帧）。sleepLimit 卡在 2，避免继续跑到为
@@ -112,7 +113,8 @@ final class ProcessViewModelTests: XCTestCase {
                 clock.advance(by: interval)
                 try await probe.sleep()
             },
-            now: { clock.now() }
+            now: { clock.now() },
+            historyStore: MetricHistoryStore(fileURL: nil)
         )
 
         // 阶段一：建立真实基线（2 帧）。
@@ -208,7 +210,8 @@ final class ProcessViewModelTests: XCTestCase {
             settings: settings,
             sampler: { _ in (raw: raws, cpuTimes: [:]) },
             sleeper: { _ in throw ProcessRestartProbeStop.finished },
-            nameCache: nameCache
+            nameCache: nameCache,
+            historyStore: MetricHistoryStore(fileURL: nil)
         )
 
         viewModel.startSampling()
@@ -256,7 +259,8 @@ final class ProcessViewModelTests: XCTestCase {
         let viewModel = ProcessViewModel(
             settings: settings,
             sampler: { _ in (raw: [raw], cpuTimes: [:]) },
-            sleeper: { _ in throw ProcessRestartProbeStop.finished }
+            sleeper: { _ in throw ProcessRestartProbeStop.finished },
+            historyStore: MetricHistoryStore(fileURL: nil)
         )
 
         viewModel.startSampling()
@@ -318,7 +322,8 @@ final class ProcessViewModelTests: XCTestCase {
             applicationResolver: { pid in
                 resolvedAppPIDs.append(pid)
                 return nil
-            }
+            },
+            historyStore: MetricHistoryStore(fileURL: nil)
         )
 
         viewModel.startSampling()
