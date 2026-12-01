@@ -199,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 // XCTest 宿主不进入本分支，因此不会因 compact 默认值启动真实采样。
                 menuBarPresenter?.startDemand()
                 scheduledRefreshCoordinator.start()
+                battery.startPowerSourceNotifications()
                 overviewHealthTokens = MonitoringDemandBinding.overviewHealthModules.map { module in
                     demandCoordinator.acquire(module: module, reason: .overviewHealth, owner: self)
                 }
@@ -430,6 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         disk.stopSampling()
         network.stopSampling()
         gpu.stopSampling()
+        battery.stopPowerSourceNotifications()
         battery.stopSampling()
         process.stopSampling()
         diskCleanup.shutdown()

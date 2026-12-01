@@ -2,6 +2,40 @@ import Darwin
 import Foundation
 import SystemConfiguration
 
+/// 网络接口传输介质/逻辑类别，用于准确渲染主接口与高级接口标题及图标。
+enum NetworkInterfaceKind: String, CaseIterable, Sendable, Equatable {
+    case wifi
+    case ethernet
+    case usb
+    case bridge
+    case vpn
+    case other
+
+    /// 面向 UI 展示的接口类型本地化键。
+    var labelKey: String {
+        switch self {
+        case .wifi: return "Wi-Fi"
+        case .ethernet: return "Ethernet"
+        case .usb: return "USB"
+        case .bridge: return "Bridge"
+        case .vpn: return "VPN"
+        case .other: return "Interface"
+        }
+    }
+
+    /// 与接口类别匹配的 macOS 14+ SF Symbol 名称。
+    var symbolName: String {
+        switch self {
+        case .wifi: return "wifi"
+        case .ethernet: return "cable.connector"
+        case .usb: return "cable.connector.horizontal"
+        case .bridge: return "point.3.connected.trianglepath.dotted"
+        case .vpn: return "lock.shield"
+        case .other: return "network"
+        }
+    }
+}
+
 /// 网络采集（getifaddrs + SystemConfiguration）。无状态，线程安全。
 enum NetworkProvider {
     struct Interface: Sendable, Equatable {
@@ -17,6 +51,37 @@ enum NetworkProvider {
         let isUp: Bool
         let isRunning: Bool
         let isPrimary: Bool
+        let kind: NetworkInterfaceKind
+        let localizedDisplayName: String?
+
+        /// 构造接口快照，保留 `kind` 与 `localizedDisplayName` 默认值以兼容存量调用与测试。
+        init(
+            name: String,
+            ipv4: String?,
+            ipv6: String?,
+            macAddress: String?,
+            inBytes: UInt64?,
+            outBytes: UInt64?,
+            isPhysical: Bool,
+            isUp: Bool,
+            isRunning: Bool,
+            isPrimary: Bool,
+            kind: NetworkInterfaceKind = .other,
+            localizedDisplayName: String? = nil
+        ) {
+            self.name = name
+            self.ipv4 = ipv4
+            self.ipv6 = ipv6
+            self.macAddress = macAddress
+            self.inBytes = inBytes
+            self.outBytes = outBytes
+            self.isPhysical = isPhysical
+            self.isUp = isUp
+            self.isRunning = isRunning
+            self.isPrimary = isPrimary
+            self.kind = kind
+            self.localizedDisplayName = localizedDisplayName
+        }
     }
 
     struct RawCounters: Sendable {
@@ -30,6 +95,35 @@ enum NetworkProvider {
 
     static func isPhysicalInterface(_ name: String) -> Bool {
         name.hasPrefix("en") || name.hasPrefix("ue")
+    }
+
+    /// 结合 BSD 接口名、`SCNetworkInterfaceGetInterfaceType` 常量与本地化名称判定真实接口类型（纯函数，便于单测）。
+    static func classifyInterface(
+        bsdName: String,
+        scInterfaceType: String?,
+        localizedDisplayName: String?
+    ) -> NetworkInterfaceKind {
+        let lowerBSD = bsdName.lowercased()
+        let lowerDisplay = (localizedDisplayName ?? "").lowercased()
+        if scInterfaceType == (kSCNetworkInterfaceTypeIEEE80211 as String) {
+            return .wifi
+        }
+        if lowerBSD.hasPrefix("utun") || lowerBSD.hasPrefix("ipsec") || lowerBSD.hasPrefix("ppp") {
+            return .vpn
+        }
+        if scInterfaceType == "Bridge" || lowerBSD.hasPrefix("bridge") {
+            return .bridge
+        }
+        if lowerBSD.hasPrefix("ue")
+            || lowerDisplay.contains("usb")
+            || lowerDisplay.contains("iphone")
+            || lowerDisplay.contains("ipad") {
+            return .usb
+        }
+        if scInterfaceType == (kSCNetworkInterfaceTypeEthernet as String) {
+            return .ethernet
+        }
+        return .other
     }
 
     struct ByteCounters: Sendable, Equatable {
@@ -102,6 +196,7 @@ enum NetworkProvider {
         defer { freeifaddrs(start) }
 
         let byteCounters = interfaceByteCounters()
+        let hardwareMetadata = systemInterfaceMetadata()
         var byName: [String: Accumulator] = [:]
         var cursor: UnsafeMutablePointer<ifaddrs>? = start
         while let current = cursor {
@@ -133,7 +228,13 @@ enum NetworkProvider {
         }
 
         let provisional = byName.map { name, entry in
-            Interface(
+            let meta = hardwareMetadata[name]
+            let kind = meta?.kind ?? classifyInterface(
+                bsdName: name,
+                scInterfaceType: nil,
+                localizedDisplayName: nil
+            )
+            return Interface(
                 name: name,
                 ipv4: entry.ipv4,
                 ipv6: entry.ipv6,
@@ -143,7 +244,9 @@ enum NetworkProvider {
                 isPhysical: isPhysicalInterface(name),
                 isUp: entry.isUp,
                 isRunning: entry.isRunning,
-                isPrimary: false
+                isPrimary: false,
+                kind: kind,
+                localizedDisplayName: meta?.displayName
             )
         }
         let selected = selectPrimaryInterface(
@@ -162,7 +265,9 @@ enum NetworkProvider {
                     isPhysical: interface.isPhysical,
                     isUp: interface.isUp,
                     isRunning: interface.isRunning,
-                    isPrimary: interface.name == selected?.name
+                    isPrimary: interface.name == selected?.name,
+                    kind: interface.kind,
+                    localizedDisplayName: interface.localizedDisplayName
                 )
             }
             .sorted {
@@ -231,6 +336,27 @@ enum NetworkProvider {
             return nil
         }
         return dictionary["PrimaryInterface"] as? String
+    }
+
+    /// 读取 `SCNetworkInterfaceCopyAll()` 硬件接口列表，建立 `bsdName -> (kind, displayName)` 映射。
+    private static func systemInterfaceMetadata() -> [String: (kind: NetworkInterfaceKind, displayName: String?)] {
+        let interfaces = (SCNetworkInterfaceCopyAll() as NSArray) as? [SCNetworkInterface] ?? []
+        var result: [String: (kind: NetworkInterfaceKind, displayName: String?)] = [:]
+        for interface in interfaces {
+            guard let bsdName = SCNetworkInterfaceGetBSDName(interface) as String?,
+                  !bsdName.isEmpty else {
+                continue
+            }
+            let scType = SCNetworkInterfaceGetInterfaceType(interface) as String?
+            let displayName = SCNetworkInterfaceGetLocalizedDisplayName(interface) as String?
+            let kind = classifyInterface(
+                bsdName: bsdName,
+                scInterfaceType: scType,
+                localizedDisplayName: displayName
+            )
+            result[bsdName] = (kind, displayName)
+        }
+        return result
     }
 
     /// Queries a single HTTPS endpoint for the caller's public IP, validating syntax without logging the IP or response body.

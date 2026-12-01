@@ -10,6 +10,8 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
     @Published private(set) var lastNumericSampleAt: Date?
     /// 指示内置电池采样循环当前是否活跃（实时档或后台定时档），供底部导航栏等辅助指示判断快照是否为实时观测。
     @Published private(set) var isSampling = false
+    /// 指示至少已通过轮询或系统电源变更事件观测到一次真实电源状态（用于零轮询驱动底部导航充电闪电图标）。
+    @Published private(set) var hasObservedPowerState = false
     /// 当前生效的采样档位（`.stopped` / `.scheduled` / `.live`）。
     private(set) var samplingMode: SamplingMode = .stopped
 
@@ -18,6 +20,8 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
     private let now: @Sendable () -> Date
     private var task: Task<Void, Never>?
+    private var notificationRefreshTask: Task<Void, Never>?
+    private var powerNotificationMonitor: PowerSourceNotificationMonitor?
     private var backgroundRefreshInterval: ScheduledRefreshInterval
     private var backgroundRefreshObservation: AnyCancellable?
     private var samplingGeneration: UInt64 = 0
@@ -107,6 +111,37 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
     func apply(_ next: BatterySnapshot, at timestamp: Date) {
         snapshot = next
         lastNumericSampleAt = timestamp
+        hasObservedPowerState = true
+    }
+
+    /// 注册零轮询 `IOPSNotificationCreateRunLoopSource` 系统电源变化监听，并读取一次初始电源态。
+    func startPowerSourceNotifications() {
+        guard powerNotificationMonitor == nil else { return }
+        let monitor = PowerSourceNotificationMonitor()
+        monitor.start { [weak self] in
+            self?.refreshPowerStatusFromNotification()
+        }
+        powerNotificationMonitor = monitor
+        refreshPowerStatusFromNotification()
+    }
+
+    /// 停止零轮询电源事件监听并取消在途的单次通知刷新任务。
+    func stopPowerSourceNotifications() {
+        powerNotificationMonitor?.stop()
+        powerNotificationMonitor = nil
+        notificationRefreshTask?.cancel()
+        notificationRefreshTask = nil
+    }
+
+    /// 响应系统电源变更通知，触发单次异步快照读取以同步底部充电状态（不启动定时轮询，不改变 `samplingMode`）。
+    func refreshPowerStatusFromNotification() {
+        notificationRefreshTask?.cancel()
+        notificationRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let sampled = await self.sampler()
+            guard !Task.isCancelled else { return }
+            self.apply(sampled, at: self.now())
+        }
     }
 
     /// 当用户在设置中调整电池后台定时周期且当前正处于 `.scheduled` 档位时平滑重排等待。
