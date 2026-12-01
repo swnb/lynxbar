@@ -262,4 +262,54 @@ final class CodexBarUsageProviderTests: XCTestCase {
         XCTAssertEqual(snapshot.additionalWindows.count, 1)
         XCTAssertNil(snapshot.additionalWindows.first?.resetsAt, "Negative Unix sentinel must normalize to nil")
     }
+
+    /// Verifies that when `CodexBarCore` populates both `primary`/`secondary` summary representatives
+    /// and the full `antigravity-quota-summary-*` `extraRateWindows` buckets, duplicate summary rows
+    /// are suppressed and only the four distinct family/cadence windows are emitted.
+    func testAntigravityQuotaSummaryDeduplicatesPrimaryAndSecondaryRepresentatives() async throws {
+        let gemini5hReset = referenceNow.addingTimeInterval(4 * 3_600)
+        let geminiWeeklyReset = referenceNow.addingTimeInterval((6 * 24 + 23) * 3_600)
+        let claude5hReset = referenceNow.addingTimeInterval((4 * 60 + 6) * 60)
+        let claudeWeeklyReset = referenceNow.addingTimeInterval((6 * 24 + 3) * 3_600)
+
+        let gemini5h = RateWindow(usedPercent: 11.7, windowMinutes: 300, resetsAt: gemini5hReset, resetDescription: nil)
+        let geminiWeekly = RateWindow(usedPercent: 2.9, windowMinutes: 10_080, resetsAt: geminiWeeklyReset, resetDescription: nil)
+        let claude5h = RateWindow(usedPercent: 15.2, windowMinutes: 300, resetsAt: claude5hReset, resetDescription: nil)
+        let claudeWeekly = RateWindow(usedPercent: 44.6, windowMinutes: 10_080, resetsAt: claudeWeeklyReset, resetDescription: nil)
+
+        let usage = UsageSnapshot(
+            primary: gemini5h,
+            secondary: claudeWeekly,
+            tertiary: nil,
+            extraRateWindows: [
+                NamedRateWindow(id: "antigravity-quota-summary-gemini-5h", title: "Gemini 5-hour", window: gemini5h, usageKnown: true),
+                NamedRateWindow(id: "antigravity-quota-summary-gemini-weekly", title: "Gemini weekly", window: geminiWeekly, usageKnown: true),
+                NamedRateWindow(id: "antigravity-quota-summary-3p-5h", title: "Claude/GPT 5-hour", window: claude5h, usageKnown: true),
+                NamedRateWindow(id: "antigravity-quota-summary-3p-weekly", title: "Claude/GPT weekly", window: claudeWeekly, usageKnown: true),
+            ],
+            updatedAt: referenceNow
+        )
+
+        let fetchResult = ProviderFetchResult(
+            usage: usage,
+            credits: nil,
+            dashboard: nil,
+            sourceLabel: "antigravity.app-local",
+            strategyID: "antigravity.app-local",
+            strategyKind: .localProbe
+        )
+        let provider = CodexBarUsageProvider(providerID: .antigravity, environment: [:]) { _, _ in
+            ProviderFetchOutcome(result: .success(fetchResult), attempts: [])
+        }
+
+        let snapshot = try await provider.fetchQuota(now: referenceNow).get()
+        let allWindows = [snapshot.primaryWindow, snapshot.secondaryWindow].compactMap(\.self) + snapshot.additionalWindows
+        XCTAssertEqual(allWindows.map(\.title), [
+            "Gemini 5-hour",
+            "Gemini weekly",
+            "Claude/GPT 5-hour",
+            "Claude/GPT weekly",
+        ])
+        XCTAssertEqual(allWindows.count, 4)
+    }
 }

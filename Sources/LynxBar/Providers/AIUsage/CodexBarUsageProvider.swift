@@ -175,7 +175,17 @@ actor CodexBarUsageProvider: AIUsageProvider {
         var additional: [AIQuotaWindow] = []
         var seenIDs = Set<String>()
 
-        if let rawPrimary = usage.primary?.measured {
+        // `CodexBarCore`'s Antigravity quota-summary path populates `extraRateWindows` with every
+        // concrete family/cadence bucket (e.g. `Gemini 5-hour`, `Gemini weekly`, `Claude/GPT 5-hour`,
+        // `Claude/GPT weekly`) AND also copies the most-constrained Gemini and Claude/GPT buckets
+        // into `usage.primary` / `usage.secondary`. Skip those duplicate summary aliases so each
+        // real quota bucket renders once with its explicit cadence label.
+        let usesAntigravityQuotaSummary = providerID == .antigravity
+            && (usage.extraRateWindows ?? []).contains {
+                $0.usageKnown && $0.id.hasPrefix("antigravity-quota-summary-")
+            }
+
+        if !usesAntigravityQuotaSummary, let rawPrimary = usage.primary?.measured {
             let mapped = mapRateWindow(
                 rawPrimary,
                 defaultID: "\(providerID.rawValue)_primary",
@@ -186,7 +196,7 @@ actor CodexBarUsageProvider: AIUsageProvider {
             seenIDs.insert(mapped.id)
         }
 
-        if let rawSecondary = usage.secondary?.measured {
+        if !usesAntigravityQuotaSummary, let rawSecondary = usage.secondary?.measured {
             let mapped = mapRateWindow(
                 rawSecondary,
                 defaultID: "\(providerID.rawValue)_secondary",
