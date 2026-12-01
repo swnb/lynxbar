@@ -9,8 +9,8 @@ final class CPUViewModel: ObservableObject, DemandDrivenModule {
     /// 仅真实采样路径更新，未知快照也提交以隐藏旧值。历史、范围、压力或
     /// 展示元数据的发布不能延长 freshness；写入前必须先安装对应 snapshot。
     @Published private(set) var lastNumericSampleAt: Date?
-    @Published private(set) var selectedRange: HistoryRange = .minute
-    @Published private(set) var historyResult = MetricHistoryResult.empty(.minute)
+    @Published private(set) var selectedRange: HistoryRange = .hour
+    @Published private(set) var historyResult = MetricHistoryResult.empty(.hour)
     @Published private(set) var recentHistory = MetricHistoryResult.empty(.minute)
 
     var history: [Double] { historyResult.points.map(\.value) }
