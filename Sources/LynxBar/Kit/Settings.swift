@@ -175,6 +175,7 @@ final class Settings: ObservableObject {
         static let menuBarDisplayMode = "menuBar.displayMode"
         static let menuBarSlots = "menuBar.slots"
         static let standardBLEBatteryEnabled = "accessory.standardBLE.enabled"
+        static let pairedAppleDeviceBatteryEnabled = "accessory.pairedAppleDevice.enabled"
         static let aiUsageEnabled = "aiUsage.enabled"
         static let claudeUsageEnabled = "aiUsage.claude.enabled"
         static let codexUsageEnabled = "aiUsage.codex.enabled"
@@ -274,6 +275,12 @@ final class Settings: ObservableObject {
         didSet { defaults.set(standardBLEBatteryEnabled, forKey: Key.standardBLEBatteryEnabled) }
     }
 
+    /// 已信任 iPhone / iPad（USB 与 Finder 同 Wi-Fi）电量读取的用户 opt-in，默认 false。
+    /// 仅在 accessoryPower demand 存活时软加载 MobileDevice.framework，关闭后立即停止监听。
+    @Published var pairedAppleDeviceBatteryEnabled: Bool {
+        didSet { defaults.set(pairedAppleDeviceBatteryEnabled, forKey: Key.pairedAppleDeviceBatteryEnabled) }
+    }
+
     /// Explicit opt-in controlling read-only local Claude OAuth credential reads and Anthropic usage queries (defaults to `false`).
     /// Consumers observing `$claudeUsageEnabled` must consume the published value directly rather than re-reading this property during `willSet`.
     @Published var claudeUsageEnabled: Bool {
@@ -348,6 +355,7 @@ final class Settings: ObservableObject {
             MenuBarStatusSlot.validated($0.map(\.rawValue))
         }
         self.standardBLEBatteryEnabled = defaults.bool(forKey: Key.standardBLEBatteryEnabled)
+        self.pairedAppleDeviceBatteryEnabled = defaults.bool(forKey: Key.pairedAppleDeviceBatteryEnabled)
         let storedLegacyAIUsage = defaults.object(forKey: Key.aiUsageEnabled) as? Bool
         let storedClaude = defaults.object(forKey: Key.claudeUsageEnabled) as? Bool
         let storedCodex = defaults.object(forKey: Key.codexUsageEnabled) as? Bool

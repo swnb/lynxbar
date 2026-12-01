@@ -875,3 +875,30 @@
 "%lldm ago" = "%lldm ago";
 "%lldh ago" = "%lldh ago";
 "%lldd ago" = "%lldd ago";
+
+
+/* Multi-source Accessory Power (Bluetooth / HID / Trusted iPhone & iPad) */
+"macOS Bluetooth" = "macOS Bluetooth";
+"macOS HID" = "macOS HID";
+"iPhone / iPad (USB / Wi-Fi)" = "iPhone / iPad (USB / Wi-Fi)";
+"HID Accessory" = "HID Accessory";
+"Apple Device" = "Apple Device";
+"Scan connected and nearby 180F BLE accessories" = "Scan connected and nearby 180F BLE accessories";
+"iPhone & iPad battery (USB / Wi-Fi)" = "iPhone & iPad battery (USB / Wi-Fi)";
+"Read trusted devices via USB or Finder Wi-Fi sync" = "Read trusted devices via USB or Finder Wi-Fi sync";
+"Connected macOS Bluetooth headphones, AirPods, Magic peripherals, and controllers are detected automatically while battery views are active. Standard BLE scanning and trusted iPhone/iPad discovery are optional." = "Connected macOS Bluetooth headphones, AirPods, Magic peripherals, and controllers are detected automatically while battery views are active. Standard BLE scanning and trusted iPhone/iPad discovery are optional.";
+"Bluetooth permission denied; system accessories remain separate." = "Bluetooth permission denied; system accessories remain separate.";
+"Looking for connected accessories and Battery Service devices…" = "Looking for connected accessories and Battery Service devices…";
+"No connected Bluetooth, HID, or controller battery was detected." = "No connected Bluetooth, HID, or controller battery was detected.";
+
+/* Antigravity Cadence Quota Windows */
+"Gemini 5-hour" = "Gemini 5-hour";
+"Gemini weekly" = "Gemini weekly";
+"Claude/GPT 5-hour" = "Claude/GPT 5-hour";
+"Claude/GPT weekly" = "Claude/GPT weekly";
+
+/* Accessory Live Refresh & iPhone/iPad Hints */
+"Refresh accessory batteries" = "Refresh accessory batteries";
+"Refresh accessory batteries now" = "Refresh accessory batteries now";
+"iPhone/iPad discovery is unavailable on this macOS build." = "iPhone/iPad discovery is unavailable on this macOS build.";
+"iPhone/iPad: connect via USB & Trust, or enable \"Show this iPhone when on Wi-Fi\" in Finder." = "iPhone/iPad: connect via USB & Trust, or enable \"Show this iPhone when on Wi-Fi\" in Finder.";

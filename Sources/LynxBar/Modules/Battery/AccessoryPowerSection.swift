@@ -9,7 +9,7 @@ struct AccessoryPowerSection: View {
         V2Card {
             VStack(spacing: Theme.Spacing.small) {
                 HStack(spacing: Theme.Spacing.small) {
-                    Image(systemName: "gamecontroller")
+                    Image(systemName: "bolt.batteryblock")
                         .foregroundStyle(Theme.battery)
                         .accessibilityHidden(true)
                     Text("Accessory batteries")
@@ -18,6 +18,14 @@ struct AccessoryPowerSection: View {
                     Text(statusLabel)
                         .font(Theme.Font.micro)
                         .foregroundStyle(Theme.secondaryInk)
+                    CompactRefreshButton(
+                        isRefreshing: false,
+                        hasError: false,
+                        tint: Theme.battery,
+                        accessibilityLabel: NSLocalizedString("Refresh accessory batteries", comment: ""),
+                        helpText: NSLocalizedString("Refresh accessory batteries now", comment: ""),
+                        action: { viewModel.refreshNow() }
+                    )
                 }
 
                 if viewModel.snapshot.records.isEmpty {
@@ -27,51 +35,85 @@ struct AccessoryPowerSection: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    ScrollView {
-                        VStack(spacing: Theme.Spacing.small) {
-                            ForEach(viewModel.snapshot.records) { record in
-                                AccessoryPowerRow(record: record)
+                    VStack(spacing: Theme.Spacing.small) {
+                        ForEach(Array(viewModel.snapshot.records.enumerated()), id: \.element.id) { index, record in
+                            if index > 0 {
+                                Divider().overlay(Theme.divider)
                             }
+                            AccessoryPowerRow(record: record)
                         }
                     }
-                    .frame(height: min(CGFloat(viewModel.snapshot.records.count) * 72, 156))
+                }
+
+                if let pairedHint = pairedAppleDeviceHint {
+                    Divider().overlay(Theme.divider)
+                    Text(pairedHint)
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.mutedInk)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(Theme.Spacing.medium)
         }
     }
 
+    /// 计算区块右上角摘要：有已发现设备时优先展示数量，空列表时展示蓝牙或扫描状态。
     private var statusLabel: String {
+        let count = viewModel.snapshot.records.count
+        if count == 1 {
+            return NSLocalizedString("1 device", comment: "")
+        }
+        if count > 1 {
+            return String(format: NSLocalizedString("%lld devices", comment: ""), count)
+        }
+        if viewModel.snapshot.sourceAvailability[.systemBluetooth] == .bluetoothPoweredOff {
+            return NSLocalizedString("Bluetooth off", comment: "")
+        }
         switch viewModel.snapshot.sourceAvailability[.standardBLE] {
         case .permissionDenied: return NSLocalizedString("Bluetooth denied", comment: "")
         case .bluetoothPoweredOff: return NSLocalizedString("Bluetooth off", comment: "")
         case .scanning: return NSLocalizedString("Scanning", comment: "")
-        case .optedOut: return NSLocalizedString("BLE off", comment: "")
         default:
-            return String(format: NSLocalizedString("%lld devices", comment: ""),
-                          viewModel.snapshot.records.count)
+            return String(format: NSLocalizedString("%lld devices", comment: ""), count)
         }
     }
 
+    /// 空列表时按来源状态给出准确提示文案。
     private var emptyDetail: String {
+        if viewModel.snapshot.sourceAvailability[.systemBluetooth] == .bluetoothPoweredOff {
+            return NSLocalizedString("Bluetooth is off.", comment: "")
+        }
         switch viewModel.snapshot.sourceAvailability[.standardBLE] {
         case .permissionNotDetermined:
             return NSLocalizedString("Waiting for Bluetooth permission.", comment: "")
         case .permissionDenied:
-            return NSLocalizedString("Bluetooth permission denied; controllers remain separate.", comment: "")
+            return NSLocalizedString("Bluetooth permission denied; system accessories remain separate.", comment: "")
         case .bluetoothPoweredOff:
             return NSLocalizedString("Bluetooth is off.", comment: "")
         case .scanning:
-            return NSLocalizedString("Looking only for standard Battery Service devices…", comment: "")
-        case .optedOut:
-            return NSLocalizedString("No controller battery. Standard BLE discovery is off.", comment: "")
-        case .unsupported:
-            return NSLocalizedString("No supported Battery Service was found.", comment: "")
+            return NSLocalizedString("Looking for connected accessories and Battery Service devices…", comment: "")
         case .discoveryFailed:
             return NSLocalizedString("Discovery failed", comment: "")
         default:
-            return NSLocalizedString("No compatible accessory battery is available.", comment: "")
+            return NSLocalizedString("No connected Bluetooth, HID, or controller battery was detected.", comment: "")
         }
+    }
+
+    /// 当用户开启了 iPhone/iPad 发现但当前未检测到可达设备时，给出清晰前提提示。
+    private var pairedAppleDeviceHint: String? {
+        guard let availability = viewModel.snapshot.sourceAvailability[.pairedAppleDevice],
+              availability != .optedOut else {
+            return nil
+        }
+        let hasPairedRecord = viewModel.snapshot.records.contains {
+            $0.identity.source == .pairedAppleDevice && $0.availability == .available
+        }
+        guard !hasPairedRecord else { return nil }
+        if availability == .unsupported {
+            return NSLocalizedString("iPhone/iPad discovery is unavailable on this macOS build.", comment: "")
+        }
+        return NSLocalizedString("iPhone/iPad: connect via USB & Trust, or enable \"Show this iPhone when on Wi-Fi\" in Finder.", comment: "")
     }
 }
 
@@ -81,22 +123,38 @@ struct AccessoryPowerRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xSmall) {
-            HStack {
+            HStack(spacing: 6) {
+                Image(systemName: record.category.symbolName)
+                    .font(Theme.Font.caption.weight(.semibold))
+                    .foregroundStyle(record.availability == .available ? Theme.battery : Theme.secondaryInk)
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
                 Text(record.displayName)
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                 Spacer(minLength: Theme.Spacing.small)
+                if record.availability == .available,
+                   record.parts.count == 1,
+                   let single = record.parts.first {
+                    singlePartBadge(single)
+                }
             }
             .font(Theme.Font.caption.weight(.medium))
 
-            // 多分部使用完整行宽并允许换行，避免把充电状态挤进设备名剩余宽度。
-            Text(partsLabel)
-                .foregroundStyle(record.availability == .available
-                    ? Theme.battery : Theme.secondaryInk)
-                .monospacedDigit()
-                .font(Theme.Font.caption.weight(.medium))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if record.availability == .available, record.parts.count > 1 {
+                HStack(spacing: 8) {
+                    ForEach(record.parts) { part in
+                        multiPartPill(part)
+                    }
+                    Spacer(minLength: 0)
+                }
+            } else if record.availability != .available || record.parts.isEmpty {
+                Text(availabilityLabel)
+                    .foregroundStyle(Theme.secondaryInk)
+                    .font(Theme.Font.caption)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             HStack {
                 Text(sourceLabel)
                 Spacer(minLength: Theme.Spacing.small)
@@ -112,6 +170,52 @@ struct AccessoryPowerRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
         .help(accessibilityLabel)
+    }
+
+    /// 渲染单主体设备的紧凑百分比与充电徽标。
+    private func singlePartBadge(_ part: AccessoryBatteryPart) -> some View {
+        HStack(spacing: 3) {
+            if part.chargeState == .charging {
+                Image(systemName: "bolt.fill")
+                    .font(Theme.Font.micro.weight(.semibold))
+                    .foregroundStyle(Theme.health)
+                    .accessibilityHidden(true)
+            }
+            Text(Formatters.percent(part.level))
+                .monospacedDigit()
+                .font(Theme.Font.caption.weight(.semibold))
+                .foregroundStyle(partColor(for: part))
+        }
+    }
+
+    /// 渲染 AirPods 等多分部设备的单项徽章（左侧 / 右侧 / 充电盒）。
+    private func multiPartPill(_ part: AccessoryBatteryPart) -> some View {
+        HStack(spacing: 4) {
+            Text(partLabel(part.kind))
+                .foregroundStyle(Theme.secondaryInk)
+            if part.chargeState == .charging {
+                Image(systemName: "bolt.fill")
+                    .font(Theme.Font.micro.weight(.semibold))
+                    .foregroundStyle(Theme.health)
+                    .accessibilityHidden(true)
+            }
+            Text(Formatters.percent(part.level))
+                .monospacedDigit()
+                .fontWeight(.semibold)
+                .foregroundStyle(partColor(for: part))
+        }
+        .font(Theme.Font.micro)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Theme.raisedStrong)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+    }
+
+    /// 根据电量和充电状态选择语义颜色（低电 ≤ 20% 警示，充电中健康绿，其余电池主题色）。
+    private func partColor(for part: AccessoryBatteryPart) -> Color {
+        if part.chargeState == .charging { return Theme.health }
+        if part.level <= 0.20 { return Theme.warning }
+        return Theme.battery
     }
 
     var partsLabel: String {
@@ -145,8 +249,11 @@ struct AccessoryPowerRow: View {
 
     private var sourceLabel: String {
         switch record.identity.source {
+        case .systemBluetooth: return NSLocalizedString("macOS Bluetooth", comment: "")
+        case .hid: return NSLocalizedString("macOS HID", comment: "")
         case .gameController: return NSLocalizedString("Game Controller", comment: "")
         case .standardBLE: return NSLocalizedString("Standard BLE Battery Service", comment: "")
+        case .pairedAppleDevice: return NSLocalizedString("iPhone / iPad (USB / Wi-Fi)", comment: "")
         }
     }
 

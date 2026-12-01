@@ -442,8 +442,11 @@ final class AccessoryPowerViewModelTests: XCTestCase {
         let ble = FakeAccessoryAdapter(source: .standardBLE)
         let viewModel = AccessoryPowerViewModel(
             settings: settings,
+            bluetoothAdapter: FakeAccessoryAdapter(source: .systemBluetooth),
+            hidAdapter: FakeAccessoryAdapter(source: .hid),
             gameControllerAdapter: controller,
             standardBLEAdapter: ble,
+            pairedAppleDeviceAdapter: FakeAccessoryAdapter(source: .pairedAppleDevice),
             sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
         )
 
@@ -481,9 +484,15 @@ final class AccessoryPowerViewModelTests: XCTestCase {
         settings.standardBLEBatteryEnabled = true
         let controller = FakeAccessoryAdapter(source: .gameController)
         let ble = FakeAccessoryAdapter(source: .standardBLE)
-        let viewModel = AccessoryPowerViewModel(settings: settings,
-            gameControllerAdapter: controller, standardBLEAdapter: ble,
-            sleeper: { _ in try await Task.sleep(for: .seconds(60)) })
+        let viewModel = AccessoryPowerViewModel(
+            settings: settings,
+            bluetoothAdapter: FakeAccessoryAdapter(source: .systemBluetooth),
+            hidAdapter: FakeAccessoryAdapter(source: .hid),
+            gameControllerAdapter: controller,
+            standardBLEAdapter: ble,
+            pairedAppleDeviceAdapter: FakeAccessoryAdapter(source: .pairedAppleDevice),
+            sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
+        )
         viewModel.startSampling()
         let lateBLE = try XCTUnwrap(ble.callbacks.first)
         let lateController = try XCTUnwrap(controller.callbacks.first)
@@ -505,10 +514,15 @@ final class AccessoryPowerViewModelTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let controller = FakeAccessoryAdapter(source: .gameController)
         let gate = AccessorySleepGate()
-        let viewModel = AccessoryPowerViewModel(settings: Settings(defaults: defaults),
+        let viewModel = AccessoryPowerViewModel(
+            settings: Settings(defaults: defaults),
+            bluetoothAdapter: FakeAccessoryAdapter(source: .systemBluetooth),
+            hidAdapter: FakeAccessoryAdapter(source: .hid),
             gameControllerAdapter: controller,
             standardBLEAdapter: FakeAccessoryAdapter(source: .standardBLE),
-            sleeper: { _ in await gate.sleep() })
+            pairedAppleDeviceAdapter: FakeAccessoryAdapter(source: .pairedAppleDevice),
+            sleeper: { _ in await gate.sleep() }
+        )
         viewModel.startSampling()
         for _ in 0..<100 {
             if await gate.isSleeping { break }
@@ -533,8 +547,11 @@ final class AccessoryPowerViewModelTests: XCTestCase {
         let ble = FakeAccessoryAdapter(source: .standardBLE)
         let viewModel = AccessoryPowerViewModel(
             settings: settings,
+            bluetoothAdapter: FakeAccessoryAdapter(source: .systemBluetooth),
+            hidAdapter: FakeAccessoryAdapter(source: .hid),
             gameControllerAdapter: controller,
             standardBLEAdapter: ble,
+            pairedAppleDeviceAdapter: FakeAccessoryAdapter(source: .pairedAppleDevice),
             sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
         )
         viewModel.startSampling()
@@ -577,8 +594,11 @@ final class AccessoryPowerViewModelTests: XCTestCase {
         let controller = FakeAccessoryAdapter(source: .gameController)
         let viewModel = AccessoryPowerViewModel(
             settings: settings,
+            bluetoothAdapter: FakeAccessoryAdapter(source: .systemBluetooth),
+            hidAdapter: FakeAccessoryAdapter(source: .hid),
             gameControllerAdapter: controller,
             standardBLEAdapter: FakeAccessoryAdapter(source: .standardBLE),
+            pairedAppleDeviceAdapter: FakeAccessoryAdapter(source: .pairedAppleDevice),
             sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
         )
         viewModel.startSampling()
@@ -863,5 +883,287 @@ final class AccessoryPowerRowPresentationTests: XCTestCase {
         XCTAssertEqual(row.partsLabel, NSLocalizedString("Disconnected", comment: ""))
         XCTAssertFalse(row.partsLabel.contains(Formatters.percent(0.87)))
         XCTAssertFalse(row.accessibilityLabel.contains(Formatters.percent(0.87)))
+    }
+}
+
+
+@MainActor
+final class MultiSourceAccessoryPowerTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 50_000)
+
+    func testBluetoothProfilerParsesAirPodsMultipartAndGenericHeadphones() throws {
+        let json = """
+        {
+          "SPBluetoothDataType": [
+            {
+              "controller_properties": {
+                "controller_state": "attrib_on"
+              },
+              "device_connected": [
+                {
+                  "AirPods Pro 2": {
+                    "device_address": "C0:95:6D:BC:16:1D",
+                    "device_batteryLevelLeft": "90%",
+                    "device_batteryLevelRight": "41%",
+                    "device_minorType": "Headphones",
+                    "device_vendorID": "0x004C"
+                  }
+                },
+                {
+                  "Studio Headphones": {
+                    "device_address": "AA:BB:CC:DD:EE:FF",
+                    "device_batteryLevelMain": "75%",
+                    "device_minorType": "Headphones"
+                  }
+                },
+                {
+                  "No Battery Speaker": {
+                    "device_address": "11:22:33:44:55:66",
+                    "device_minorType": "Speaker"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let result = BluetoothAccessoryAdapter.parse(jsonData: json, now: now, staleAfter: 60)
+        guard case .devices(let records) = result else {
+            return XCTFail("Expected parsed Bluetooth devices")
+        }
+
+        XCTAssertEqual(records.count, 2)
+        let byName = Dictionary(uniqueKeysWithValues: records.map { ($0.displayName, $0) })
+
+        let airpods = try XCTUnwrap(byName["AirPods Pro 2"])
+        XCTAssertEqual(airpods.identity.source, .systemBluetooth)
+        XCTAssertEqual(airpods.category, .airpods)
+        XCTAssertEqual(airpods.hardwareIdentifier, "c0956dbc161d")
+        XCTAssertEqual(airpods.part(.left)?.level, 0.90)
+        XCTAssertEqual(airpods.part(.right)?.level, 0.41)
+        XCTAssertNil(airpods.part(.case))
+
+        let studio = try XCTUnwrap(byName["Studio Headphones"])
+        XCTAssertEqual(studio.category, .headphones)
+        XCTAssertEqual(studio.part(.main)?.level, 0.75)
+    }
+
+    func testBluetoothProfilerReportsPoweredOffAndMalformedJSON() {
+        let poweredOff = """
+        {
+          "SPBluetoothDataType": [
+            {
+              "controller_properties": { "controller_state": "attrib_off" }
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        XCTAssertEqual(
+            BluetoothAccessoryAdapter.parse(jsonData: poweredOff, now: now),
+            .poweredOff
+        )
+
+        let invalid = Data("not-json".utf8)
+        XCTAssertEqual(
+            BluetoothAccessoryAdapter.parse(jsonData: invalid, now: now),
+            .unavailable
+        )
+    }
+
+    func testHIDAdapterMapsTrackpadAndRejectsInvalidValues() throws {
+        let entries: [[String: Any]] = [
+            [
+                "Product": "Magic Trackpad",
+                "BatteryPercent": 82,
+                "DeviceAddress": "B4-FA-48-DD-AF-BF",
+                "BatteryStatusFlags": 1,
+            ],
+            [
+                "Product": "Invalid Bool",
+                "BatteryPercent": true,
+            ],
+            [
+                "Product": "Out Of Range",
+                "BatteryPercent": 150,
+            ],
+        ]
+
+        let records = HIDAccessoryAdapter.records(from: entries, now: now, staleAfter: 15)
+        XCTAssertEqual(records.count, 1)
+        let trackpad = try XCTUnwrap(records.first)
+        XCTAssertEqual(trackpad.identity.source, .hid)
+        XCTAssertEqual(trackpad.category, .trackpad)
+        XCTAssertEqual(trackpad.hardwareIdentifier, "b4fa48ddafbf")
+        XCTAssertEqual(trackpad.part(.main)?.level, 0.82)
+        XCTAssertEqual(trackpad.part(.main)?.chargeState, .charging)
+    }
+
+    func testPairedAppleDeviceAdapterMapsPhoneAndPadStates() throws {
+        let records = PairedAppleDeviceAdapter.records(
+            from: [
+                PairedAppleDeviceDescriptor(
+                    udid: "00008130-0011223344556677",
+                    displayName: "My iPhone",
+                    deviceClass: "iPhone",
+                    batteryPercent: 64,
+                    isCharging: true,
+                    isFullyCharged: false,
+                    isConnected: true
+                ),
+                PairedAppleDeviceDescriptor(
+                    udid: "00008120-9988776655443322",
+                    displayName: "My iPad",
+                    deviceClass: "iPad",
+                    batteryPercent: 100,
+                    isCharging: false,
+                    isFullyCharged: true,
+                    isConnected: true
+                ),
+                PairedAppleDeviceDescriptor(
+                    udid: "disconnected-phone",
+                    displayName: "Offline iPhone",
+                    deviceClass: "iPhone",
+                    batteryPercent: 50,
+                    isCharging: false,
+                    isFullyCharged: false,
+                    isConnected: false
+                ),
+            ],
+            now: now,
+            staleAfter: 90
+        )
+
+        XCTAssertEqual(records.count, 2)
+        let byName = Dictionary(uniqueKeysWithValues: records.map { ($0.displayName, $0) })
+
+        let phone = try XCTUnwrap(byName["My iPhone"])
+        XCTAssertEqual(phone.category, .iPhone)
+        XCTAssertEqual(phone.part(.main)?.level, 0.64)
+        XCTAssertEqual(phone.part(.main)?.chargeState, .charging)
+
+        let pad = try XCTUnwrap(byName["My iPad"])
+        XCTAssertEqual(pad.category, .iPad)
+        XCTAssertEqual(pad.part(.main)?.level, 1.0)
+        XCTAssertEqual(pad.part(.main)?.chargeState, .full)
+    }
+
+    func testCrossSourceHardwareIdentifierDeduplicatesWithoutMergingUnrelatedNames() throws {
+        let btTrackpad = AccessoryPowerRecord(
+            identity: AccessoryPowerIdentity(source: .systemBluetooth, stableIdentifier: "b4fa48ddafbf"),
+            displayName: "Magic Trackpad",
+            availability: .available,
+            parts: [AccessoryBatteryPart(kind: .main, level: 0.80, chargeState: .unknown, observedAt: now)],
+            observedAt: now,
+            staleAfter: 60,
+            hardwareIdentifier: "B4:FA:48:DD:AF:BF",
+            category: .trackpad
+        )
+        let hidTrackpad = AccessoryPowerRecord(
+            identity: AccessoryPowerIdentity(source: .hid, stableIdentifier: "b4fa48ddafbf"),
+            displayName: "Magic Trackpad",
+            availability: .available,
+            parts: [AccessoryBatteryPart(kind: .main, level: 0.80, chargeState: .charging, observedAt: now)],
+            observedAt: now,
+            staleAfter: 15,
+            hardwareIdentifier: "b4-fa-48-dd-af-bf",
+            category: .trackpad
+        )
+
+        let snapshot = AccessoryPowerMerger.merge(
+            updates: [
+                .systemBluetooth: AccessoryPowerSourceUpdate(
+                    source: .systemBluetooth,
+                    availability: .available,
+                    records: [btTrackpad],
+                    observedAt: now
+                ),
+                .hid: AccessoryPowerSourceUpdate(
+                    source: .hid,
+                    availability: .available,
+                    records: [hidTrackpad],
+                    observedAt: now
+                ),
+            ],
+            now: now
+        )
+
+        XCTAssertEqual(snapshot.records.count, 1)
+        XCTAssertEqual(snapshot.records.first?.identity.source, .systemBluetooth)
+    }
+
+    func testPreferredMenuBarSelectionChoosesLowestEarbudAndFormatsTooltip() throws {
+        let airpods = AccessoryPowerRecord(
+            identity: AccessoryPowerIdentity(source: .systemBluetooth, stableIdentifier: "c0956dbc161d"),
+            displayName: "AirPods Pro 2",
+            availability: .available,
+            parts: [
+                AccessoryBatteryPart(kind: .left, level: 0.90, chargeState: .unknown, observedAt: now),
+                AccessoryBatteryPart(kind: .right, level: 0.41, chargeState: .unknown, observedAt: now),
+                AccessoryBatteryPart(kind: .case, level: 0.20, chargeState: .charging, observedAt: now),
+            ],
+            observedAt: now,
+            staleAfter: 60,
+            hardwareIdentifier: "c0956dbc161d",
+            category: .airpods
+        )
+        let snapshot = AccessoryPowerMerger.merge(
+            updates: [
+                .systemBluetooth: AccessoryPowerSourceUpdate(
+                    source: .systemBluetooth,
+                    availability: .available,
+                    records: [airpods],
+                    observedAt: now
+                ),
+            ],
+            now: now
+        )
+
+        let selection = try XCTUnwrap(snapshot.preferredMenuBarSelection)
+        // 优先在左/右耳中选最低电量（右耳 41%），不把充电盒当作佩戴耳机最低值。
+        XCTAssertEqual(selection.part.kind, .right)
+        XCTAssertEqual(selection.part.level, 0.41)
+
+        let zhTooltip = MenuBarStatusPresenter.accessoryTooltipDetail(
+            for: selection.record,
+            locale: Locale(identifier: "zh_CN")
+        )
+        XCTAssertEqual(zhTooltip, "AirPods Pro 2：左侧 90%，右侧 41%，充电盒 20%（充电中）")
+
+        let enTooltip = MenuBarStatusPresenter.accessoryTooltipDetail(
+            for: selection.record,
+            locale: Locale(identifier: "en_US")
+        )
+        XCTAssertEqual(enTooltip, "AirPods Pro 2: Left 90%, Right 41%, Case 20% (charging)")
+    }
+
+    func testPairedAppleDeviceOptInLifecycleMatchesDemand() {
+        let suiteName = "LynxBarTests.Accessory.PairedApple.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = Settings(defaults: defaults)
+        let paired = FakeAccessoryAdapter(source: .pairedAppleDevice)
+        let viewModel = AccessoryPowerViewModel(
+            settings: settings,
+            bluetoothAdapter: FakeAccessoryAdapter(source: .systemBluetooth),
+            hidAdapter: FakeAccessoryAdapter(source: .hid),
+            gameControllerAdapter: FakeAccessoryAdapter(source: .gameController),
+            standardBLEAdapter: FakeAccessoryAdapter(source: .standardBLE),
+            pairedAppleDeviceAdapter: paired,
+            sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
+        )
+
+        viewModel.startSampling()
+        XCTAssertEqual(paired.startCount, 0)
+        XCTAssertEqual(viewModel.snapshot.sourceAvailability[.pairedAppleDevice], .optedOut)
+
+        settings.pairedAppleDeviceBatteryEnabled = true
+        XCTAssertEqual(paired.startCount, 1)
+
+        settings.pairedAppleDeviceBatteryEnabled = false
+        XCTAssertEqual(paired.stopCount, 1)
+        XCTAssertEqual(viewModel.snapshot.sourceAvailability[.pairedAppleDevice], .optedOut)
+
+        viewModel.stopSampling()
     }
 }

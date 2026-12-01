@@ -300,11 +300,24 @@ struct SettingsView: View {
                             systemName: "antenna.radiowaves.left.and.right",
                             color: Theme.battery,
                             title: "Standard Bluetooth battery service",
-                            detail: "Scan supported accessories while their battery is visible"
+                            detail: "Scan connected and nearby 180F BLE accessories"
                         )
                     }
                     .toggleStyle(SwitchToggleStyle(tint: Theme.selection))
-                    Text("Controller battery uses public GameController data. Bluetooth scanning is optional; unsupported or disconnected devices show unavailable.")
+
+                    Divider().overlay(Theme.divider)
+
+                    Toggle(isOn: $settings.pairedAppleDeviceBatteryEnabled) {
+                        SettingsLabel(
+                            systemName: "iphone",
+                            color: Theme.battery,
+                            title: "iPhone & iPad battery (USB / Wi-Fi)",
+                            detail: "Read trusted devices via USB or Finder Wi-Fi sync"
+                        )
+                    }
+                    .toggleStyle(SwitchToggleStyle(tint: Theme.selection))
+
+                    Text("Connected macOS Bluetooth headphones, AirPods, Magic peripherals, and controllers are detected automatically while battery views are active. Standard BLE scanning and trusted iPhone/iPad discovery are optional.")
                         .font(Theme.Font.micro)
                         .foregroundStyle(Theme.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)

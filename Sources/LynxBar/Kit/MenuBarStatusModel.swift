@@ -36,6 +36,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
     let secondaryValue: Double?
     let stateValue: String?
     let chargeState: BatteryChargeState?
+    let detailAccessibility: String?
     let resetsAt: Date?
     let displayStyle: AIQuotaDisplayStyle?
     let aiQuotaEntries: [MenuBarAIQuotaEntry]
@@ -56,6 +57,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
             secondaryValue: secondaryValue,
             stateValue: nil,
             chargeState: nil,
+            detailAccessibility: nil,
             resetsAt: nil,
             displayStyle: nil,
             aiQuotaEntries: [],
@@ -68,10 +70,11 @@ struct MenuBarMetricReading: Equatable, Sendable {
         )
     }
 
-    /// Creates a battery menu bar reading pairing charge level (`0...1`) with its observed `BatteryChargeState`.
+    /// Creates a battery menu bar reading pairing charge level (`0...1`) with its observed `BatteryChargeState` and optional detail text.
     static func battery(
         _ level: Double?,
         chargeState: BatteryChargeState = .unknown,
+        detailAccessibility: String? = nil,
         observedAt: Date,
         staleAfter: TimeInterval = 15
     ) -> Self {
@@ -80,6 +83,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
             secondaryValue: nil,
             stateValue: nil,
             chargeState: chargeState,
+            detailAccessibility: detailAccessibility,
             resetsAt: nil,
             displayStyle: nil,
             aiQuotaEntries: [],
@@ -103,6 +107,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
             secondaryValue: nil,
             stateValue: stateValue,
             chargeState: nil,
+            detailAccessibility: nil,
             resetsAt: nil,
             displayStyle: nil,
             aiQuotaEntries: [],
@@ -120,6 +125,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
             secondaryValue: nil,
             stateValue: stateValue,
             chargeState: nil,
+            detailAccessibility: nil,
             resetsAt: nil,
             displayStyle: nil,
             aiQuotaEntries: [],
@@ -154,6 +160,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
             secondaryValue: nil,
             stateValue: nil,
             chargeState: nil,
+            detailAccessibility: nil,
             resetsAt: resetsAt,
             displayStyle: displayStyle,
             aiQuotaEntries: [entry],
@@ -186,6 +193,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
             secondaryValue: nil,
             stateValue: nil,
             chargeState: nil,
+            detailAccessibility: nil,
             resetsAt: mostConstrained.resetsAt,
             displayStyle: displayStyle,
             aiQuotaEntries: ordered,
@@ -202,6 +210,7 @@ struct MenuBarMetricReading: Equatable, Sendable {
         secondaryValue: nil,
         stateValue: nil,
         chargeState: nil,
+        detailAccessibility: nil,
         resetsAt: nil,
         displayStyle: nil,
         aiQuotaEntries: [],
@@ -388,13 +397,19 @@ enum MenuBarStatusFormatter {
             let percent = boundedPercent(reading.primaryValue)
             let isCharging = reading.chargeState == .charging
             valueText = isCharging ? "\(Self.chargingSymbol)\(percent)%" : "\(percent)%"
-            let baseAccessibility = "\(percent) \(localizedPercent(locale))"
-            if let chargeLabel = localizedBatteryChargeState(reading.chargeState, locale: locale) {
-                accessibilityValue = isChinese(locale)
-                    ? "\(baseAccessibility)，\(chargeLabel)"
-                    : "\(baseAccessibility), \(chargeLabel)"
+            if slot == .accessoryBattery,
+               let detail = reading.detailAccessibility,
+               !detail.isEmpty {
+                accessibilityValue = detail
             } else {
-                accessibilityValue = baseAccessibility
+                let baseAccessibility = "\(percent) \(localizedPercent(locale))"
+                if let chargeLabel = localizedBatteryChargeState(reading.chargeState, locale: locale) {
+                    accessibilityValue = isChinese(locale)
+                        ? "\(baseAccessibility)，\(chargeLabel)"
+                        : "\(baseAccessibility), \(chargeLabel)"
+                } else {
+                    accessibilityValue = baseAccessibility
+                }
             }
         case .disk:
             let percent = boundedPercent(reading.primaryValue)

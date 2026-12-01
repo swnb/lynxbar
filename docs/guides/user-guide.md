@@ -31,7 +31,7 @@ Choose one of three **Display mode** (`显示模式`) options:
 | `GPU` | GPU | GPU | GPU utilization on supported hardware |
 | `TMP` | System thermal state | 系统热状态 | Public `ProcessInfo.thermalState` status |
 | `BAT` | Internal battery | 内置电池 | MacBook battery percentage with `⚡︎` charging indicator (`BAT ⚡︎78%`) and charge state in tooltip/VoiceOver |
-| `ACC` | Accessory battery | 外设电量 | `GameController` & opt-in BLE accessories with `⚡︎` charging indicator when charging |
+| `ACC` | Accessory battery | 外设电量 | Connected macOS Bluetooth headphones/AirPods (shows lowest earbud level in bar, full parts in tooltip), HID/Magic peripherals, GameController, plus opt-in BLE & trusted USB/Wi-Fi iPhone/iPad |
 | `AI` | AI Quota | AI 额度 | Most-constrained active AI quota (`AI 78%`), or `AI —` when off/unavailable/stale (`15m` TTL) |
 
 ---
@@ -98,6 +98,7 @@ AI subscription quota tracking for **Claude**, **OpenAI Codex**, and **Antigravi
 Open **Settings** (`⚙` in the top-right header) to configure:
 - **Appearance (`外观`, under `General` / `通用`)**: **System** (`跟随系统`, default), **Dark** (`深色`), or **Light** (`浅色`).
 - **Show public IP (`显示公网 IP`, under `Privacy` / `隐私`)**: Off by default. When enabled, queries `ipify`, `ifconfig.me`, or `icanhazip` over HTTPS every 10 minutes.
-- **Standard Bluetooth battery service (`标准蓝牙电量服务`, under `Accessory battery` / `外设电量`)**: Off by default. Scans standard BLE Battery Service (`180F` / `2A19`) only while accessory battery data has active demand.
+- **Standard Bluetooth battery service (`标准蓝牙电量服务`, under `Accessory battery` / `外设电量`)**: Off by default. Retrieves connected and nearby standard BLE Battery Service (`180F` / `2A19`) peripherals only while accessory battery data has active demand.
+- **iPhone & iPad battery (USB / Wi-Fi) (`iPhone 与 iPad 电量（USB / Wi-Fi）`, under `Accessory battery` / `外设电量`)**: Off by default. Soft-loads macOS's built-in `MobileDevice.framework` to query `com.apple.mobile.battery` for previously USB-trusted devices (and over local Wi-Fi when Finder's "Show this iPhone when on Wi-Fi" is enabled).
 - **Launch at login (`开机启动`, under `General` / `通用`)**: Uses macOS `SMAppService`.
 - **Bounded Local History (`历史`)**: Stores up to 1 week of aggregate buckets locally in `~/Library/Application Support/LynxBar/history-v3.plist` with zero cloud sync.

@@ -73,11 +73,16 @@ final class GameControllerAdapter: AccessoryPowerAdapter {
         let disconnected = previousRecords.values
             .filter { !currentIDs.contains($0.identity.stableIdentifier) }
             .map { previous in
-                AccessoryPowerRecord(identity: previous.identity,
-                    displayName: previous.displayName, availability: .disconnected,
-                    parts: [], observedAt: previous.availability == .disconnected
+                AccessoryPowerRecord(
+                    identity: previous.identity,
+                    displayName: previous.displayName,
+                    availability: .disconnected,
+                    parts: [],
+                    observedAt: previous.availability == .disconnected
                         ? previous.observedAt : now,
-                    staleAfter: previous.staleAfter)
+                    staleAfter: previous.staleAfter,
+                    category: .gameController
+                )
             }
         let records = freshRecords + disconnected
         previousRecords = Dictionary(uniqueKeysWithValues: records.map {
@@ -117,7 +122,8 @@ final class GameControllerAdapter: AccessoryPowerAdapter {
                     availability: .disconnected,
                     parts: [],
                     observedAt: now,
-                    staleAfter: staleAfter
+                    staleAfter: staleAfter,
+                    category: .gameController
                 )
             }
             guard let level = descriptor.batteryLevel,
@@ -129,7 +135,8 @@ final class GameControllerAdapter: AccessoryPowerAdapter {
                     availability: .batteryUnavailable,
                     parts: [],
                     observedAt: now,
-                    staleAfter: staleAfter
+                    staleAfter: staleAfter,
+                    category: .gameController
                 )
             }
             return AccessoryPowerRecord(
@@ -145,7 +152,8 @@ final class GameControllerAdapter: AccessoryPowerAdapter {
                     ),
                 ],
                 observedAt: now,
-                staleAfter: staleAfter
+                staleAfter: staleAfter,
+                category: .gameController
             )
         }
     }

@@ -428,9 +428,23 @@ final class CoreBluetoothCentralClient: NSObject, BLECentralClient {
         )
     }
 
+    /// 检索系统已连接的标准 Battery Service（`180F`）外设并启动 BLE 扫描，覆盖已连不再广播的设备。
     func scanForBatteryService() {
-        central?.scanForPeripherals(
-            withServices: [CBUUID(string: StandardBLEBatteryAdapter.batteryServiceUUID)],
+        guard let central else { return }
+        let serviceUUID = CBUUID(string: StandardBLEBatteryAdapter.batteryServiceUUID)
+        let connected = central.retrieveConnectedPeripherals(withServices: [serviceUUID])
+        for peripheral in connected {
+            let stableID = peripheral.identifier.uuidString
+            peripherals[stableID] = peripheral
+            peripheral.delegate = self
+            onEvent?(.discovered(BLEPeripheralDescriptor(
+                stableIdentifier: stableID,
+                displayName: peripheral.name
+                    ?? NSLocalizedString("BLE Battery Device", comment: "")
+            )))
+        }
+        central.scanForPeripherals(
+            withServices: [serviceUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
     }
