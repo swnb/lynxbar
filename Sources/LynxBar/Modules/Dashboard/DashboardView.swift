@@ -58,8 +58,10 @@ struct DashboardView: View {
     @State private var selection: DashboardSection = .overview
     private let onSelectionChange: (DashboardSection) -> Void
     private let openDiskCleanup: () -> Void
+    private let openAbout: () -> Void
+    private let quitApp: () -> Void
 
-    /// Creates the root `DashboardView` with module view models, initial tab selection, and cleanup callback.
+    /// Creates the root `DashboardView` with module view models, initial tab selection, and app action callbacks.
     init(
         cpu: CPUViewModel,
         memory: MemoryViewModel,
@@ -73,7 +75,9 @@ struct DashboardView: View {
         aiUsage: AIUsageViewModel? = nil,
         initialSelection: DashboardSection = .overview,
         onSelectionChange: @escaping (DashboardSection) -> Void = { _ in },
-        openDiskCleanup: @escaping () -> Void = {}
+        openDiskCleanup: @escaping () -> Void = {},
+        openAbout: @escaping () -> Void = {},
+        quitApp: @escaping () -> Void = {}
     ) {
         self.cpu = cpu
         self.memory = memory
@@ -87,6 +91,8 @@ struct DashboardView: View {
         self.aiUsage = aiUsage ?? AIUsageViewModel(settings: .shared)
         self.onSelectionChange = onSelectionChange
         self.openDiskCleanup = openDiskCleanup
+        self.openAbout = openAbout
+        self.quitApp = quitApp
         _selection = State(initialValue: initialSelection)
     }
 
@@ -119,7 +125,8 @@ struct DashboardView: View {
                         viewModel: cpu,
                         processViewModel: process,
                         remediationContextProvider: processContext,
-                        thermalSnapshot: thermal.snapshot
+                        thermalSnapshot: thermal.snapshot,
+                        onOpenSettings: { selection = .settings }
                     )
                 case .memory:
                     MemoryPanelView(
@@ -141,7 +148,10 @@ struct DashboardView: View {
                 case .aiUsage:
                     AIUsagePanelView(viewModel: aiUsage, selection: $selection)
                 case .settings:
-                    SettingsView()
+                    SettingsView(
+                        onOpenAbout: openAbout,
+                        onQuit: quitApp
+                    )
                 }
             }
             .id(selection)

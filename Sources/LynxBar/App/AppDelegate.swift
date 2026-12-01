@@ -347,6 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
 
         panelHost = PanelHost(statusItem: item, demandCoordinator: demandCoordinator) {
             [
+                weak self,
                 cpu,
                 memory,
                 disk,
@@ -372,7 +373,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 accessoryPower: accessoryPower,
                 aiUsage: aiUsage,
                 onSelectionChange: onSelectionChange,
-                openDiskCleanup: diskCleanup.showWindow
+                openDiskCleanup: diskCleanup.showWindow,
+                openAbout: { [weak self] in self?.openAbout() },
+                quitApp: { [weak self] in self?.quit() }
             )
             .environment(\.processRemediationCoordinator, processRemediationCoordinator))
         }
@@ -514,7 +517,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 accessoryPower: accessoryPower,
                 aiUsage: aiUsage,
                 initialSelection: selection,
-                openDiskCleanup: diskCleanup.showWindow
+                openDiskCleanup: diskCleanup.showWindow,
+                openAbout: { [weak self] in self?.openAbout() },
+                quitApp: { [weak self] in self?.quit() }
             )
             .environment(\.processRemediationCoordinator, processRemediationCoordinator)
             // 高帧率验收期间隔离其他任务的鼠标事件，避免范围切换或滚动

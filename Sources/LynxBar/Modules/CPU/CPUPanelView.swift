@@ -18,6 +18,7 @@ struct CPUPanelView: View {
     @ObservedObject private var settings = Settings.shared
     var remediationContextProvider: @MainActor () -> ProcessRemediationContext = { .inspectionOnly }
     var thermalSnapshot: ThermalSnapshot? = nil
+    var onOpenSettings: (() -> Void)? = nil
 
     @State private var distributionMode: CPUDistributionMode = .recent
     @State private var liveGrouping: CPULiveGrouping = .apps
@@ -245,11 +246,20 @@ struct CPUPanelView: View {
             Divider().overlay(Theme.divider)
 
             if recentRanking.entries.isEmpty {
-                VStack(spacing: 4) {
+                VStack(spacing: 8) {
                     Text(LocalizedStringKey(recentEmptyMessageKey))
                         .font(Theme.Font.caption)
                         .foregroundStyle(Theme.mutedInk)
                         .multilineTextAlignment(.center)
+                    if !settings.cpuAttributionInterval.isEnabled,
+                       recentRanking.range != .minute,
+                       let onOpenSettings {
+                        LynxActionPillButton(
+                            title: "Open Settings",
+                            tint: Theme.selection,
+                            action: onOpenSettings
+                        )
+                    }
                 }
                 .padding(.horizontal, 14)
                 .frame(maxWidth: .infinity, minHeight: 112)
