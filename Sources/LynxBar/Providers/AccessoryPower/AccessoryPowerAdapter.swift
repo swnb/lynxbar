@@ -10,6 +10,14 @@ protocol AccessoryPowerAdapter: AnyObject {
         receive: @escaping @MainActor (AccessoryPowerSourceUpdate) -> Void
     )
     func refresh()
+    func forceRefresh()
     func stop()
+}
+
+extension AccessoryPowerAdapter {
+    /// 默认强制刷新直接委托给 `refresh()`；带节流窗口的适配器可重写以绕过节流。
+    func forceRefresh() {
+        refresh()
+    }
 }
 

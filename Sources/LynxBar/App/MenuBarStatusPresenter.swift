@@ -115,12 +115,16 @@ final class MenuBarStatusPresenter {
                         ? nil : thermal.snapshot.publicState.rawValue,
                     observationActive: thermal.isPublicObservationActive
                 )
-                if let part = accessoryPower.snapshot.preferredMenuBarPart {
+                if let selection = accessoryPower.snapshot.preferredMenuBarSelection {
                     readings[.accessoryBattery] = .battery(
-                        part.level,
-                        chargeState: part.chargeState.menuBarChargeState,
-                        observedAt: part.observedAt,
-                        staleAfter: StandardBLEBatteryAdapter.refreshInterval * 3
+                        selection.part.level,
+                        chargeState: selection.part.chargeState.menuBarChargeState,
+                        detailAccessibility: Self.accessoryTooltipDetail(
+                            for: selection.record,
+                            locale: locale
+                        ),
+                        observedAt: selection.part.observedAt,
+                        staleAfter: selection.record.staleAfter
                     )
                 } else {
                     readings[.accessoryBattery] = .unavailable
@@ -289,6 +293,37 @@ final class MenuBarStatusPresenter {
             Task { @MainActor [weak self] in self?.refreshPresentation() }
         }
         .store(in: &cancellables)
+    }
+
+    /// 格式化外设完整分部电量文案，用于菜单栏 tooltip 与 VoiceOver 播报。
+    static func accessoryTooltipDetail(
+        for record: AccessoryPowerRecord,
+        locale: Locale
+    ) -> String {
+        let chinese = locale.language.languageCode?.identifier == "zh"
+            || locale.identifier.lowercased().hasPrefix("zh")
+        let partDescriptions = record.parts.map { part -> String in
+            let percent = Int((min(max(part.level, 0), 1) * 100).rounded())
+            let partName: String
+            switch part.kind {
+            case .main: partName = chinese ? "主体" : "Main"
+            case .left: partName = chinese ? "左侧" : "Left"
+            case .right: partName = chinese ? "右侧" : "Right"
+            case .case: partName = chinese ? "充电盒" : "Case"
+            }
+            let chargeSuffix: String
+            switch part.chargeState {
+            case .charging: chargeSuffix = chinese ? "（充电中）" : " (charging)"
+            case .full: chargeSuffix = chinese ? "（已充满）" : " (full)"
+            case .discharging, .unknown: chargeSuffix = ""
+            }
+            if record.parts.count == 1, part.kind == .main {
+                return "\(percent)%\(chargeSuffix)"
+            }
+            return "\(partName) \(percent)%\(chargeSuffix)"
+        }
+        let joined = partDescriptions.joined(separator: chinese ? "，" : ", ")
+        return chinese ? "\(record.displayName)：\(joined)" : "\(record.displayName): \(joined)"
     }
 }
 

@@ -67,7 +67,7 @@
 - **Network**：聚焦系统默认路由所对应的主物理接口，展示下载 / 上传速率、双方向趋势（下载固定青色实线配柔和面积填充 `areaOpacity: 0.15`、上传固定琥珀/黄色实线 `areaOpacity: 0`，并通过 `NetworkSeriesLegend` 提供图例与 VoiceOver 方向语义 `"Download uses cyan solid; upload uses yellow solid"`）、`1m / 1h / 5h / 1d` 范围、可一键精确复制的 `Public IP`（默认关闭的 opt-in 查询）、`Primary private IP` 与 `MAC address`，以及折叠的 `Advanced interfaces`。
 - **GPU / Battery / Thermal / AccessoryPower（V2 后扩展）**：
   - `GPU`：GPU 利用率与硬件状态趋势，配合热状态上下文。
-  - `Battery`：电池电量、充放电功耗与健康信息，并集成 `AccessoryPower`（标准 HID / opt-in BLE 外设电量）。
+  - `Battery`：电池电量、充放电功耗与健康信息，并集成 `AccessoryPower`（自动发现已连接的 macOS 蓝牙耳机 / AirPods / 妙控与 HID 外设 / 游戏手柄，并支持 opt-in 标准 BLE `180F` 与已信任 USB/同 Wi-Fi iPhone & iPad 电量）。
   - `Thermal`：基于系统公开热状态通知（`ProcessInfo.thermalState`）的订阅驱动状态，纳入 `SystemHealthEvaluator` 评估，不构造虚假数值轮询。
 - **Settings**：集中管理模块开关、实时刷新频率（`1 / 2 / 5 / 10` 秒 Picker）、磁盘容量采样间隔（`10m / 1h / 1d` Picker）、`Public IP` 开关、进程采集行数（`5–20` 步长 `5` Stepper）、登录启动及外观偏好（`System / Dark / Light`，已落地）。
 - **AI Quota（Opt-in）**：面向 Claude、OpenAI Codex 与 Antigravity 的多服务商订阅配额监控能力（`AIUsageProvider` / `CodexBarUsageProvider` 适配 [`CodexBarCore`](https://github.com/steipete/CodexBar) MIT，显式关闭浏览器 Cookie 抓取）已落地，支持独立按服务商开关与多卡片同屏展示，设计参见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)。

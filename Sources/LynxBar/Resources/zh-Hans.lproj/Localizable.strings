@@ -875,3 +875,30 @@
 "%lldm ago" = "%lld 分钟前";
 "%lldh ago" = "%lld 小时前";
 "%lldd ago" = "%lld 天前";
+
+
+/* 多来源外设电量（蓝牙 / HID / 已信任 iPhone & iPad） */
+"macOS Bluetooth" = "macOS 蓝牙";
+"macOS HID" = "macOS HID 外设";
+"iPhone / iPad (USB / Wi-Fi)" = "iPhone / iPad（USB / Wi-Fi）";
+"HID Accessory" = "HID 外设";
+"Apple Device" = "Apple 设备";
+"Scan connected and nearby 180F BLE accessories" = "检索已连接及附近的 180F 标准蓝牙外设";
+"iPhone & iPad battery (USB / Wi-Fi)" = "iPhone 与 iPad 电量（USB / Wi-Fi）";
+"Read trusted devices via USB or Finder Wi-Fi sync" = "通过 USB 或访达 Wi-Fi 同步读取已信任设备";
+"Connected macOS Bluetooth headphones, AirPods, Magic peripherals, and controllers are detected automatically while battery views are active. Standard BLE scanning and trusted iPhone/iPad discovery are optional." = "电池页或菜单栏外设槽位活跃时，会自动读取已连接的 macOS 蓝牙耳机、AirPods、妙控外设与游戏手柄；标准 BLE 扫描与已信任的 iPhone/iPad 发现为可选项。";
+"Bluetooth permission denied; system accessories remain separate." = "蓝牙权限被拒；系统蓝牙与 HID 外设来源仍保持独立。";
+"Looking for connected accessories and Battery Service devices…" = "正在查找已连接外设与标准 Battery Service 设备…";
+"No connected Bluetooth, HID, or controller battery was detected." = "当前未检测到已连接的蓝牙、HID 或控制器外设电量。";
+
+/* Antigravity 分周期额度窗口 */
+"Gemini 5-hour" = "Gemini 5 小时";
+"Gemini weekly" = "Gemini 每周";
+"Claude/GPT 5-hour" = "Claude/GPT 5 小时";
+"Claude/GPT weekly" = "Claude/GPT 每周";
+
+/* 外设实时刷新与 iPhone/iPad 提示 */
+"Refresh accessory batteries" = "刷新外设电量";
+"Refresh accessory batteries now" = "立即刷新外设电量";
+"iPhone/iPad discovery is unavailable on this macOS build." = "当前 macOS 版本暂不支持读取已信任 iPhone/iPad 电量。";
+"iPhone/iPad: connect via USB & Trust, or enable \"Show this iPhone when on Wi-Fi\" in Finder." = "iPhone/iPad：请先通过 USB 连接并点击信任，或在访达中开启「在 Wi-Fi 上显示此 iPhone」。";
