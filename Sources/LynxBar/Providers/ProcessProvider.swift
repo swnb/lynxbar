@@ -22,6 +22,23 @@ enum ProcessProvider {
         let rssBytes: UInt64
         /// 清洗后的进程可读名称（保留空格与括号，不被 16 字节截断）。
         let name: String
+        /// 当 `comm` 为绝对路径时保留完整可执行路径，供应用级归因提取 `.app` 包归属。
+        let executablePath: String?
+
+        /// 构造 `/bin/ps` 单行解析记录，兼容不提供绝对路径的既有调用。
+        init(
+            pid: Int32,
+            cpuPercent: Double,
+            rssBytes: UInt64,
+            name: String,
+            executablePath: String? = nil
+        ) {
+            self.pid = pid
+            self.cpuPercent = cpuPercent
+            self.rssBytes = rssBytes
+            self.name = name
+            self.executablePath = executablePath
+        }
     }
 
     struct RawProcess: Sendable {
@@ -36,6 +53,8 @@ enum ProcessProvider {
         let memoryBytes: UInt64
         /// 动作精确身份；存量测试/网络显示/不可读系统进程可省略，不能用秒级缓存 identity 伪造。
         let actionIdentity: ProcessKernelIdentity?
+        /// 可选规范化可执行文件绝对路径，用于低开销解析 `.app` 包或 CLI 工具归因主键。
+        let executablePath: String?
 
         /// 使用完整 `ProcessIdentity` 构造原始采样记录（兼容存量调用与测试）。
         init(
@@ -45,7 +64,8 @@ enum ProcessProvider {
             prevCpuTimeNs: UInt64?,
             memoryBytes: UInt64,
             actionIdentity: ProcessKernelIdentity? = nil,
-            instantCPUUsage: Double? = nil
+            instantCPUUsage: Double? = nil,
+            executablePath: String? = nil
         ) {
             self.pid = identity.pid
             self.identity = identity
@@ -55,6 +75,7 @@ enum ProcessProvider {
             self.instantCPUUsage = instantCPUUsage
             self.memoryBytes = memoryBytes
             self.actionIdentity = actionIdentity
+            self.executablePath = executablePath
         }
 
         /// 使用显式 `pid` 与可选 `identity` 构造原始采样记录，允许仅可只读展示的系统/内核进程。
@@ -66,7 +87,8 @@ enum ProcessProvider {
             prevCpuTimeNs: UInt64?,
             memoryBytes: UInt64,
             actionIdentity: ProcessKernelIdentity? = nil,
-            instantCPUUsage: Double? = nil
+            instantCPUUsage: Double? = nil,
+            executablePath: String? = nil
         ) {
             self.pid = pid
             self.identity = identity
@@ -76,6 +98,7 @@ enum ProcessProvider {
             self.instantCPUUsage = instantCPUUsage
             self.memoryBytes = memoryBytes
             self.actionIdentity = actionIdentity
+            self.executablePath = executablePath
         }
     }
 
@@ -211,12 +234,14 @@ enum ProcessProvider {
             }
 
             let (rssBytes, overflow) = rssKiB.multipliedReportingOverflow(by: 1_024)
+            let execPath = normalizedPSExecutablePath(afterRSS)
             let name = normalizedPSCommandName(afterRSS, pid: pid)
             let row = PSSnapshotRow(
                 pid: pid,
                 cpuPercent: cpuPercent,
                 rssBytes: overflow ? .max : rssBytes,
-                name: name
+                name: name,
+                executablePath: execPath
             )
             if rowsByPID[pid] == nil {
                 orderedPIDs.append(pid)
@@ -225,6 +250,18 @@ enum ProcessProvider {
         }
 
         return orderedPIDs.compactMap { rowsByPID[$0] }
+    }
+
+    /// 提取并清洗 `/bin/ps` 的绝对可执行路径（去除尾部多余 `/`），非绝对路径返回 `nil`。
+    static func normalizedPSExecutablePath(_ rawCommand: Substring) -> String? {
+        let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return nil }
+        var end = trimmed.endIndex
+        while end > trimmed.index(after: trimmed.startIndex),
+              trimmed[trimmed.index(before: end)] == "/" {
+            end = trimmed.index(before: end)
+        }
+        return String(trimmed[..<end])
     }
 
     /// 清洗 `/bin/ps` 输出的 `comm` 字段：绝对路径提取最后一段可执行文件名，非路径文本原样保留。
@@ -279,7 +316,8 @@ enum ProcessProvider {
                     prevCpuTimeNs: libproc.prevCpuTimeNs,
                     memoryBytes: memoryBytes,
                     actionIdentity: libproc.actionIdentity,
-                    instantCPUUsage: instantUsage
+                    instantCPUUsage: instantUsage,
+                    executablePath: libproc.executablePath ?? row.executablePath
                 ))
             } else {
                 let metadata = row.pid > 0 ? bsdMetadataLookup(row.pid) : nil
@@ -291,12 +329,141 @@ enum ProcessProvider {
                     prevCpuTimeNs: nil,
                     memoryBytes: row.rssBytes,
                     actionIdentity: metadata?.actionIdentity,
-                    instantCPUUsage: instantUsage
+                    instantCPUUsage: instantUsage,
+                    executablePath: row.executablePath
                 ))
             }
         }
 
         return (merged, libprocSample.cpuTimes)
+    }
+
+    /// 进程可执行路径缓存：同一 `(pid, startTime)` 存活期间路径不变，避免后台归因每轮重复调用 `proc_pidpath`。
+    private static let executablePathCache = OSAllocatedUnfairLock(
+        initialState: [ProcessIdentity: String]()
+    )
+    private static let executablePathCacheCapacity = 512
+
+    /// 后台轻量采样入口：空闲期仅运行零 fork 的 `libproc` 增量采样；系统总 CPU 升高时按需补充 `/bin/ps` 以覆盖跨用户系统进程与短命子进程。
+    static func sampleBackground(
+        previous: [ProcessIdentity: UInt64],
+        includeCrossUserPS: Bool,
+        cores: Int = ProcessProvider.logicalCores
+    ) -> (raw: [RawProcess], cpuTimes: [ProcessIdentity: UInt64]) {
+        if includeCrossUserPS {
+            return sample(previous: previous, cores: cores)
+        }
+        return sampleLibproc(previous: previous)
+    }
+
+    /// 将单帧原始进程快照聚合为应用级 `CPUAttributionDelta`（纯函数，可用于离线单测）。
+    ///
+    /// - 优先使用 `libproc` 单调累计 `cpuTimeNs` 差值实现跨长间隔的无损积分；
+    /// - 对无 `prevCpuTimeNs` 的跨用户系统进程或新短命进程，使用 `/bin/ps` 瞬时占比乘以窗口容量估算本周期贡献；
+    /// - 绝不将无基线的首次进程全生命周期 `cpuTimeNs` 计入本窗口。
+    static func buildAttributionDelta(
+        from raw: [RawProcess],
+        start: Date,
+        end: Date,
+        cores: Int,
+        bundleMetadataProvider: (String) -> AppBundleMetadata = {
+            AppBundleMetadataCache.shared.metadata(forBundlePath: $0)
+        }
+    ) -> CPUAttributionDelta? {
+        let elapsed = end.timeIntervalSince(start)
+        guard elapsed.isFinite, elapsed > 0, cores > 0, !raw.isEmpty else { return nil }
+
+        struct AppAccumulator {
+            let key: AppAttributionKey
+            var displayName: String
+            var bundlePath: String?
+            var cpuTimeNs: UInt64
+            var instantRatioSum: Double
+            var pids: Set<Int32>
+        }
+
+        let capacityNs = elapsed * 1_000_000_000.0 * Double(cores)
+        var byApp: [AppAttributionKey: AppAccumulator] = [:]
+        var totalTrackedNs: UInt64 = 0
+
+        for process in raw {
+            let deltaNs: UInt64
+            let instantRatio: Double
+
+            if let previous = process.prevCpuTimeNs {
+                deltaNs = process.cpuTimeNs >= previous ? process.cpuTimeNs - previous : 0
+                if let psInstant = process.instantCPUUsage, psInstant.isFinite {
+                    instantRatio = min(max(psInstant, 0), 1)
+                } else {
+                    instantRatio = capacityNs > 0 ? min(max(Double(deltaNs) / capacityNs, 0), 1) : 0
+                }
+            } else if let psInstant = process.instantCPUUsage, psInstant.isFinite, psInstant > 0 {
+                let clampedInstant = min(max(psInstant, 0), 1)
+                instantRatio = clampedInstant
+                let estimated = clampedInstant * capacityNs
+                deltaNs = estimated.isFinite && estimated > 0
+                    ? UInt64(min(estimated, Double(UInt64.max / 2)).rounded())
+                    : 0
+            } else {
+                deltaNs = 0
+                instantRatio = 0
+            }
+
+            guard deltaNs > 0 || instantRatio > 0 else { continue }
+
+            let identity = AppAttributionResolver.resolve(
+                executablePath: process.executablePath,
+                processName: process.name,
+                ownerUID: process.actionIdentity?.ownerUID,
+                bundleMetadataProvider: bundleMetadataProvider
+            )
+            let (nextTotal, overflow) = totalTrackedNs.addingReportingOverflow(deltaNs)
+            totalTrackedNs = overflow ? .max : nextTotal
+
+            if var existing = byApp[identity.key] {
+                let (sum, addOverflow) = existing.cpuTimeNs.addingReportingOverflow(deltaNs)
+                existing.cpuTimeNs = addOverflow ? .max : sum
+                existing.instantRatioSum = min(1.0, existing.instantRatioSum + instantRatio)
+                existing.pids.insert(process.pid)
+                if existing.bundlePath == nil, let path = identity.bundlePath {
+                    existing.bundlePath = path
+                }
+                byApp[identity.key] = existing
+            } else {
+                byApp[identity.key] = AppAccumulator(
+                    key: identity.key,
+                    displayName: identity.displayName,
+                    bundlePath: identity.bundlePath,
+                    cpuTimeNs: deltaNs,
+                    instantRatioSum: min(1.0, instantRatio),
+                    pids: [process.pid]
+                )
+            }
+        }
+
+        let contributions = byApp.values
+            .map { item in
+                AppCPUDeltaContribution(
+                    key: item.key,
+                    displayName: item.displayName,
+                    bundlePath: item.bundlePath,
+                    cpuTimeNs: item.cpuTimeNs,
+                    instantRatio: item.instantRatioSum,
+                    processCount: item.pids.count
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.cpuTimeNs != rhs.cpuTimeNs { return lhs.cpuTimeNs > rhs.cpuTimeNs }
+                return lhs.key.rawKey < rhs.key.rawKey
+            }
+
+        return CPUAttributionDelta(
+            start: start,
+            end: end,
+            logicalCores: cores,
+            contributions: contributions,
+            totalTrackedCPUTimeNs: totalTrackedNs
+        )
     }
 
     /// 枚举全部进程，返回原始数据及最新 `libproc` CPU 时间表（供降级路径差值）。
@@ -366,6 +533,7 @@ enum ProcessProvider {
             )
             let memoryBytes = UInt64(taskInfo.pti_resident_size)
             let previousTime = previous[identity]
+            let executablePath = cachedExecutablePath(for: identity)
 
             raw.append(RawProcess(
                 identity: identity,
@@ -373,11 +541,43 @@ enum ProcessProvider {
                 cpuTimeNs: cpuTime,
                 prevCpuTimeNs: previousTime,
                 memoryBytes: memoryBytes,
-                actionIdentity: kernelIdentity(pid: pid, bsdInfo: &bsdInfo, name: name)
+                actionIdentity: kernelIdentity(pid: pid, bsdInfo: &bsdInfo, name: name),
+                executablePath: executablePath
             ))
             cpuTimes[identity] = cpuTime
         }
+        retainExecutablePathCache(liveIdentities: Set(cpuTimes.keys))
         return (raw, cpuTimes)
+    }
+
+    /// 按 `(pid, startTime)` 读取并缓存当前用户进程的可执行文件路径（`proc_pidpath`）。
+    private static func cachedExecutablePath(for identity: ProcessIdentity) -> String? {
+        if let cached = executablePathCache.withLock({ $0[identity] }) {
+            return cached.isEmpty ? nil : cached
+        }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(identity.pid, &buffer, UInt32(buffer.count))
+        let resolved: String
+        if length > 0 {
+            let bytes = buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }
+            resolved = String(decoding: bytes, as: UTF8.self)
+        } else {
+            resolved = ""
+        }
+        executablePathCache.withLock { cache in
+            if cache.count >= executablePathCacheCapacity {
+                cache.removeAll()
+            }
+            cache[identity] = resolved
+        }
+        return resolved.isEmpty ? nil : resolved
+    }
+
+    /// 驱逐已退出进程的可执行路径缓存，保持常驻内存有界。
+    private static func retainExecutablePathCache(liveIdentities: Set<ProcessIdentity>) {
+        executablePathCache.withLock { cache in
+            cache = cache.filter { liveIdentities.contains($0.key) }
+        }
     }
 
     /// 调用系统 `/bin/ps` 采集全用户进程快照；带超时看门狗与 `LC_ALL=C`，失败返回 `nil` 供上层降级。

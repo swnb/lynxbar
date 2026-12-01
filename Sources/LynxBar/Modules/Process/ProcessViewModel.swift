@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// 面板展示用的进程（已计算使用率/内存）。
@@ -45,24 +46,46 @@ struct DisplayProcess: Sendable, Identifiable {
     }
 }
 
-/// 共享的进程监控视图模型，CPU 与 Memory 面板共用同一份采样。
+/// 共享的进程监控视图模型，CPU、Memory 与 Overview 共用同一份采样，支持前台实时与后台轻量归因双速运行。
 @MainActor
-final class ProcessViewModel: ObservableObject, DemandDrivenModule {
+final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeRefreshable {
     @Published private(set) var byCpu: [DisplayProcess] = []
     @Published private(set) var byMemory: [DisplayProcess] = []
+    /// 此刻瞬时分布下的应用级聚合排行（按应用实时 CPU 总占比降序）。
+    @Published private(set) var liveAppsByCpu: [LiveAppCPUEntry] = []
+    /// 近期大头应用 CPU 消耗排行，随选定时间窗口与持久化归因桶动态更新。
+    @Published private(set) var recentAppsRanking: RecentAppCPURanking = .empty(.hour)
+    /// 当前近期大头应用视图所绑定的时间窗口。
+    @Published private(set) var recentAttributionRange: HistoryRange = .hour
+    /// 当前生效的采样档位（`.stopped` / `.scheduled` / `.live`）。
+    private(set) var samplingMode: SamplingMode = .stopped
 
     private let settings: Settings
+    private let historyStore: MetricHistoryStore
     private let sampler: @Sendable (
         [ProcessProvider.ProcessIdentity: UInt64]
     ) async -> (raw: [ProcessProvider.RawProcess], cpuTimes: [ProcessProvider.ProcessIdentity: UInt64])
+    private let backgroundSampler: @Sendable (
+        [ProcessProvider.ProcessIdentity: UInt64],
+        Bool
+    ) async -> (raw: [ProcessProvider.RawProcess], cpuTimes: [ProcessProvider.ProcessIdentity: UInt64])
+    private let isSystemCPUElevated: @MainActor () -> Bool
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
     private let now: @Sendable () -> Date
     private let nameCache: ProcessDisplayNameCache
     private let iconCache: ProcessIconCache
     private var cpuTimes: [ProcessProvider.ProcessIdentity: UInt64] = [:]
+    /// 仅用于瞬时 `libproc` 降级速率的时间锚点，跨停机间隔即清零以防稀释首帧读数。
     private var lastSampledAt: Date?
+    /// 仅用于近期大头累计 CPU 时间积分的时间锚点，与瞬时锚点解耦并在超长休眠间隙后重建基线。
+    private var lastAttributionSampledAt: Date?
     private var contributionTracker = ProcessContributionTracker()
     private let applicationResolver: @MainActor (Int32) -> RunningApplicationSnapshot?
+    private var latestLiveProcessesByAppKey: [AppAttributionKey: [DisplayProcess]] = [:]
+    private var backgroundAttributionInterval: ScheduledRefreshInterval
+    private var attributionIntervalObservation: AnyCancellable?
+    private var samplingGeneration: UInt64 = 0
+    private var recentQueryGeneration: UInt64 = 0
     private var task: Task<Void, Never>?
 
     init(
@@ -74,12 +97,28 @@ final class ProcessViewModel: ObservableObject, DemandDrivenModule {
         now: (@Sendable () -> Date)? = nil,
         nameCache: ProcessDisplayNameCache = .shared,
         iconCache: ProcessIconCache = .shared,
-        applicationResolver: (@MainActor (Int32) -> RunningApplicationSnapshot?)? = nil
+        applicationResolver: (@MainActor (Int32) -> RunningApplicationSnapshot?)? = nil,
+        historyStore: MetricHistoryStore = .shared,
+        backgroundSampler: (@Sendable (
+            [ProcessProvider.ProcessIdentity: UInt64],
+            Bool
+        ) async -> (raw: [ProcessProvider.RawProcess], cpuTimes: [ProcessProvider.ProcessIdentity: UInt64]))? = nil,
+        isSystemCPUElevated: (@MainActor () -> Bool)? = nil
     ) {
         self.settings = settings
+        self.historyStore = historyStore
         self.sampler = sampler ?? { previous in
             await Task.detached { ProcessProvider.sample(previous: previous) }.value
         }
+        self.backgroundSampler = backgroundSampler ?? { previous, elevated in
+            await Task.detached {
+                ProcessProvider.sampleBackground(
+                    previous: previous,
+                    includeCrossUserPS: elevated
+                )
+            }.value
+        }
+        self.isSystemCPUElevated = isSystemCPUElevated ?? { false }
         self.sleeper = sleeper ?? { interval in
             try await Task.sleep(for: .seconds(interval))
         }
@@ -87,115 +126,191 @@ final class ProcessViewModel: ObservableObject, DemandDrivenModule {
         self.nameCache = nameCache
         self.iconCache = iconCache
         self.applicationResolver = applicationResolver ?? { SystemRunningApplicationController().snapshot(for: $0) }
+        self.backgroundAttributionInterval = settings.cpuAttributionInterval
+        self.attributionIntervalObservation = settings.$cpuAttributionInterval
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] interval in
+                self?.handleBackgroundAttributionIntervalChange(interval)
+            }
     }
 
+    /// 以前台实时档位启动进程采样（兼容 `DemandDrivenModule` 调用方与既有测试）。
     func startSampling() {
-        task?.cancel()
-        // 只丢弃明显跨越了停机间隔的锚点，不能无条件丢弃：`.process` 同时
-        // 挂在 .overview/.cpu/.memory 三个 section 上，`PanelHost` 在切换
-        // section 时于同一个 runloop turn 内同步释放再重新获取全部
-        // token——那种 stop/start 只有毫秒级间隔，锚点仍然完全有效，无条件
-        // 丢弃会让整个进程列表在每次切换 section（最常见的交互）时空白一个
-        // 采样周期。真正需要丢弃锚点的是「面板关了很久再打开」，此时锚点
-        // 跨越了远超一个采样周期的间隔，继续用它算出的是一个被严重稀释、
-        // 却「看起来正常」的占用值。阈值取 3 倍存活周期：容忍一次漏采
-        // 加调度抖动，但拒绝任何看起来像真实停机的间隔。cpuTimes（差值
-        // 基线本身）不受这个判断影响，一直原样保留，与 MonitoringDemand.swift
-        // 里“stopSampling 不得清空差值基线”的约定不冲突。
-        let staleThreshold = SamplingPolicy.liveInterval(settings.updateInterval) * 3
-        if let anchor = lastSampledAt, now().timeIntervalSince(anchor) > staleThreshold {
-            lastSampledAt = nil
-            // 排行连续性不可跨停机间隔累加；CPU 差值基线仍原样保留。
-            contributionTracker = ProcessContributionTracker()
+        setSamplingMode(.live)
+    }
+
+    /// 停止所有进程采样循环，保留既有基线与历史归档。
+    func stopSampling() {
+        setSamplingMode(.stopped)
+    }
+
+    /// 切换进程采样档位：前台可见时跑实时混合采样（`.live`），仅后台归因租约存活时降档至轻量 `libproc` 增量采样（`.scheduled`）。
+    func setSamplingMode(_ mode: SamplingMode) {
+        guard mode != samplingMode else { return }
+        let previousMode = samplingMode
+        samplingMode = mode
+
+        guard mode != .stopped else {
+            samplingGeneration &+= 1
+            task?.cancel()
+            task = nil
+            return
         }
+
+        if mode == .live {
+            // 只丢弃明显跨越停机或低频后台间隔的瞬时锚点，避免切 section 毫秒级停启导致列表闪烁，
+            // 同时确保长时间关窗或刚从后台低频切回前台时，libproc 降级首帧不会用跨长间隔分母稀释瞬时占比。
+            let staleThreshold = SamplingPolicy.liveInterval(settings.updateInterval) * 3
+            if let anchor = lastSampledAt, now().timeIntervalSince(anchor) > staleThreshold {
+                lastSampledAt = nil
+                contributionTracker = ProcessContributionTracker()
+            }
+            scheduleLoop(mode: .live, initialWait: nil)
+            refreshRecentAttribution(for: recentAttributionRange)
+            return
+        }
+
+        // `.scheduled` 模式：若刚从 `.live` 降档且距上次归因采样未满周期，则等待剩余时间再采，避免关窗立刻重复采样。
+        let initialWait: TimeInterval?
+        if previousMode == .live,
+           let scheduledSeconds = backgroundAttributionInterval.seconds,
+           let lastAttribution = lastAttributionSampledAt {
+            let elapsed = now().timeIntervalSince(lastAttribution)
+            if elapsed >= 0, elapsed < scheduledSeconds {
+                initialWait = max(1, scheduledSeconds - elapsed)
+            } else {
+                initialWait = nil
+            }
+        } else {
+            initialWait = nil
+        }
+        scheduleLoop(mode: .scheduled, initialWait: initialWait)
+    }
+
+    /// 系统唤醒后若处于后台归因模式且距上次采样已超时，立即补采一次以重建基线（休眠跨度不计入虚假观测）。
+    func refreshAfterSystemWakeIfDue() {
+        guard samplingMode == .scheduled,
+              let scheduledSeconds = backgroundAttributionInterval.seconds else {
+            return
+        }
+        if let lastAttribution = lastAttributionSampledAt {
+            let elapsed = now().timeIntervalSince(lastAttribution)
+            if elapsed >= 0, elapsed < scheduledSeconds {
+                return
+            }
+        }
+        scheduleLoop(mode: .scheduled, initialWait: nil)
+    }
+
+    /// 切换近期大头应用排行榜的时间窗口并立即从 `MetricHistoryStore` 刷新聚合结果。
+    func selectRecentAttributionRange(_ range: HistoryRange) {
+        recentAttributionRange = range
+        refreshRecentAttribution(for: range)
+    }
+
+    /// 使用当前存活进程状态丰富指定时间窗口的近期大头应用排行并发布。
+    func refreshRecentAttribution(for range: HistoryRange) {
+        recentQueryGeneration &+= 1
+        let queryGen = recentQueryGeneration
+        let queryNow = now()
+        let limit = settings.processTopN
+        let historyStore = self.historyStore
+        Task { @MainActor [weak self] in
+            let ranking = await historyStore.queryCPUAttribution(
+                range: range,
+                now: queryNow,
+                limit: limit
+            )
+            guard let self, self.recentQueryGeneration == queryGen else { return }
+            self.recentAppsRanking = self.enrichRecentRanking(ranking)
+        }
+    }
+
+    /// 计算给定档位下允许计入历史归因的单步最大有效时间跨度，超限视为休眠或中断空白期。
+    static func maxValidAttributionStep(for interval: TimeInterval) -> TimeInterval {
+        max(interval * 2.5, 90.0)
+    }
+
+    /// 响应用户在 Settings 中调整后台 CPU 归因频率。
+    private func handleBackgroundAttributionIntervalChange(_ interval: ScheduledRefreshInterval) {
+        backgroundAttributionInterval = interval
+        guard samplingMode == .scheduled else { return }
+        guard let scheduledSeconds = interval.seconds else {
+            setSamplingMode(.stopped)
+            return
+        }
+        if let lastAttribution = lastAttributionSampledAt {
+            let elapsed = now().timeIntervalSince(lastAttribution)
+            if elapsed >= 0, elapsed < scheduledSeconds {
+                scheduleLoop(mode: .scheduled, initialWait: max(1, scheduledSeconds - elapsed))
+                return
+            }
+        }
+        scheduleLoop(mode: .scheduled, initialWait: nil)
+    }
+
+    /// 启动单代次采样循环，按 `mode` 区分前台完整视图更新与后台轻量增量归因。
+    private func scheduleLoop(mode: SamplingMode, initialWait: TimeInterval?) {
+        samplingGeneration &+= 1
+        let generation = samplingGeneration
+        task?.cancel()
         task = Task { [weak self] in
+            if let initialWait {
+                do {
+                    try await self?.sleeper(initialWait)
+                } catch {
+                    return
+                }
+            }
             while !Task.isCancelled {
-                guard let self else { return }
+                guard let self, self.samplingGeneration == generation else { return }
                 let previous = self.cpuTimes
-                let topN = self.settings.processTopN
                 let cores = ProcessProvider.logicalCores
+                let activeInterval = self.sleepInterval(for: mode)
 
-                let result = await self.sampler(previous)
+                let result: (raw: [ProcessProvider.RawProcess], cpuTimes: [ProcessProvider.ProcessIdentity: UInt64])
+                if mode == .live {
+                    result = await self.sampler(previous)
+                } else {
+                    let elevated = self.isSystemCPUElevated()
+                    result = await self.backgroundSampler(previous, elevated)
+                }
+
+                guard !Task.isCancelled, self.samplingGeneration == generation else { return }
                 self.cpuTimes = result.cpuTimes
-
-                // 用实测经过时间而非设定间隔做分母：采样本身要枚举全部进程，
-                // 真实耗时明显大于设定间隔。
                 let sampledAt = self.now()
-                let elapsed = self.lastSampledAt.map { sampledAt.timeIntervalSince($0) } ?? 0
-                self.lastSampledAt = sampledAt
 
-                // 显示名解析（NSRunningApplication）要跨进程查 LaunchServices，
-                // 对枚举出的全部进程逐个查代价明显——而两个榜单最终只展示
-                // Top N。这里先用 raw 名字构造/排序/截断，只对最终进入榜单
-                // 的 Top N 才通过 nameCache 解析真实显示名，避免为跌出榜单的
-                // 大多数进程白白付出 LaunchServices 的成本。图标同理：
-                // DisplayProcess 自带 identity，ApplicationProcessIconView
-                // 惰性查 iconCache，这里不需要预取。
-                let displays = result.raw.map { raw -> DisplayProcess in
-                    let usage = ProcessProvider.resolvedCPUUsage(
-                        for: raw,
-                        elapsed: elapsed,
+                // 1. 记录近期大头应用历史增量：休眠或长停机跨度只重建基线，绝不伪造覆盖时长。
+                if let prevAttrAt = self.lastAttributionSampledAt {
+                    let attrElapsed = sampledAt.timeIntervalSince(prevAttrAt)
+                    let maxValidStep = Self.maxValidAttributionStep(for: activeInterval)
+                    if attrElapsed > 0,
+                       attrElapsed <= maxValidStep,
+                       let delta = ProcessProvider.buildAttributionDelta(
+                           from: result.raw,
+                           start: prevAttrAt,
+                           end: sampledAt,
+                           cores: cores
+                       ) {
+                        await self.historyStore.recordCPUAttribution(delta)
+                    }
+                }
+                self.lastAttributionSampledAt = sampledAt
+
+                guard !Task.isCancelled, self.samplingGeneration == generation else { return }
+
+                // 2. 仅前台 `.live` 档位更新瞬时排行 UI、LaunchServices 显示名与图标驱逐。
+                if mode == .live {
+                    await self.publishLiveSample(
+                        result: result,
+                        sampledAt: sampledAt,
                         cores: cores
                     )
-                    return DisplayProcess(
-                        pid: raw.pid,
-                        name: raw.name,
-                        cpuUsage: usage,
-                        memoryBytes: raw.memoryBytes,
-                        identity: raw.identity
-                    )
                 }
-                // 用本轮全部存活 identity 驱逐缓存里已经消失的进程（名字与
-                // 图标各自的缓存）；传入完整存活集合（而不是 Top N）是为了
-                // 不让暂时跌出榜单、但仍存活的进程白白丢失已缓存的名字/图标。
-                let liveIdentities = Set(result.raw.compactMap(\.identity))
-                self.nameCache.retain(identities: liveIdentities)
-                self.iconCache.retain(identities: liveIdentities)
-                let cpuRanking = Array(ProcessRowFormatter.sortedByCPU(displays).prefix(topN))
-                let memoryRanking = Array(displays.sorted { $0.memoryBytes > $1.memoryBytes }.prefix(topN))
-                let observedPIDs = Set((cpuRanking + memoryRanking).map(\.pid))
-                let actionIdentities = Dictionary(
-                    result.raw.compactMap { raw in
-                        raw.actionIdentity.map { (raw.pid, $0) }
-                    },
-                    uniquingKeysWith: { _, latest in latest }
-                )
-                // AppKit 身份只对两个 Top N 的并集解析一次，沿用显示名/图标缓存。
-                var targets: [Int32: ProcessActionTarget] = [:]
-                for pid in observedPIDs where pid > 0 {
-                    if let identity = actionIdentities[pid], let app = self.applicationResolver(pid) {
-                        targets[pid] = ProcessActionTarget(process: identity, application: app)
-                    }
-                }
-                let observations = displays.filter { observedPIDs.contains($0.pid) }.compactMap { process -> ProcessContributionObservation? in
-                    guard let identity = actionIdentities[process.pid] else { return nil }
-                    return ProcessContributionObservation(target: targets[process.pid], fallbackIdentity: identity,
-                                                          cpuUsage: process.cpuUsage, memoryBytes: process.memoryBytes)
-                }
-                let contributions = self.contributionTracker.update(observations: observations, observedAt: sampledAt)
-                var contributionsByPID: [Int32: ApplicationContribution] = [:]
-                for observation in observations {
-                    let contribution = contributions.first { contribution in
-                        if let stableID = observation.target?.application.stableIdentifier {
-                            return contribution.id == stableID
-                        }
-                        return contribution.actionTarget?.process.sampleKey == observation.fallbackIdentity.sampleKey
-                    }
-                    contributionsByPID[observation.fallbackIdentity.pid] = contribution
-                }
-                let resolveTopN: ([DisplayProcess]) -> [DisplayProcess] = { ranked in
-                    ranked.map { process in
-                        let name = process.identity.map { self.nameCache.name(for: $0, fallback: process.name) } ?? process.name
-                        return DisplayProcess(pid: process.pid, name: name, cpuUsage: process.cpuUsage,
-                                              memoryBytes: process.memoryBytes, identity: process.identity,
-                                              actionTarget: targets[process.pid], contribution: contributionsByPID[process.pid])
-                    }
-                }
-                self.byCpu = resolveTopN(cpuRanking)
-                self.byMemory = resolveTopN(memoryRanking)
 
                 do {
-                    try await self.sleeper(SamplingPolicy.liveInterval(self.settings.updateInterval))
+                    try await self.sleeper(self.sleepInterval(for: mode))
                 } catch {
                     return
                 }
@@ -203,9 +318,238 @@ final class ProcessViewModel: ObservableObject, DemandDrivenModule {
         }
     }
 
-    func stopSampling() {
-        task?.cancel()
-        task = nil
+    /// 返回当前档位对应的休眠等待周期。
+    private func sleepInterval(for mode: SamplingMode) -> TimeInterval {
+        switch mode {
+        case .live:
+            return SamplingPolicy.liveInterval(settings.updateInterval)
+        case .scheduled:
+            return backgroundAttributionInterval.seconds
+                ?? ScheduledRefreshModule.cpuAttribution.defaultInterval.rawValue
+        case .stopped:
+            return SamplingPolicy.liveInterval(settings.updateInterval)
+        }
+    }
+
+    /// 处理一帧前台 `.live` 采样：发布 `byCpu`、`byMemory`、`liveAppsByCpu` 并刷新近期大头榜。
+    private func publishLiveSample(
+        result: (raw: [ProcessProvider.RawProcess], cpuTimes: [ProcessProvider.ProcessIdentity: UInt64]),
+        sampledAt: Date,
+        cores: Int
+    ) async {
+        let topN = settings.processTopN
+        // 用实测经过时间而非设定间隔做分母：采样本身要枚举全部进程，真实耗时可能大于设定间隔。
+        let elapsed = lastSampledAt.map { sampledAt.timeIntervalSince($0) } ?? 0
+        lastSampledAt = sampledAt
+
+        // 只对最终进入 Top N 的进程通过 nameCache 解析显示名，避免为跌出榜单的进程付出 LaunchServices 成本。
+        let displays = result.raw.map { raw -> DisplayProcess in
+            let usage = ProcessProvider.resolvedCPUUsage(
+                for: raw,
+                elapsed: elapsed,
+                cores: cores
+            )
+            return DisplayProcess(
+                pid: raw.pid,
+                name: raw.name,
+                cpuUsage: usage,
+                memoryBytes: raw.memoryBytes,
+                identity: raw.identity
+            )
+        }
+        let liveIdentities = Set(result.raw.compactMap(\.identity))
+        nameCache.retain(identities: liveIdentities)
+        iconCache.retain(identities: liveIdentities)
+
+        let cpuRanking = Array(ProcessRowFormatter.sortedByCPU(displays).prefix(topN))
+        let memoryRanking = Array(displays.sorted { $0.memoryBytes > $1.memoryBytes }.prefix(topN))
+        let observedPIDs = Set((cpuRanking + memoryRanking).map(\.pid))
+        let actionIdentities = Dictionary(
+            result.raw.compactMap { raw in
+                raw.actionIdentity.map { (raw.pid, $0) }
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
+
+        var targets: [Int32: ProcessActionTarget] = [:]
+        for pid in observedPIDs where pid > 0 {
+            if let identity = actionIdentities[pid], let app = applicationResolver(pid) {
+                targets[pid] = ProcessActionTarget(process: identity, application: app)
+            }
+        }
+        let observations = displays.filter { observedPIDs.contains($0.pid) }.compactMap { process -> ProcessContributionObservation? in
+            guard let identity = actionIdentities[process.pid] else { return nil }
+            return ProcessContributionObservation(
+                target: targets[process.pid],
+                fallbackIdentity: identity,
+                cpuUsage: process.cpuUsage,
+                memoryBytes: process.memoryBytes
+            )
+        }
+        let contributions = contributionTracker.update(observations: observations, observedAt: sampledAt)
+        var contributionsByPID: [Int32: ApplicationContribution] = [:]
+        for observation in observations {
+            let contribution = contributions.first { contribution in
+                if let stableID = observation.target?.application.stableIdentifier {
+                    return contribution.id == stableID
+                }
+                return contribution.actionTarget?.process.sampleKey == observation.fallbackIdentity.sampleKey
+            }
+            contributionsByPID[observation.fallbackIdentity.pid] = contribution
+        }
+
+        var resolvedByPID: [Int32: DisplayProcess] = [:]
+        let resolveTopN: ([DisplayProcess]) -> [DisplayProcess] = { ranked in
+            ranked.map { process in
+                if let cached = resolvedByPID[process.pid] {
+                    return cached
+                }
+                let name = process.identity.map { self.nameCache.name(for: $0, fallback: process.name) } ?? process.name
+                let resolved = DisplayProcess(
+                    pid: process.pid,
+                    name: name,
+                    cpuUsage: process.cpuUsage,
+                    memoryBytes: process.memoryBytes,
+                    identity: process.identity,
+                    actionTarget: targets[process.pid],
+                    contribution: contributionsByPID[process.pid]
+                )
+                resolvedByPID[process.pid] = resolved
+                return resolved
+            }
+        }
+
+        let resolvedCPU = resolveTopN(cpuRanking)
+        let resolvedMemory = resolveTopN(memoryRanking)
+        byCpu = resolvedCPU
+        byMemory = resolvedMemory
+
+        let liveApps = buildLiveAppEntries(
+            rawProcesses: result.raw,
+            displays: displays,
+            resolvedByPID: resolvedByPID,
+            limit: topN
+        )
+        liveAppsByCpu = liveApps
+
+        let ranking = await historyStore.queryCPUAttribution(
+            range: recentAttributionRange,
+            now: sampledAt,
+            limit: topN
+        )
+        recentAppsRanking = enrichRecentRanking(ranking)
+    }
+
+    /// 将当前帧全部存活进程按应用归因主键聚合为“此刻瞬时”应用排行，并刷新存活进程索引供近期大头榜交叉匹配。
+    private func buildLiveAppEntries(
+        rawProcesses: [ProcessProvider.RawProcess],
+        displays: [DisplayProcess],
+        resolvedByPID: [Int32: DisplayProcess],
+        limit: Int
+    ) -> [LiveAppCPUEntry] {
+        struct LiveAppBucket {
+            let key: AppAttributionKey
+            var displayName: String
+            var bundlePath: String?
+            var cpuSum: Double
+            var hasKnownCPU: Bool
+            var memorySum: UInt64
+            var processes: [DisplayProcess]
+        }
+
+        var buckets: [AppAttributionKey: LiveAppBucket] = [:]
+        var liveIndex: [AppAttributionKey: [DisplayProcess]] = [:]
+
+        for (raw, baseDisplay) in zip(rawProcesses, displays) {
+            let process = resolvedByPID[raw.pid] ?? baseDisplay
+            let identity = AppAttributionResolver.resolve(
+                executablePath: raw.executablePath,
+                processName: raw.name,
+                ownerUID: raw.actionIdentity?.ownerUID
+            )
+            liveIndex[identity.key, default: []].append(process)
+
+            if var bucket = buckets[identity.key] {
+                if let cpu = process.cpuUsage, cpu.isFinite {
+                    bucket.cpuSum = min(1.0, bucket.cpuSum + max(0, cpu))
+                    bucket.hasKnownCPU = true
+                }
+                let (memSum, overflow) = bucket.memorySum.addingReportingOverflow(process.memoryBytes)
+                bucket.memorySum = overflow ? .max : memSum
+                bucket.processes.append(process)
+                if bucket.bundlePath == nil, let path = identity.bundlePath {
+                    bucket.bundlePath = path
+                }
+                buckets[identity.key] = bucket
+            } else {
+                let known = process.cpuUsage?.isFinite == true
+                buckets[identity.key] = LiveAppBucket(
+                    key: identity.key,
+                    displayName: identity.displayName,
+                    bundlePath: identity.bundlePath,
+                    cpuSum: known ? min(1.0, max(0, process.cpuUsage ?? 0)) : 0,
+                    hasKnownCPU: known,
+                    memorySum: process.memoryBytes,
+                    processes: [process]
+                )
+            }
+        }
+
+        latestLiveProcessesByAppKey = liveIndex.mapValues { ProcessRowFormatter.sortedByCPU($0) }
+
+        return buckets.values
+            .map { bucket in
+                let sortedProcesses = ProcessRowFormatter.sortedByCPU(bucket.processes)
+                return LiveAppCPUEntry(
+                    key: bucket.key,
+                    displayName: bucket.displayName,
+                    bundlePath: bucket.bundlePath,
+                    cpuUsage: bucket.hasKnownCPU ? bucket.cpuSum : nil,
+                    memoryBytes: bucket.memorySum,
+                    processCount: sortedProcesses.count,
+                    processes: sortedProcesses,
+                    primaryActionProcess: preferredActionProcess(in: sortedProcesses)
+                )
+            }
+            .sorted { lhs, rhs in
+                let lhsCPU = lhs.cpuUsage ?? -1
+                let rhsCPU = rhs.cpuUsage ?? -1
+                if lhsCPU != rhsCPU { return lhsCPU > rhsCPU }
+                if lhs.memoryBytes != rhs.memoryBytes { return lhs.memoryBytes > rhs.memoryBytes }
+                return lhs.displayName < rhs.displayName
+            }
+            .prefix(max(1, limit))
+            .map { $0 }
+    }
+
+    /// 用当前存活进程快照交叉丰富历史归因结果，标注应用当前在线或已退出并关联可处置主实例。
+    private func enrichRecentRanking(_ ranking: RecentAppCPURanking) -> RecentAppCPURanking {
+        let enrichedEntries = ranking.entries.map { entry -> RecentAppCPUEntry in
+            let liveList = latestLiveProcessesByAppKey[entry.key] ?? []
+            return entry.enriching(
+                isRunningNow: !liveList.isEmpty,
+                activeProcesses: liveList,
+                primaryActionProcess: preferredActionProcess(in: liveList)
+            )
+        }
+        return RecentAppCPURanking(
+            range: ranking.range,
+            entries: enrichedEntries,
+            observedDuration: ranking.observedDuration,
+            otherCPUSeconds: ranking.otherCPUSeconds,
+            status: ranking.status
+        )
+    }
+
+    /// 从应用名下的存活进程中挑选最适合进入 `ProcessRemediationSheet` 的主实例（优先 GUI `.regular` 应用）。
+    private func preferredActionProcess(in processes: [DisplayProcess]) -> DisplayProcess? {
+        if let regularGUI = processes.first(where: { $0.actionTarget?.application.activationPolicy == .regular }) {
+            return regularGUI
+        }
+        if let withTarget = processes.first(where: { $0.actionTarget != nil }) {
+            return withTarget
+        }
+        return processes.first
     }
 }
 

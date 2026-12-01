@@ -79,7 +79,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         let network = NetworkViewModel(settings: settings)
         let gpu = GPUViewModel(settings: settings)
         let battery = BatteryViewModel(settings: settings)
-        let process = ProcessViewModel(settings: settings)
+        let process = ProcessViewModel(
+            settings: settings,
+            isSystemCPUElevated: { [weak cpu] in
+                (cpu?.snapshot.usage ?? 0) >= 0.35
+            }
+        )
         let thermal = ThermalViewModel(settings: settings)
         let accessoryPower = AccessoryPowerViewModel(settings: settings)
         let aiUsage = AIUsageViewModel(settings: settings)
@@ -96,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         self.scheduledRefreshCoordinator = ScheduledRefreshCoordinator(
             settings: settings,
             demandCoordinator: demandCoordinator,
-            wakeRefreshables: [aiUsage, network, disk, battery, gpu]
+            wakeRefreshables: [aiUsage, network, disk, battery, gpu, process]
         )
         self.diskCleanup = DiskCleanupFeature(demandCoordinator: demandCoordinator)
         let processBridge = RemediationDemandBridge(demandCoordinator: demandCoordinator)
@@ -135,10 +140,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             isDemanded ? disk.startProcessAttribution() : disk.stopProcessAttribution()
         case .network:
             isDemanded ? network.startSampling() : network.stopSampling()
-        case .gpu, .battery:
+        case .gpu, .battery, .process:
             break
-        case .process:
-            isDemanded ? process.startSampling() : process.stopSampling()
         case .networkProcessAttribution:
             isDemanded ? network.startAttribution() : network.stopAttribution()
         case .thermal:
@@ -152,13 +155,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         }
     }
 
-    /// 将双速模块（Battery / GPU）在 `.stopped` / `.scheduled` / `.live` 间的档位切换路由至对应 ViewModel。
+    /// 将双速模块（Battery / GPU / Process）在 `.stopped` / `.scheduled` / `.live` 间的档位切换路由至对应 ViewModel。
     private func handleSamplingModeChange(module: MonitoringModule, mode: SamplingMode) {
         switch module {
         case .gpu:
             gpu.setSamplingMode(mode)
         case .battery:
             battery.setSamplingMode(mode)
+        case .process:
+            process.setSamplingMode(mode)
         default:
             break
         }

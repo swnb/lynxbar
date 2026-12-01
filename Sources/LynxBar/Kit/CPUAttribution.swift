@@ -161,6 +161,36 @@ struct RecentAppCPURanking: Sendable, Equatable {
     }
 }
 
+/// 此刻瞬时分布下的应用级聚合条目，用于“此刻瞬时”视图按应用归并多进程开销。
+struct LiveAppCPUEntry: Identifiable, Sendable, Equatable {
+    let key: AppAttributionKey
+    let displayName: String
+    let bundlePath: String?
+    /// 当前帧归属该应用的全部存活进程瞬时 CPU 之和（整机 `0...1` 口径）；全未知时为 `nil`。
+    let cpuUsage: Double?
+    /// 当前帧归属该应用的全部存活进程常驻内存之和（字节）。
+    let memoryBytes: UInt64
+    /// 当前活跃归属该应用的进程数量。
+    let processCount: Int
+    /// 按 CPU 降序排列的活跃子进程列表。
+    let processes: [DisplayProcess]
+    /// 若存在可安全处置的主 GUI 进程实例，用于直达 `ProcessRemediationSheet`。
+    let primaryActionProcess: DisplayProcess?
+
+    var id: String { key.rawKey }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.key == rhs.key
+            && lhs.displayName == rhs.displayName
+            && lhs.bundlePath == rhs.bundlePath
+            && lhs.cpuUsage == rhs.cpuUsage
+            && lhs.memoryBytes == rhs.memoryBytes
+            && lhs.processCount == rhs.processCount
+            && lhs.processes.map(\.pid) == rhs.processes.map(\.pid)
+            && lhs.primaryActionProcess?.pid == rhs.primaryActionProcess?.pid
+    }
+}
+
 /// 已解析的 `.app` 包元数据，缓存后避免高频重读磁盘 `Info.plist`。
 struct AppBundleMetadata: Sendable, Equatable {
     let bundleIdentifier: String?
