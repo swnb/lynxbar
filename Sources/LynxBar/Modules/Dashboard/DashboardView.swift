@@ -140,7 +140,10 @@ struct DashboardView: View {
                         openCleanup: openDiskCleanup
                     )
                 case .network:
-                    NetworkPanelView(viewModel: network)
+                    NetworkPanelView(
+                        viewModel: network,
+                        remediationContextProvider: processContext
+                    )
                 case .gpu:
                     GPUPanelView(viewModel: gpu, thermalSnapshot: thermal.snapshot)
                 case .battery:

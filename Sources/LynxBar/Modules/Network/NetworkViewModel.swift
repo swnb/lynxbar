@@ -11,6 +11,16 @@ struct NetworkSnapshot: Sendable {
     var primaryInterface: NetworkProvider.Interface?
     var publicIP: String?
     var publicIPIsCached = false
+
+    /// 当前处于活跃状态且已分配 IP 地址的 VPN 隧道接口列表，供主接口卡片展示 VPN 徽章与提示。
+    var activeVPNInterfaces: [NetworkProvider.Interface] {
+        interfaces.filter { interface in
+            interface.kind == .vpn
+                && interface.isUp
+                && interface.isRunning
+                && (interface.ipv4 != nil || interface.ipv6 != nil)
+        }
+    }
 }
 
 @MainActor
@@ -32,11 +42,23 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     @Published private(set) var processTraffic: [NetworkProcessProvider.Usage] = []
     @Published private(set) var processAttributionAvailability:
         NetworkProcessAttributionAvailability = .collecting
+    /// 当前网络进程归因会话建立首个基线的起始时刻；重置归因时同步清空。
+    @Published private(set) var processAttributionSessionStartedAt: Date?
     /// 指示当前是否有公网 IP 查询在途，供网络详情页手动刷新按钮呈现状态。
     @Published private(set) var isRefreshingPublicIP = false
 
     var downHistory: [Double] { downHistoryResult.points.map(\.value) }
     var upHistory: [Double] { upHistoryResult.points.map(\.value) }
+
+    /// 计算选定时间窗内下载与上传历史曲线的有效峰值速率（字节/秒）；无有效有限样本时对应方向返回 `nil`。
+    static func peakRates(
+        down: MetricHistoryResult,
+        up: MetricHistoryResult
+    ) -> (download: Double?, upload: Double?) {
+        let peakDown = down.points.lazy.map(\.value).filter { $0.isFinite && $0 >= 0 }.max()
+        let peakUp = up.points.lazy.map(\.value).filter { $0.isFinite && $0 >= 0 }.max()
+        return (peakDown, peakUp)
+    }
 
     private let settings: Settings
     private let defaults: UserDefaults
@@ -466,6 +488,7 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     /// 语义，与 App 首次启动时一致。
     func startAttribution() {
         processAttributionTracker = NetworkProcessAttributionTracker()
+        processAttributionSessionStartedAt = nil
         attributionDemanded = true
         // 当公网 IP 定时更新设为 `.off`（仅打开时刷新）且用户开启了公网 IP 时，
         // 每次打开网络页面按 60 秒冷却触发一次最新公网 IP 查询。
@@ -504,6 +527,7 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     /// `retain` 可能长期不触发这一侧写入的条目）。
     private func publishProcessAttribution() {
         processAttributionAvailability = processAttributionTracker.availability
+        processAttributionSessionStartedAt = processAttributionTracker.sessionStartedAt
         processTraffic = processAttributionTracker.usages.prefix(settings.processTopN).map { usage in
             usage.replacingName(with: nameCache.name(forPID: usage.pid, fallback: usage.name))
         }

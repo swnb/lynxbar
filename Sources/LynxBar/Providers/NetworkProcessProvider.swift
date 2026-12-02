@@ -1,5 +1,12 @@
 import Foundation
 
+/// 网络进程榜单排序维度：支持综合总速率、仅下载优先与仅上传优先切换。
+enum NetworkProcessSortMode: String, CaseIterable, Hashable, Sendable {
+    case all = "All"
+    case download = "Down"
+    case upload = "Up"
+}
+
 /// 进程级网络归因使用系统 `nettop` 的外部接口累计计数。
 ///
 /// Darwin 的公开 `libproc` 资源结构不包含网络字节，因此这里把系统工具
@@ -18,18 +25,48 @@ enum NetworkProcessProvider {
         let name: String
         let downloadBytesPerSecond: Double
         let uploadBytesPerSecond: Double
+        /// 本次网络归因观测会话内该进程累计下载字节数（PID 复用时自动重置）。
+        let sessionDownloadBytes: UInt64
+        /// 本次网络归因观测会话内该进程累计上传字节数（PID 复用时自动重置）。
+        let sessionUploadBytes: UInt64
+
+        /// 构造进程网络速率与会话累计记录；会话累计字节默认为 `0`，保持与存量测试和 fixture 兼容。
+        init(
+            pid: Int32,
+            name: String,
+            downloadBytesPerSecond: Double,
+            uploadBytesPerSecond: Double,
+            sessionDownloadBytes: UInt64 = 0,
+            sessionUploadBytes: UInt64 = 0
+        ) {
+            self.pid = pid
+            self.name = name
+            self.downloadBytesPerSecond = downloadBytesPerSecond
+            self.uploadBytesPerSecond = uploadBytesPerSecond
+            self.sessionDownloadBytes = sessionDownloadBytes
+            self.sessionUploadBytes = sessionUploadBytes
+        }
 
         var id: Int32 { pid }
         var totalBytesPerSecond: Double {
             downloadBytesPerSecond + uploadBytesPerSecond
         }
 
+        /// 本次观测会话内的下载与上传累计总字节数（溢出饱和保护）。
+        var sessionTotalBytes: UInt64 {
+            let (sum, overflow) = sessionDownloadBytes.addingReportingOverflow(sessionUploadBytes)
+            return overflow ? .max : sum
+        }
+
+        /// 返回替换展示名称后的副本，保留实时速率与会话累计字节。
         func replacingName(with displayName: String) -> Self {
             Self(
                 pid: pid,
                 name: displayName,
                 downloadBytesPerSecond: downloadBytesPerSecond,
-                uploadBytesPerSecond: uploadBytesPerSecond
+                uploadBytesPerSecond: uploadBytesPerSecond,
+                sessionDownloadBytes: sessionDownloadBytes,
+                sessionUploadBytes: sessionUploadBytes
             )
         }
     }
@@ -111,14 +148,16 @@ enum NetworkProcessProvider {
         return countersByPID.values.sorted { $0.pid < $1.pid }
     }
 
+    /// 按前后快照差值与采样间隔计算进程瞬时速率，并附带可选的会话累计字节数。
     static func rates(
         current: [Counter],
         previous: [Int32: Counter],
-        elapsed: TimeInterval
+        elapsed: TimeInterval,
+        sessionTotals: [Int32: (download: UInt64, upload: UInt64)] = [:]
     ) -> [Usage] {
         guard elapsed.isFinite, elapsed > 0 else { return [] }
 
-        return current.compactMap { counter -> Usage? in
+        let entries = current.compactMap { counter -> Usage? in
             guard let baseline = previous[counter.pid],
                   baseline.processName == counter.processName else {
                 return nil
@@ -132,19 +171,56 @@ enum NetworkProcessProvider {
                 : 0
             guard receivedDelta > 0 || sentDelta > 0 else { return nil }
 
+            let totals = sessionTotals[counter.pid]
             return Usage(
                 pid: counter.pid,
                 name: counter.processName,
                 downloadBytesPerSecond: Double(receivedDelta) / elapsed,
-                uploadBytesPerSecond: Double(sentDelta) / elapsed
+                uploadBytesPerSecond: Double(sentDelta) / elapsed,
+                sessionDownloadBytes: totals?.download ?? 0,
+                sessionUploadBytes: totals?.upload ?? 0
             )
         }
-        .sorted {
-            if $0.totalBytesPerSecond != $1.totalBytesPerSecond {
-                return $0.totalBytesPerSecond > $1.totalBytesPerSecond
+        return sorted(entries, by: .all)
+    }
+
+    /// 按指定排序维度重排进程网络用量，供网络进程榜 `All / Down / Up` 切换复用。
+    static func sorted(
+        _ usages: [Usage],
+        by mode: NetworkProcessSortMode
+    ) -> [Usage] {
+        usages.sorted { lhs, rhs in
+            switch mode {
+            case .all:
+                if lhs.totalBytesPerSecond != rhs.totalBytesPerSecond {
+                    return lhs.totalBytesPerSecond > rhs.totalBytesPerSecond
+                }
+                if lhs.sessionTotalBytes != rhs.sessionTotalBytes {
+                    return lhs.sessionTotalBytes > rhs.sessionTotalBytes
+                }
+            case .download:
+                if lhs.downloadBytesPerSecond != rhs.downloadBytesPerSecond {
+                    return lhs.downloadBytesPerSecond > rhs.downloadBytesPerSecond
+                }
+                if lhs.sessionDownloadBytes != rhs.sessionDownloadBytes {
+                    return lhs.sessionDownloadBytes > rhs.sessionDownloadBytes
+                }
+                if lhs.totalBytesPerSecond != rhs.totalBytesPerSecond {
+                    return lhs.totalBytesPerSecond > rhs.totalBytesPerSecond
+                }
+            case .upload:
+                if lhs.uploadBytesPerSecond != rhs.uploadBytesPerSecond {
+                    return lhs.uploadBytesPerSecond > rhs.uploadBytesPerSecond
+                }
+                if lhs.sessionUploadBytes != rhs.sessionUploadBytes {
+                    return lhs.sessionUploadBytes > rhs.sessionUploadBytes
+                }
+                if lhs.totalBytesPerSecond != rhs.totalBytesPerSecond {
+                    return lhs.totalBytesPerSecond > rhs.totalBytesPerSecond
+                }
             }
-            if $0.name != $1.name { return $0.name < $1.name }
-            return $0.pid < $1.pid
+            if lhs.name != rhs.name { return lhs.name < rhs.name }
+            return lhs.pid < rhs.pid
         }
     }
 
@@ -204,14 +280,23 @@ enum NetworkProcessAttributionAvailability: Sendable, Equatable {
     case unavailable
 }
 
-/// 把节流、失败恢复和成功快照时间集中为纯状态机，避免 ViewModel 中出现
+/// 把节流、失败恢复、会话流量累计与成功快照时间集中为纯状态机，避免 ViewModel 中出现
 /// “失败后用错误间隔算速率”或重叠启动 `nettop` 的隐蔽分支。
 struct NetworkProcessAttributionTracker: Sendable {
+    private struct SessionAccumulator: Sendable {
+        let processName: String
+        var downloadBytes: UInt64
+        var uploadBytes: UInt64
+    }
+
     private(set) var availability: NetworkProcessAttributionAvailability = .collecting
     private(set) var usages: [NetworkProcessProvider.Usage] = []
     private(set) var isAttemptInFlight = false
+    /// 本次观测会话建立首个成功基线的时间戳，供详情弹窗展示观测持续时长。
+    private(set) var sessionStartedAt: Date?
 
     private var previousCounters: [Int32: NetworkProcessProvider.Counter] = [:]
+    private var sessionTotalsByPID: [Int32: SessionAccumulator] = [:]
     private var lastAttemptAt: Date?
     private var lastSuccessAt: Date?
 
@@ -229,6 +314,7 @@ struct NetworkProcessAttributionTracker: Sendable {
         return true
     }
 
+    /// 吸收一次 `nettop` 采样结果，更新进程瞬时速率与本次观测会话的累计上下行字节数。
     mutating func finish(
         _ snapshot: NetworkProcessProvider.Snapshot,
         at timestamp: Date
@@ -238,13 +324,22 @@ struct NetworkProcessAttributionTracker: Sendable {
         switch snapshot {
         case let .success(counters):
             if let lastSuccessAt {
-                usages = NetworkProcessProvider.rates(
-                    current: counters,
-                    previous: previousCounters,
-                    elapsed: timestamp.timeIntervalSince(lastSuccessAt)
-                )
+                let elapsed = timestamp.timeIntervalSince(lastSuccessAt)
+                if elapsed.isFinite, elapsed > 0 {
+                    let currentTotals = accumulateSessionTotals(current: counters)
+                    usages = NetworkProcessProvider.rates(
+                        current: counters,
+                        previous: previousCounters,
+                        elapsed: elapsed,
+                        sessionTotals: currentTotals
+                    )
+                } else {
+                    usages = []
+                }
                 availability = .ready
             } else {
+                sessionStartedAt = timestamp
+                sessionTotalsByPID = [:]
                 usages = []
                 availability = .collecting
             }
@@ -258,5 +353,49 @@ struct NetworkProcessAttributionTracker: Sendable {
 
     mutating func cancelAttempt() {
         isAttemptInFlight = false
+    }
+
+    /// 按同名校验累加当前存活进程的会话字节数，自动清理已退出或被新进程复用的 PID 累计值。
+    private mutating func accumulateSessionTotals(
+        current: [NetworkProcessProvider.Counter]
+    ) -> [Int32: (download: UInt64, upload: UInt64)] {
+        var nextTotals: [Int32: SessionAccumulator] = [:]
+        nextTotals.reserveCapacity(current.count)
+        var projected: [Int32: (download: UInt64, upload: UInt64)] = [:]
+        projected.reserveCapacity(current.count)
+
+        for counter in current {
+            let prior: SessionAccumulator?
+            if let existing = sessionTotalsByPID[counter.pid],
+               existing.processName == counter.processName {
+                prior = existing
+            } else {
+                prior = nil
+            }
+
+            var accumulated = prior ?? SessionAccumulator(
+                processName: counter.processName,
+                downloadBytes: 0,
+                uploadBytes: 0
+            )
+            if let baseline = previousCounters[counter.pid],
+               baseline.processName == counter.processName {
+                let receivedDelta = counter.receivedBytes >= baseline.receivedBytes
+                    ? counter.receivedBytes - baseline.receivedBytes
+                    : 0
+                let sentDelta = counter.sentBytes >= baseline.sentBytes
+                    ? counter.sentBytes - baseline.sentBytes
+                    : 0
+                let (nextDown, downOverflow) = accumulated.downloadBytes.addingReportingOverflow(receivedDelta)
+                let (nextUp, upOverflow) = accumulated.uploadBytes.addingReportingOverflow(sentDelta)
+                accumulated.downloadBytes = downOverflow ? .max : nextDown
+                accumulated.uploadBytes = upOverflow ? .max : nextUp
+            }
+            nextTotals[counter.pid] = accumulated
+            projected[counter.pid] = (accumulated.downloadBytes, accumulated.uploadBytes)
+        }
+
+        sessionTotalsByPID = nextTotals
+        return projected
     }
 }
