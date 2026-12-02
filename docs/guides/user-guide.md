@@ -2,7 +2,7 @@
 
 > **Related**: [English README](../../README.md) · [简体中文 README](../../README.zh-CN.md) · [Security Policy](../../SECURITY.md)
 
-This guide walks through **LynxBar**'s menu bar modes, monitoring tabs, Trash-safe disk cleanup, opt-in AI subscription quota setup (Claude, OpenAI Codex, and Gemini), and privacy/appearance controls, including exact English and Simplified Chinese (`简体中文`) UI labels.
+This guide walks through **LynxBar**'s menu bar modes, monitoring tabs, Trash-safe disk cleanup, opt-in AI subscription quota setup (Claude, OpenAI Codex, and Antigravity), and privacy/appearance controls, including exact English and Simplified Chinese (`简体中文`) UI labels.
 
 ---
 
@@ -12,7 +12,7 @@ LynxBar runs as a menu bar agent (`LSUIElement`) with no Dock icon.
 
 - **Left-click** the menu bar item to open the `420×600` dashboard panel.
 - **Right-click** the menu bar item for quick actions (`About LynxBar` / `关于 LynxBar`, `Quit LynxBar` / `退出 LynxBar`).
-- **Header (`42pt`)**: Displays `LynxBar`, your Mac's name, `Live` status, and the **Settings** gear button (`⚙`).
+- **Header (`42pt`)**: Displays `LynxBar`, your Mac's name, live health badge (`Collecting` / `Live` / `Attention` / `Critical`), and the **Settings** gear button (`⚙`).
 - **Bottom Navigation (`62pt`)**: Switch between `Overview` (`概览`), enabled hardware tabs, and `AI` (`AI` / `AI 额度`).
 
 ### Menu Bar Display Modes (`Settings` → `Menu bar` / `设置` → `菜单栏`)
@@ -39,12 +39,12 @@ Choose one of three **Display mode** (`显示模式`) options:
 ## 2. System Monitoring Tabs
 
 - **Overview (`概览`)**: Shows system health (`Healthy` / `Attention` / `Critical` / `Collecting`), resource summary rows, a 60-second primary trend (`CPU`, `Memory`, or `Network`), the top actionable `Attention` item, top 3 processes, and a compact **AI Quota** row when one or more AI quota providers are enabled.
-- **CPU**: Per-core bars, `1m / 5m / 15m` load averages, uptime, thermal context, and top CPU processes.
+- **CPU**: Linked `1m / 1h / 5h / 1d` range selector driving both the total CPU trend and the **Recent** (`近期大头`) top apps list (window average %, cumulative CPU time, honest coverage status, and click-to-inspect `CPUAppAttributionSheet`), paired with a **Live** (`实时`) toggle (`Apps` / `PIDs`), Apple Silicon `P-Cores` / `E-Cores` clustered core gauges (falling back to a unified grid when per-core mapping cannot be verified), compact load/uptime context, and an elevated thermal badge.
 - **Memory (`内存`)**: Event-driven macOS memory pressure (`Normal` / `Warning` / `Critical`), active/wired/compressed breakdown, swap usage, and top memory processes.
 - **Disk (`磁盘`)**: Root volume (`/`) usage, capacity trend (`1h` / `1d` / `1w` ranges sampled every `10 min`, `1 hour`, or `1 day`), mounted volumes under `Advanced volumes`, and **Review Files…** (`检查文件…`).
-- **Network (`网络`)**: Default-route primary physical interface, live download/upload charts, on-demand per-process attribution (`nettop`), primary private IP, MAC address, and opt-in Public IP.
+- **Network (`网络`)**: Default-route primary physical interface with real interface-type detection (`Wi-Fi`, `Ethernet`, `USB`, `Bridge`, `VPN`), live download/upload charts, on-demand per-process attribution (`nettop`), primary private IP, MAC address, and opt-in Public IP.
 - **GPU**: Metal device details and GPU utilization trends.
-- **Battery (`电池`)**: Internal battery status and `Accessory batteries` (`外设电量`).
+- **Battery (`电池`)**: Internal battery status, zero-polling power-source notifications updating the bottom tab's live charging bolt even when background battery polling is off, and `Accessory batteries` (`外设电量`).
 
 To hide unused tabs from the bottom bar without stopping Overview health checks or menu bar slots, toggle them under **Settings → Visible destinations** (`设置` → `可见目的地`).
 
@@ -96,9 +96,11 @@ AI subscription quota tracking for **Claude**, **OpenAI Codex**, and **Antigravi
 ## 5. Privacy & Appearance Settings
 
 Open **Settings** (`⚙` in the top-right header) to configure:
+- **CPU top apps history (`CPU 近期大头历史`, under `Monitoring` / `监控`)**: Defaults to `30 sec` (`Off / 30 sec / 1 min / 5 min`). Aggregates app-level CPU time locally in bounded `1m` and `5m` buckets while the panel is closed; zero network access.
 - **Appearance (`外观`, under `General` / `通用`)**: **System** (`跟随系统`, default), **Dark** (`深色`), or **Light** (`浅色`).
-- **Show public IP (`显示公网 IP`, under `Privacy` / `隐私`)**: Off by default. When enabled, queries `ipify`, `ifconfig.me`, or `icanhazip` over HTTPS every 10 minutes.
+- **Show public IP (`显示公网 IP`, under `Privacy` / `隐私`)**: Off by default. While off, **Public IP refresh** under `Monitoring` is disabled with an inline hint. When enabled, queries `ipify`, `ifconfig.me`, or `icanhazip` over HTTPS on your chosen schedule.
 - **Standard Bluetooth battery service (`标准蓝牙电量服务`, under `Accessory battery` / `外设电量`)**: Off by default. Retrieves connected and nearby standard BLE Battery Service (`180F` / `2A19`) peripherals only while accessory battery data has active demand.
 - **iPhone & iPad battery (USB / Wi-Fi) (`iPhone 与 iPad 电量（USB / Wi-Fi）`, under `Accessory battery` / `外设电量`)**: Off by default. Soft-loads macOS's built-in `MobileDevice.framework` to query `com.apple.mobile.battery` for previously USB-trusted devices (and over local Wi-Fi when Finder's "Show this iPhone when on Wi-Fi" is enabled).
 - **Launch at login (`开机启动`, under `General` / `通用`)**: Uses macOS `SMAppService`.
-- **Bounded Local History (`历史`)**: Stores up to 1 week of aggregate buckets locally in `~/Library/Application Support/LynxBar/history-v3.plist` with zero cloud sync.
+- **Application (`应用`)**: Displays the installed LynxBar version alongside direct **About LynxBar** (`关于 LynxBar`) and **Quit LynxBar** (`退出 LynxBar`) actions.
+- **Bounded Local History (`历史`)**: Stores up to 1 week of aggregate buckets (plus bounded 24-hour CPU app attribution buckets) locally in `~/Library/Application Support/LynxBar/history-v3.plist` with zero cloud sync.

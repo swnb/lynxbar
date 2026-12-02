@@ -50,10 +50,12 @@ final class ProcessIconCache {
     }
 
     private let load: (ProcessProvider.ProcessIdentity) -> NSImage?
+    private let bundlePathLoad: (String) -> NSImage?
     private let identityResolver: (Int32) -> ProcessProvider.ProcessIdentity?
     private let now: () -> Date
     private let capacity: Int
     private var cache: [ProcessProvider.ProcessIdentity: Entry] = [:]
+    private var bundlePathCache: [String: Entry] = [:]
 
     init(
         capacity: Int = 256,
@@ -61,10 +63,13 @@ final class ProcessIconCache {
             ProcessIconCache.systemLoad,
         identityResolver: @escaping (Int32) -> ProcessProvider.ProcessIdentity? =
             ProcessIconCache.systemIdentity,
-        now: @escaping () -> Date = { Date() }
+        now: @escaping () -> Date = { Date() },
+        bundlePathLoad: @escaping (String) -> NSImage? =
+            ProcessIconCache.systemLoadBundlePath
     ) {
         self.capacity = max(1, capacity)
         self.load = load
+        self.bundlePathLoad = bundlePathLoad
         self.identityResolver = identityResolver
         self.now = now
     }
@@ -114,6 +119,30 @@ final class ProcessIconCache {
         return icon(for: identity)
     }
 
+    /// 按 `.app` 包绝对路径查询并缓存应用图标，供近期大头应用中已退出或聚合条目渲染真实图标。
+    func icon(forBundlePath bundlePath: String) -> NSImage? {
+        let normalizedPath = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
+        if let entry = bundlePathCache[normalizedPath] {
+            switch entry {
+            case let .resolved(icon):
+                return icon
+            case let .unresolved(cachedAt):
+                if now().timeIntervalSince(cachedAt) < Self.negativeCacheTTL {
+                    return nil
+                }
+            }
+        }
+        if bundlePathCache.count >= capacity {
+            bundlePathCache.removeAll()
+        }
+        guard let icon = bundlePathLoad(normalizedPath) else {
+            bundlePathCache[normalizedPath] = .unresolved(cachedAt: now())
+            return nil
+        }
+        bundlePathCache[normalizedPath] = .resolved(icon)
+        return icon
+    }
+
     /// 只保留仍然存活的 identity；不在 `identities` 内的一律驱逐。
     ///
     /// 调用方应传入本轮采样到的全部存活集合（不只是 Top N），这样暂时跌出
@@ -136,6 +165,12 @@ final class ProcessIconCache {
             return nil
         }
         return NSWorkspace.shared.icon(forFile: url.path)
+    }
+
+    /// 为磁盘上仍然存在的 `.app` 包路径加载系统应用图标。
+    private nonisolated static func systemLoadBundlePath(_ path: String) -> NSImage? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        return NSWorkspace.shared.icon(forFile: path)
     }
 
     /// 从裸 pid 解析 `ProcessIdentity`，用的是与 `ProcessProvider.sample()`

@@ -3,6 +3,8 @@ import SwiftUI
 /// Preferences panel configuring menu bar presentation, sampling intervals, visible tabs, privacy, and appearance.
 struct SettingsView: View {
     @ObservedObject private var settings = Settings.shared
+    var onOpenAbout: () -> Void = {}
+    var onQuit: () -> Void = {}
 
     var body: some View {
         ScrollView {
@@ -123,6 +125,27 @@ struct SettingsView: View {
                     Divider().overlay(Theme.divider)
 
                     SettingsValueRow(
+                        systemName: "clock.arrow.circlepath",
+                        color: Theme.cpu,
+                        title: "CPU top apps history",
+                        detail: "Local aggregates while panel is closed"
+                    ) {
+                        Picker(
+                            "CPU top apps attribution interval",
+                            selection: $settings.cpuAttributionInterval
+                        ) {
+                            ForEach(Settings.cpuAttributionIntervals) { interval in
+                                Text(LocalizedStringKey(interval.shortLabelKey))
+                                    .tag(interval)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 116)
+                    }
+
+                    Divider().overlay(Theme.divider)
+
+                    SettingsValueRow(
                         systemName: "sparkles",
                         color: Theme.aiUsage,
                         title: "AI quota refresh",
@@ -168,7 +191,9 @@ struct SettingsView: View {
                         systemName: "network",
                         color: Theme.networkInput,
                         title: "Public IP refresh",
-                        detail: "Slow-frequency lookup when enabled"
+                        detail: settings.showPublicIP
+                            ? "Slow-frequency lookup when enabled"
+                            : "Enable Show public IP in Privacy"
                     ) {
                         Picker(
                             "Public IP refresh interval",
@@ -182,6 +207,8 @@ struct SettingsView: View {
                         .labelsHidden()
                         .frame(width: 116)
                     }
+                    .disabled(!settings.showPublicIP)
+                    .opacity(settings.showPublicIP ? 1 : 0.5)
 
                     Divider().overlay(Theme.divider)
 
@@ -459,6 +486,32 @@ struct SettingsView: View {
                         )
                     }
                     .toggleStyle(SwitchToggleStyle(tint: Theme.selection))
+                }
+
+                SettingsGroup(title: "Application") {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .font(Theme.Font.callout.weight(.semibold))
+                            .foregroundStyle(Theme.secondaryInk)
+                            .frame(width: 19)
+                            .accessibilityHidden(true)
+                        Text(AppInfo.versionString)
+                            .font(Theme.Font.caption.weight(.medium))
+                            .foregroundStyle(Theme.secondaryInk)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        LynxActionPillButton(
+                            title: "About LynxBar",
+                            tint: Theme.selection,
+                            action: onOpenAbout
+                        )
+                        LynxActionPillButton(
+                            title: "Quit LynxBar",
+                            tint: Theme.critical,
+                            action: onQuit
+                        )
+                    }
+                    .frame(minHeight: 30)
                 }
             }
             .padding(.horizontal, 10)

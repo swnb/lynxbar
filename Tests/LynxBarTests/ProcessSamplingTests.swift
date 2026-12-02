@@ -194,14 +194,26 @@ final class ProcessSamplingTests: XCTestCase {
             pid: 0, cpuPercent: 120.5, rssBytes: 4096 * 1024, name: "kernel_task"
         ))
         XCTAssertEqual(rows[1], ProcessProvider.PSSnapshotRow(
-            pid: 88, cpuPercent: 48.0, rssBytes: 102400 * 1024, name: "WindowServer"
+            pid: 88,
+            cpuPercent: 48.0,
+            rssBytes: 102400 * 1024,
+            name: "WindowServer",
+            executablePath: "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer"
         ))
         // Duplicate PID 412 keeps latest values while preserving order.
         XCTAssertEqual(rows[2], ProcessProvider.PSSnapshotRow(
-            pid: 412, cpuPercent: 95.0, rssBytes: 200000 * 1024, name: "Google Chrome Helper (Renderer)"
+            pid: 412,
+            cpuPercent: 95.0,
+            rssBytes: 200000 * 1024,
+            name: "Google Chrome Helper (Renderer)",
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (Renderer)"
         ))
         XCTAssertEqual(rows[3], ProcessProvider.PSSnapshotRow(
-            pid: 515, cpuPercent: 12.4, rssBytes: 2048 * 1024, name: "编译工具"
+            pid: 515,
+            cpuPercent: 12.4,
+            rssBytes: 2048 * 1024,
+            name: "编译工具",
+            executablePath: "/usr/local/bin/编译工具"
         ))
         XCTAssertEqual(rows[4], ProcessProvider.PSSnapshotRow(
             pid: 600, cpuPercent: 0.0, rssBytes: .max, name: "(zsh)"

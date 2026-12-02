@@ -1,8 +1,8 @@
 # LynxBar CPU 进程排行与本地持久化修复技术方案
 
-> **状态**：已规划待实施（对应 R1 CPU 进程排行修复与 R2 本地数据持久化审计及加固）  
+> **状态**：R1/R2 及 P0 CPU 双分布归因与有界持久化均已实施  
 > **适用基线**：macOS 14.0+ · Swift 6（`SWIFT_STRICT_CONCURRENCY: complete`）· `com.swnb.LynxBar`  
-> **关联文档**：[核心架构与设计规范](./v2-architecture-design.md) · [AI 配额与开源方案](./lynxbar-ai-quota-and-opensource-plan.md) · [开发者指南](../development/getting-started.md)
+> **关联文档**：[核心架构与设计规范](./v2-architecture-design.md) · [后台定时更新方案](./background-scheduled-refresh-plan.md) · [AI 配额与开源方案](./lynxbar-ai-quota-and-opensource-plan.md) · [开发者指南](../development/getting-started.md)
 
 ---
 
@@ -23,6 +23,7 @@
    - [3.6 Ad-hoc 本地签名（CDHash 轮换）对各类本地状态的影响边界](#36-ad-hoc-本地签名cdhash-轮换对各类本地状态的影响边界)
 4. [回归测试策略与验收标准](#4-回归测试策略与验收标准)
 5. [实施顺序与风险控制](#5-实施顺序与风险控制)
+6. [P0 演进：CPU 双分布归因与有界分桶持久化](#6-p0-演进cpu-双分布归因与有界分桶持久化)
 
 ---
 
@@ -226,3 +227,22 @@ let written = proc_listallpids(&pids, pidCount)
 2. **实施 R1**：修改 `ProcessProvider.swift` 并补充 `ProcessSamplingTests.swift`。
 3. **实施 R2**：依次修改 `Settings.swift`、`AppDelegate.swift`、`ProcessViewModel.swift`、`MenuBarStatusPresenter.swift`（谨慎保留未提交电池改动）、`NetworkViewModel.swift`、`MetricHistory.swift` 及相关测试文件。
 4. **全量验证与部署**：运行 `xcodebuild` Debug 测试与 Release 构建，验证 `com.swnb.LynxBar` 域未被污染，部署并启动 `/Applications/LynxBar.app`。
+
+---
+
+## 6. P0 演进：CPU 双分布归因与有界分桶持久化
+
+在 R1/R2 基础上，CPU 页面升级为**双分布归因模型**，同时回答「最近一段时间哪个应用是 CPU 大头」与「此刻瞬间谁在吃 CPU」：
+
+1. **应用级稳定归因（`Kit/CPUAttribution.swift`）**：
+   - 将进程优先归一化到 `.app` 包边界（提取最外层 `.app` 并合并 Helper / Renderer / GPU / XPC 子进程）；对非 `.app` 的命令行工具按规范化可执行路径归因，对系统守护进程归入 `systemDaemon` 类别。
+   - 提供纯函数聚合、窗口覆盖度判定（`.collecting` / `.partial` / `.complete`）与可读累计 CPU 时间格式化（`Formatters.cpuTime`）。
+2. **两层有界持久化分桶（`Kit/MetricHistory.swift`）**：
+   - 沿用 `history-v3.plist`（`schemaVersion = 2`，向后兼容旧档可选字段）：内存保留 5 分钟实时归因增量（服务 `1m`），落盘维护 `1m` 桶（保留 1 小时，服务 `1h`）与 `5m` 桶（保留 24 小时，服务 `5h` / `1d`）。
+   - 每桶按累计 `cpuTimeNs` 仅保留 Top 16 应用明细，长尾归入 `otherCPUTimeNs`，兼顾总消耗占比分母准确性与体积有界。
+3. **双速后台归因采样（`Providers/ProcessProvider.swift`、`Modules/Process/ProcessViewModel.swift`）**：
+   - `ProcessViewModel` 实现 `DualRateDemandModule` 与 `ScheduledWakeRefreshable`，接入 `ScheduledRefreshModule.cpuAttribution`（默认 `30s`，可选 `Off / 30s / 1m / 5m`）。
+   - 后台 `.scheduled` 档位空闲时（整机 CPU < 35%）仅调用无特权 `libproc`（跳过 `/bin/ps` 与图标解析）；当整机 CPU ≥ 35% 时按同一后台周期补充 `/bin/ps` 以归因跨用户与系统高负载进程；同时通过 `lastAttributionSampledAt` / `lastAttributionStepInterval` 独立时钟与休眠跨度门限防止唤醒长间隔污染桶。
+4. **P/E 核心拓扑与双分布 UI（`Providers/CPUProvider.swift`、`Modules/CPU/CPUPanelView.swift`、`Modules/CPU/CPUAppAttributionSheet.swift`）**：
+   - 启动时缓存 `sysctlbyname(hw.perflevel*)` 与 `IODeviceTree:/cpus` 逐核 `cluster-type` 交叉校验结果；仅完全一致时启用 P-Core / E-Core 分组核心视图，否则诚实回退统一网格。
+   - `CPUPanelView` 顶部 `RangePicker(1m / 1h / 5h / 1d)` 同步驱动系统趋势图与 `Recent` 近期大头应用榜；`Live` 视图支持 `Apps / PIDs` 切换；点击近期大头行打开 `CPUAppAttributionSheet` 查看窗口均值、累计 CPU 时间、占比、观测覆盖时长与活跃子进程并安全衔接 `ProcessRemediationSheet`。

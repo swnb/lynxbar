@@ -103,7 +103,8 @@ final class OverviewLayoutGeometryTests: XCTestCase {
             },
             sleeper: { _ in throw CancellationError() },
             now: { now },
-            applicationResolver: { _ in nil }
+            applicationResolver: { _ in nil },
+            historyStore: store
         )
         process.startSampling()
         await waitUntil { process.byCpu.count == 5 }

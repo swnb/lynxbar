@@ -9,6 +9,15 @@ struct NetworkPanelView: View {
         viewModel.snapshot.primaryInterface
     }
 
+    /// 基于主接口真实类别生成标题（例如 `"Wi-Fi · en0"`、`"Ethernet · en5"`、`"USB · en7"`），避免硬编码 Wi-Fi。
+    private var primaryInterfaceTitle: String {
+        guard let primary else {
+            return NSLocalizedString("No primary interface", comment: "")
+        }
+        let kindLabel = NSLocalizedString(primary.kind.labelKey, comment: "")
+        return "\(kindLabel) · \(primary.name)"
+    }
+
     private var advancedInterfaces: [NetworkProvider.Interface] {
         viewModel.snapshot.interfaces.filter { $0.name != primary?.name }
     }
@@ -84,13 +93,12 @@ struct NetworkPanelView: View {
                 V2Card {
                     VStack(spacing: 0) {
                         HStack(spacing: 8) {
-                            Image(systemName: primary == nil ? "wifi.slash" : "wifi")
+                            Image(systemName: primary?.kind.symbolName ?? "wifi.slash")
                                 .font(Theme.Font.title2.weight(.semibold))
                                 .foregroundStyle(primary == nil ? Theme.warning : Theme.networkInput)
                                 .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(primary.map { "Wi-Fi · \($0.name)" }
-                                    ?? NSLocalizedString("No primary interface", comment: ""))
+                                Text(primaryInterfaceTitle)
                                     .font(Theme.Font.callout.weight(.semibold))
                                 Text(primary == nil ? "Unavailable" : "Connected")
                                     .font(Theme.Font.micro.weight(.medium))

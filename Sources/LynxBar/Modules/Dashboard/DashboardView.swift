@@ -58,8 +58,10 @@ struct DashboardView: View {
     @State private var selection: DashboardSection = .overview
     private let onSelectionChange: (DashboardSection) -> Void
     private let openDiskCleanup: () -> Void
+    private let openAbout: () -> Void
+    private let quitApp: () -> Void
 
-    /// Creates the root `DashboardView` with module view models, initial tab selection, and cleanup callback.
+    /// Creates the root `DashboardView` with module view models, initial tab selection, and app action callbacks.
     init(
         cpu: CPUViewModel,
         memory: MemoryViewModel,
@@ -73,7 +75,9 @@ struct DashboardView: View {
         aiUsage: AIUsageViewModel? = nil,
         initialSelection: DashboardSection = .overview,
         onSelectionChange: @escaping (DashboardSection) -> Void = { _ in },
-        openDiskCleanup: @escaping () -> Void = {}
+        openDiskCleanup: @escaping () -> Void = {},
+        openAbout: @escaping () -> Void = {},
+        quitApp: @escaping () -> Void = {}
     ) {
         self.cpu = cpu
         self.memory = memory
@@ -87,12 +91,16 @@ struct DashboardView: View {
         self.aiUsage = aiUsage ?? AIUsageViewModel(settings: .shared)
         self.onSelectionChange = onSelectionChange
         self.openDiskCleanup = openDiskCleanup
+        self.openAbout = openAbout
+        self.quitApp = quitApp
         _selection = State(initialValue: initialSelection)
     }
 
     var body: some View {
+        let currentHealth = systemHealthSummary
         VStack(spacing: 0) {
             DashboardHeader(
+                healthSeverity: currentHealth.severity,
                 isSettingsSelected: selection == .settings,
                 onToggleSettings: {
                     selection = (selection == .settings ? .overview : .settings)
@@ -117,7 +125,8 @@ struct DashboardView: View {
                         viewModel: cpu,
                         processViewModel: process,
                         remediationContextProvider: processContext,
-                        thermalSnapshot: thermal.snapshot
+                        thermalSnapshot: thermal.snapshot,
+                        onOpenSettings: { selection = .settings }
                     )
                 case .memory:
                     MemoryPanelView(
@@ -139,7 +148,10 @@ struct DashboardView: View {
                 case .aiUsage:
                     AIUsagePanelView(viewModel: aiUsage, selection: $selection)
                 case .settings:
-                    SettingsView()
+                    SettingsView(
+                        onOpenAbout: openAbout,
+                        onQuit: quitApp
+                    )
                 }
             }
             .id(selection)
@@ -171,9 +183,25 @@ struct DashboardView: View {
         )
     }
 
-    /// Returns `true` only when battery sampling is actively running and reports an available charging internal battery.
+    /// 基于与 Overview 同源的实时信号计算系统整体健康严重度，驱动顶部 Header 真实状态徽章。
+    private var systemHealthSummary: SystemHealthSummary {
+        let primary = disk.snapshot.primaryVolume
+        return SystemHealthEvaluator.evaluate(SystemHealthInput(
+            cpuHistory: cpu.recentHistory.points,
+            memoryPressure: memory.pressure,
+            diskFreeBytes: primary?.freeBytes,
+            diskTotalBytes: primary?.totalBytes,
+            hasPrimaryNetwork: network.snapshot.interfaces.isEmpty
+                ? nil
+                : network.snapshot.primaryInterface != nil,
+            now: Date(),
+            thermalState: thermal.snapshot.publicState
+        ))
+    }
+
+    /// 当电池采样活跃或已收到系统零轮询电源状态观测，且内置电池正在充电时返回 `true`。
     private var isBatteryChargingLive: Bool {
-        battery.isSampling
+        (battery.isSampling || battery.hasObservedPowerState)
             && battery.snapshot.availability == .available
             && battery.snapshot.chargeState == .charging
     }
@@ -192,13 +220,44 @@ struct DashboardView: View {
     }
 }
 
-/// Fixed 42pt brand header displaying the LynxBar icon, host name, live badge, and Settings button.
+/// 顶部品牌头状态徽章解析结果，供视图与单元测试共享同一份健康语义映射。
+struct DashboardHeaderBadgePresentation: Equatable {
+    let labelKey: String
+    let accessibilityStatusKey: String
+}
+
+/// Fixed 42pt brand header displaying the LynxBar icon, host name, live health status badge, and Settings button.
 struct DashboardHeader: View {
+    var healthSeverity: HealthSeverity = .healthy
     var isSettingsSelected: Bool = false
     var onToggleSettings: () -> Void = {}
 
     @FocusState private var isSettingsFocused: Bool
     @State private var isSettingsHovered = false
+
+    /// 将 `SystemHealthEvaluator` 的真实严重度映射为顶部胶囊标签与 VoiceOver 状态键（纯函数，便于单测）。
+    static func badgePresentation(for severity: HealthSeverity) -> DashboardHeaderBadgePresentation {
+        switch severity {
+        case .collecting:
+            return DashboardHeaderBadgePresentation(labelKey: "Collecting", accessibilityStatusKey: "collecting")
+        case .healthy:
+            return DashboardHeaderBadgePresentation(labelKey: "Live", accessibilityStatusKey: "live")
+        case .attention:
+            return DashboardHeaderBadgePresentation(labelKey: "Attention", accessibilityStatusKey: "attention")
+        case .critical:
+            return DashboardHeaderBadgePresentation(labelKey: "Critical", accessibilityStatusKey: "critical")
+        }
+    }
+
+    /// 对应当前健康严重度的语义色。
+    private var badgeTint: Color {
+        switch healthSeverity {
+        case .collecting: return Theme.secondaryInk
+        case .healthy: return Theme.health
+        case .attention: return Theme.warning
+        case .critical: return Theme.critical
+        }
+    }
 
     /// Localized Mac host name shown in the center of the header.
     private var deviceName: String {
@@ -206,13 +265,14 @@ struct DashboardHeader: View {
     }
 
     var body: some View {
+        let badge = Self.badgePresentation(for: healthSeverity)
         HStack(spacing: 8) {
             ZStack {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Theme.health.opacity(0.14))
+                    .fill(badgeTint.opacity(0.14))
                     .overlay {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(Theme.health.opacity(0.24), lineWidth: 0.5)
+                            .strokeBorder(badgeTint.opacity(0.24), lineWidth: 0.5)
                     }
                 headerIcon
             }
@@ -235,24 +295,24 @@ struct DashboardHeader: View {
             HStack(spacing: 5) {
                 ZStack {
                     Circle()
-                        .fill(Theme.health.opacity(0.28))
+                        .fill(badgeTint.opacity(0.28))
                         .frame(width: 11, height: 11)
                     Circle()
-                        .fill(Theme.health)
+                        .fill(badgeTint)
                         .frame(width: 6, height: 6)
                 }
                 .accessibilityHidden(true)
-                Text("Live")
+                Text(LocalizedStringKey(badge.labelKey))
                     .font(Theme.Font.micro.weight(.semibold))
-                    .foregroundStyle(Theme.health)
+                    .foregroundStyle(badgeTint)
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background(Theme.health.opacity(0.11))
+            .background(badgeTint.opacity(0.11))
             .clipShape(Capsule(style: .continuous))
             .overlay {
                 Capsule(style: .continuous)
-                    .strokeBorder(Theme.health.opacity(0.22), lineWidth: 0.5)
+                    .strokeBorder(badgeTint.opacity(0.22), lineWidth: 0.5)
             }
 
             settingsButton
@@ -265,8 +325,9 @@ struct DashboardHeader: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(
             String(
-                format: NSLocalizedString("LynxBar on %@, live", comment: ""),
-                deviceName
+                format: NSLocalizedString("LynxBar on %@, %@", comment: ""),
+                deviceName,
+                NSLocalizedString(badge.accessibilityStatusKey, comment: "")
             )
         )
     }
@@ -316,12 +377,12 @@ struct DashboardHeader: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 15, height: 15)
-                .foregroundStyle(Theme.health)
+                .foregroundStyle(badgeTint)
                 .accessibilityHidden(true)
         } else {
             Image(systemName: "waveform.path.ecg")
                 .font(Theme.Font.callout.weight(.bold))
-                .foregroundStyle(Theme.health)
+                .foregroundStyle(badgeTint)
                 .accessibilityHidden(true)
         }
     }

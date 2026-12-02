@@ -193,4 +193,55 @@ final class SettingsPrivacyAndAppearanceTests: XCTestCase {
         XCTAssertEqual(emitted, [[.cpu, .gpu, .memory]])
         XCTAssertEqual(defaults.stringArray(forKey: "menuBar.slots"), ["cpu", "gpu", "memory"])
     }
+
+    /// 验证 `cpuAttributionInterval` 默认为 `.thirtySeconds`，非法值回落默认档位，合法修改可持久化且仅广播一次。
+    func testCPUAttributionIntervalDefaultsValidatesAndPersists() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(Settings(defaults: defaults).cpuAttributionInterval, .thirtySeconds)
+
+        defaults.set(999.0, forKey: "process.cpuAttribution.interval")
+        XCTAssertEqual(Settings(defaults: defaults).cpuAttributionInterval, .thirtySeconds)
+
+        let settings = Settings(defaults: defaults)
+        var emitted: [ScheduledRefreshInterval] = []
+        let cancellable = settings.$cpuAttributionInterval.dropFirst().sink { emitted.append($0) }
+        defer { cancellable.cancel() }
+
+        settings.cpuAttributionInterval = .oneHour // 不在允许列表内
+        XCTAssertEqual(settings.cpuAttributionInterval, .thirtySeconds)
+        XCTAssertEqual(emitted, [.thirtySeconds])
+
+        settings.cpuAttributionInterval = .oneMinute
+        XCTAssertEqual(Settings(defaults: defaults).cpuAttributionInterval, .oneMinute)
+        XCTAssertEqual(emitted, [.thirtySeconds, .oneMinute])
+
+        settings.cpuAttributionInterval = .off
+        XCTAssertEqual(Settings(defaults: defaults).cpuAttributionInterval, .off)
+        XCTAssertEqual(emitted, [.thirtySeconds, .oneMinute, .off])
+    }
+
+    /// 验证 `en.lproj` 与 `zh-Hans.lproj` 两份 `Localizable.strings` 可被系统解析且键集合完全一致。
+    func testEnglishAndChineseLocalizableStringsHaveFullKeyParity() throws {
+        let testFile = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let enURL = repoRoot.appendingPathComponent("Sources/LynxBar/Resources/en.lproj/Localizable.strings")
+        let zhURL = repoRoot.appendingPathComponent("Sources/LynxBar/Resources/zh-Hans.lproj/Localizable.strings")
+
+        let enDict = try XCTUnwrap(NSDictionary(contentsOf: enURL) as? [String: String])
+        let zhDict = try XCTUnwrap(NSDictionary(contentsOf: zhURL) as? [String: String])
+
+        let enKeys = Set(enDict.keys)
+        let zhKeys = Set(zhDict.keys)
+        XCTAssertEqual(enKeys.subtracting(zhKeys), [], "Missing keys in zh-Hans.lproj/Localizable.strings")
+        XCTAssertEqual(zhKeys.subtracting(enKeys), [], "Missing keys in en.lproj/Localizable.strings")
+        XCTAssertTrue(enKeys.contains("CPU top apps history"))
+        XCTAssertTrue(enKeys.contains("Enable Show public IP in Privacy"))
+        XCTAssertTrue(enKeys.contains("Recent top apps"))
+        XCTAssertTrue(enKeys.contains("Ethernet"))
+    }
 }

@@ -1,21 +1,48 @@
 import SwiftUI
 
+/// CPU 下半区双分布视角切换：近期一段时间大头应用分布 vs 此刻瞬时分布。
+enum CPUDistributionMode: String, CaseIterable, Hashable {
+    case recent = "Recent"
+    case live = "Live"
+}
+
+/// 此刻瞬时视图下的粒度切换：按应用聚合 vs 按单 PID。
+enum CPULiveGrouping: String, CaseIterable, Hashable {
+    case apps = "Apps"
+    case pids = "PIDs"
+}
+
 struct CPUPanelView: View {
     @ObservedObject var viewModel: CPUViewModel
     @ObservedObject var processViewModel: ProcessViewModel
+    @ObservedObject private var settings = Settings.shared
     var remediationContextProvider: @MainActor () -> ProcessRemediationContext = { .inspectionOnly }
     var thermalSnapshot: ThermalSnapshot? = nil
-    @State private var processMetric: ProcessListView.Metric = .cpu
+    var onOpenSettings: (() -> Void)? = nil
 
-    private var processes: [DisplayProcess] {
+    @State private var distributionMode: CPUDistributionMode = .recent
+    @State private var liveGrouping: CPULiveGrouping = .apps
+    @State private var selectedRecentApp: RecentAppCPUEntry?
+    @State private var selectedLiveProcess: DisplayProcess?
+
+    /// 此刻瞬时按 PID 排序的实时进程列表（兼容 DEBUG QA fixture）。
+    private var liveProcesses: [DisplayProcess] {
 #if DEBUG
         if let rows = NetworkInsightsVisualQAFixture.processRows {
-            return processMetric == .cpu
-                ? rows
-                : rows.sorted { $0.memoryBytes > $1.memoryBytes }
+            return rows
         }
 #endif
-        return processMetric == .cpu ? processViewModel.byCpu : processViewModel.byMemory
+        return processViewModel.byCpu
+    }
+
+    /// 此刻瞬时按应用聚合的实时列表。
+    private var liveApps: [LiveAppCPUEntry] {
+        processViewModel.liveAppsByCpu
+    }
+
+    /// 与顶部时间窗口联动的近期大头应用归因结果。
+    private var recentRanking: RecentAppCPURanking {
+        processViewModel.recentAppsRanking
     }
 
     private var coreUsages: [Double] {
@@ -28,155 +55,625 @@ struct CPUPanelView: View {
     }
 
     var body: some View {
-        // 趋势、进程与 per-core 都是 CPU 决策入口，固定高度保证它们在 420×600 首屏同时可见。
-        VStack(spacing: 4) {
-            HStack {
-                Label("CPU", systemImage: "cpu")
-                    .font(Theme.Font.title2.weight(.bold))
-                    .foregroundStyle(Theme.cpu)
-                Spacer()
-                RangePicker(
-                    ranges: CPUViewModel.allowedRanges,
-                    selection: viewModel.selectedRange,
-                    select: viewModel.selectRange
-                )
+        ScrollView {
+            VStack(spacing: 6) {
+                headerRow
+                heroCard
+                trendCard
+                dualDistributionCard
+                coresCard
             }
-            .frame(height: 28)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+        .scrollIndicators(.hidden)
+        .onAppear {
+            processViewModel.selectRecentAttributionRange(viewModel.selectedRange)
+        }
+        .sheet(item: $selectedRecentApp) { entry in
+            CPUAppAttributionSheet(
+                entry: entry,
+                range: recentRanking.range,
+                observedDuration: recentRanking.observedDuration,
+                remediationContextProvider: remediationContextProvider,
+                resolveActionProcess: { processViewModel.resolvedActionProcess(for: $0) }
+            )
+        }
+        .sheet(item: $selectedLiveProcess) { process in
+            ProcessRemediationSheet(
+                process: process,
+                contextProvider: remediationContextProvider
+            )
+        }
+    }
 
-            V2Card {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(Formatters.percent(viewModel.snapshot.usage))
-                        .font(Theme.Font.metricValue.weight(.bold))
-                        .foregroundStyle(Theme.cpu)
+    /// 顶部标题与联动的时间窗口选择器：同时驱动趋势图与近期大头应用排行。
+    private var headerRow: some View {
+        HStack {
+            Label("CPU", systemImage: "cpu")
+                .font(Theme.Font.title2.weight(.bold))
+                .foregroundStyle(Theme.cpu)
+            Spacer()
+            RangePicker(
+                ranges: CPUViewModel.allowedRanges,
+                selection: viewModel.selectedRange,
+                select: { range in
+                    viewModel.selectRange(range)
+                    processViewModel.selectRecentAttributionRange(range)
+                }
+            )
+        }
+        .frame(height: 28)
+    }
+
+    /// 系统瞬时总 CPU 摘要、热节流显性徽标与核心拓扑/Load/Uptime 上下文。
+    private var heroCard: some View {
+        V2Card(accentTint: heroAccentTint) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(Formatters.percent(viewModel.snapshot.usage))
+                            .font(Theme.Font.metricValue.weight(.bold))
+                            .foregroundStyle(Theme.cpu)
+                            .monospacedDigit()
+                            .lynxNumericTransition()
+                        Text(cpuState)
+                            .font(Theme.Font.callout.weight(.semibold))
+                            .foregroundStyle(cpuStateColor)
+                    }
+                    if let thermalBadge = elevatedThermalBadge {
+                        HStack(spacing: 4) {
+                            Image(systemName: "flame.fill")
+                                .font(Theme.Font.micro.weight(.semibold))
+                                .accessibilityHidden(true)
+                            Text(thermalBadge.text)
+                                .font(Theme.Font.micro.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(thermalBadge.color)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(thermalBadge.color.opacity(0.14))
+                        .clipShape(Capsule(style: .continuous))
+                        .help(NSLocalizedString("macOS may reduce performance to manage heat.", comment: ""))
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(coreSummaryText)
+                        .font(Theme.Font.caption.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
                         .monospacedDigit()
-                    Text(cpuState)
-                        .font(Theme.Font.callout.weight(.semibold))
-                        .foregroundStyle(viewModel.snapshot.usage >= 0.85
-                            ? Theme.warning : Theme.health)
-                    Spacer()
                     Text(
                         String(
-                            format: NSLocalizedString("%lld cores", comment: ""),
-                            viewModel.snapshot.perCoreUsage.count
+                            format: NSLocalizedString("Load %.2f · Up %@", comment: ""),
+                            viewModel.snapshot.loadAverage.one,
+                            Formatters.duration(viewModel.snapshot.uptime)
                         )
                     )
-                    .font(Theme.Font.caption)
+                    .font(Theme.Font.micro)
                     .foregroundStyle(Theme.secondaryInk)
+                    .monospacedDigit()
+                    .lineLimit(1)
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 48)
+                .help(systemContextTooltip)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(minHeight: 54)
+        }
+    }
 
-            V2Card {
-                VStack(alignment: .leading, spacing: V2LayoutPolicy.chartHeaderToPlot) {
-                    IconSectionHeader(
-                        systemName: "chart.xyaxis.line",
-                        title: "Usage trend",
-                        tint: Theme.cpu,
-                        accessibilityLabel: "Total CPU usage"
-                    ) {
-                        if let status = visibleHistoryStatus(viewModel.historyResult) {
-                            Text(status)
+    /// 选定时间窗口的系统整体 CPU 历史趋势卡。
+    private var trendCard: some View {
+        V2Card {
+            VStack(alignment: .leading, spacing: V2LayoutPolicy.chartHeaderToPlot) {
+                IconSectionHeader(
+                    systemName: "chart.xyaxis.line",
+                    title: "Usage trend",
+                    tint: Theme.cpu,
+                    accessibilityLabel: "Total CPU usage"
+                ) {
+                    if let status = visibleHistoryStatus(viewModel.historyResult) {
+                        Text(status)
                             .font(Theme.Font.micro)
                             .foregroundStyle(Theme.mutedInk)
-                        }
                     }
-                    PercentHistoryChart(
-                        result: viewModel.historyResult,
-                        color: Theme.cpu
-                    )
                 }
-                .padding(8)
-                .frame(height: 146)
+                PercentHistoryChart(
+                    result: viewModel.historyResult,
+                    color: Theme.cpu
+                )
             }
+            .padding(8)
+            .frame(height: 128)
+        }
+    }
 
-            V2Card {
-                HStack {
-                    ContextColumn(
-                        systemName: "gauge.medium",
-                        label: "Load",
-                        value: String(format: "%.2f", viewModel.snapshot.loadAverage.one),
-                        detail: String(
-                            format: NSLocalizedString("5m %.2f · 15m %.2f", comment: ""),
-                            viewModel.snapshot.loadAverage.five,
-                            viewModel.snapshot.loadAverage.fifteen
-                        )
-                    )
-                    Divider().overlay(Theme.divider)
-                    ContextColumn(
-                        systemName: "clock",
-                        label: "Uptime",
-                        value: Formatters.duration(viewModel.snapshot.uptime),
-                        detail: thermalSnapshot.map {
-                            $0.publicState.localizedLabel
-                        } ?? NSLocalizedString("Since last restart", comment: "")
+    /// 下半区双分布归因卡：在「近期大头应用（联动 RangePicker）」与「此刻瞬时（按应用/PID）」之间清晰切换。
+    private var dualDistributionCard: some View {
+        V2Card {
+            VStack(spacing: 0) {
+                IconSectionHeader(
+                    systemName: distributionMode == .recent ? "clock.arrow.circlepath" : "bolt.fill",
+                    title: distributionMode == .recent ? "Recent top apps" : "Live processes",
+                    tint: Theme.cpu,
+                    accessibilityLabel: distributionMode == .recent
+                        ? "Recent top CPU apps"
+                        : "Live CPU processes"
+                ) {
+                    LynxSegmentedPill(
+                        options: CPUDistributionMode.allCases,
+                        selection: distributionMode,
+                        title: { $0.rawValue },
+                        minItemWidth: 46,
+                        itemHeight: 20,
+                        onSelect: { distributionMode = $0 }
                     )
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 52)
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("System context")
-            }
+                .frame(height: 30)
 
-            V2Card {
-                VStack(spacing: 0) {
-                    IconSectionHeader(
-                        systemName: "list.number",
-                        title: "Processes",
-                        tint: Theme.cpu,
-                        accessibilityLabel: "Top processes"
-                    ) {
-                        HStack(spacing: 6) {
-                            RankingOverflowHint(
-                                rowCount: processes.count,
-                                visibleRowCount: 3
-                            )
-                            Picker("Sort processes", selection: $processMetric) {
-                                Text("CPU").tag(ProcessListView.Metric.cpu)
-                                Text("Memory").tag(ProcessListView.Metric.memory)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .controlSize(.mini)
-                            .frame(width: 112)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 27)
-                    DualMetricProcessTable(
-                        processes: processes,
-                        visibleRowCount: 3,
-                        headerHeight: 15,
-                        rowHeight: 22,
-                        remediationContextProvider: remediationContextProvider
-                    )
-                }
-                .frame(height: 108, alignment: .top)
-            }
+                Divider().overlay(Theme.divider)
 
-            V2Card {
-                VStack(alignment: .leading, spacing: 3) {
-                    IconSectionHeader(
-                        systemName: "square.grid.3x3.fill",
-                        title: "Cores",
-                        tint: Theme.cpu,
-                        accessibilityLabel: "Logical cores"
-                    )
-                    CoreDistribution(usages: coreUsages)
+                if distributionMode == .recent {
+                    recentTopAppsContent
+                } else {
+                    liveDistributionContent
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .frame(height: 70)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
+    }
+
+    /// 分布 B：最近一段时间大头应用分布（含诚实观测覆盖度提示、累计 CPU 时间与窗口均值）。
+    private var recentTopAppsContent: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(recentCoverageSubtitle)
+                    .font(Theme.Font.micro.weight(.medium))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                RankingOverflowHint(
+                    rowCount: recentRanking.entries.count,
+                    visibleRowCount: 4
+                )
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 22)
+
+            Divider().overlay(Theme.divider)
+
+            if recentRanking.entries.isEmpty {
+                VStack(spacing: 8) {
+                    Text(LocalizedStringKey(recentEmptyMessageKey))
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(Theme.mutedInk)
+                        .multilineTextAlignment(.center)
+                    if !settings.cpuAttributionInterval.isEnabled,
+                       recentRanking.range != .minute,
+                       let onOpenSettings {
+                        LynxActionPillButton(
+                            title: "Open Settings",
+                            tint: Theme.selection,
+                            action: onOpenSettings
+                        )
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity, minHeight: 112)
+            } else {
+                ScrollableProcessRanking(
+                    rowCount: recentRanking.entries.count,
+                    visibleRowCount: 4,
+                    rowHeight: 34
+                ) {
+                    ForEach(recentRanking.entries) { entry in
+                        RecentAppCPURow(entry: entry) {
+                            selectedRecentApp = entry
+                        }
+                        Divider().overlay(Theme.divider)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 分布 A：此刻瞬时活跃排行（支持按应用聚合或按 PID 精确查杀，明确标注 Live now 避免与历史窗口混淆）。
+    private var liveDistributionContent: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("Live now")
+                    .font(Theme.Font.micro.weight(.medium))
+                    .foregroundStyle(Theme.secondaryInk)
+                Spacer(minLength: 4)
+                RankingOverflowHint(
+                    rowCount: liveGrouping == .apps ? liveApps.count : liveProcesses.count,
+                    visibleRowCount: 4
+                )
+                LynxSegmentedPill(
+                    options: CPULiveGrouping.allCases,
+                    selection: liveGrouping,
+                    title: { $0.rawValue },
+                    minItemWidth: 38,
+                    itemHeight: 18,
+                    onSelect: { liveGrouping = $0 }
+                )
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+
+            Divider().overlay(Theme.divider)
+
+            if liveGrouping == .apps {
+                if liveApps.isEmpty {
+                    Text("Collecting process samples…")
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(Theme.mutedInk)
+                        .frame(maxWidth: .infinity, minHeight: 112)
+                } else {
+                    ScrollableProcessRanking(
+                        rowCount: liveApps.count,
+                        visibleRowCount: 4,
+                        rowHeight: 28
+                    ) {
+                        ForEach(liveApps) { app in
+                            LiveAppCPURow(entry: app) {
+                                if let target = processViewModel.resolvedActionProcess(for: app.processes)
+                                    ?? app.primaryActionProcess
+                                    ?? app.processes.first {
+                                    selectedLiveProcess = target
+                                }
+                            }
+                            Divider().overlay(Theme.divider)
+                        }
+                    }
+                }
+            } else {
+                DualMetricProcessTable(
+                    processes: liveProcesses,
+                    visibleRowCount: 4,
+                    headerHeight: 16,
+                    rowHeight: 24,
+                    remediationContextProvider: remediationContextProvider
+                )
+            }
+        }
+    }
+
+    /// 瞬时核心分布卡：当 `IODeviceTree` 与 `sysctl` 交叉验证通过时按 P-Core / E-Core 分组展示，否则降级为统一核心网格。
+    private var coresCard: some View {
+        V2Card {
+            VStack(alignment: .leading, spacing: 5) {
+                IconSectionHeader(
+                    systemName: "square.grid.3x3.fill",
+                    title: "Cores",
+                    tint: Theme.cpu,
+                    accessibilityLabel: "Logical cores"
+                ) {
+                    Text("Live now")
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.mutedInk)
+                }
+
+                if canShowClusteredCores {
+                    ClusteredCoreDistribution(
+                        usages: coreUsages,
+                        coreKinds: viewModel.snapshot.topology.coreKindsByIndex
+                    )
+                } else {
+                    CoreDistribution(usages: coreUsages)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
+    }
+
+    /// 校验核心数量与已验证的 P/E 拓扑数组长度一致，防止在 DEBUG QA fixture 等场景越界。
+    private var canShowClusteredCores: Bool {
+        let topology = viewModel.snapshot.topology
+        return topology.hasPerCoreClusterMapping
+            && coreUsages.count == topology.coreKindsByIndex.count
+    }
+
+    /// 核心拓扑摘要文案（异构芯片且核心数与观测一致时显示 `12 cores · 6P + 6E`，其余显示 `N cores`）。
+    private var coreSummaryText: String {
+        let topology = viewModel.snapshot.topology
+        let coreCount = max(coreUsages.count, topology.totalLogicalCores)
+        if topology.hasHeterogeneousSummary, coreCount == topology.totalLogicalCores {
+            return String(
+                format: NSLocalizedString("%lld cores · %lldP + %lldE", comment: ""),
+                Int64(coreCount),
+                Int64(topology.performanceCoreCount),
+                Int64(topology.efficiencyCoreCount)
+            )
+        }
+        return String(
+            format: NSLocalizedString("%lld cores", comment: ""),
+            Int64(coreCount)
+        )
+    }
+
+    /// 完整 Load Average（1/5/15m）与系统热状态悬停提示。
+    private var systemContextTooltip: String {
+        let load = String(
+            format: NSLocalizedString("Load 1m %.2f · 5m %.2f · 15m %.2f", comment: ""),
+            viewModel.snapshot.loadAverage.one,
+            viewModel.snapshot.loadAverage.five,
+            viewModel.snapshot.loadAverage.fifteen
+        )
+        if let thermalSnapshot {
+            return "\(load) · \(thermalSnapshot.publicState.localizedLabel)"
+        }
+        return load
+    }
+
+    /// 近期大头应用副标题：诚实展示当前窗口与真实有效采样覆盖时长。
+    private var recentCoverageSubtitle: String {
+        switch recentRanking.status {
+        case .collecting:
+            return String(
+                format: NSLocalizedString("%@ window · collecting…", comment: ""),
+                recentRanking.range.rawValue
+            )
+        case .partial:
+            return String(
+                format: NSLocalizedString("%@ window · %@ tracked", comment: ""),
+                recentRanking.range.rawValue,
+                Formatters.compactDuration(recentRanking.observedDuration)
+            )
+        case .complete:
+            return String(
+                format: NSLocalizedString("%@ window · complete", comment: ""),
+                recentRanking.range.rawValue
+            )
+        }
+    }
+
+    /// 无近期大头数据时的诚实空态文案键（区分后台关闭与刚开始累积）。
+    private var recentEmptyMessageKey: String {
+        if !settings.cpuAttributionInterval.isEnabled && recentRanking.range != .minute {
+            return "Background CPU attribution is off in Settings. Enable it to track top apps while the panel is closed."
+        }
+        return "Collecting app CPU consumption for this window…"
+    }
+
+    /// 非 `.nominal` 热状态时返回醒目警告徽标数据。
+    private var elevatedThermalBadge: (text: String, color: Color)? {
+        guard let state = thermalSnapshot?.publicState else { return nil }
+        switch state {
+        case .fair, .serious:
+            return (state.localizedLabel, Theme.warning)
+        case .critical:
+            return (state.localizedLabel, Theme.critical)
+        case .nominal, .unknown:
+            return nil
+        }
     }
 
     private var cpuState: String {
         if viewModel.snapshot.usage >= 0.95 { return NSLocalizedString("Critical", comment: "") }
         if viewModel.snapshot.usage >= 0.85 { return NSLocalizedString("Attention", comment: "") }
         return NSLocalizedString("Normal", comment: "")
+    }
+
+    private var cpuStateColor: Color {
+        if viewModel.snapshot.usage >= 0.95 { return Theme.critical }
+        if viewModel.snapshot.usage >= 0.85 { return Theme.warning }
+        return Theme.health
+    }
+
+    private var heroAccentTint: Color? {
+        if viewModel.snapshot.usage >= 0.95 || thermalSnapshot?.publicState == .critical {
+            return Theme.critical
+        }
+        if viewModel.snapshot.usage >= 0.85
+            || thermalSnapshot?.publicState == .fair
+            || thermalSnapshot?.publicState == .serious {
+            return Theme.warning
+        }
+        return nil
+    }
+}
+
+/// 近期大头应用列表单行：展示应用图标、名称、进程数/已退出标签、窗口均值、累计 CPU 时间及总消耗占比细条。
+private struct RecentAppCPURow: View {
+    let entry: RecentAppCPUEntry
+    let action: () -> Void
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                HStack(spacing: 7) {
+                    AppAttributionIconView(
+                        kind: entry.key.kind,
+                        bundlePath: entry.bundlePath,
+                        sampleProcess: entry.primaryActionProcess ?? entry.activeProcesses.first,
+                        size: 18
+                    )
+                    Text(entry.displayName)
+                        .font(Theme.Font.subheadline.weight(.medium))
+                        .foregroundStyle(entry.isRunningNow ? Theme.ink : Theme.secondaryInk)
+                        .lineLimit(1)
+
+                    if !entry.isRunningNow {
+                        Text("Exited")
+                            .font(Theme.Font.micro)
+                            .foregroundStyle(Theme.mutedInk)
+                            .padding(.horizontal, 4)
+                            .background(Theme.raisedStrong)
+                            .clipShape(Capsule(style: .continuous))
+                    } else if entry.maxProcessCount > 1 {
+                        Text("×\(entry.maxProcessCount)")
+                            .font(Theme.Font.microMono)
+                            .foregroundStyle(Theme.mutedInk)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text(Formatters.percent(entry.windowAverageRatio))
+                        .font(Theme.Font.caption.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .monospacedDigit()
+                        .frame(width: 46, alignment: .trailing)
+
+                    Text(Formatters.cpuTime(entry.cpuSeconds))
+                        .font(Theme.Font.microMono)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .monospacedDigit()
+                        .frame(width: 54, alignment: .trailing)
+                }
+
+                LynxProgressBar(
+                    value: entry.shareOfTotalCPU,
+                    tint: entry.isRunningNow ? Theme.cpu : Theme.secondaryInk,
+                    height: 3
+                )
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .v2InteractiveSurface()
+            .background(isHovered ? Theme.hoverFill : Color.clear)
+            .overlay {
+                if isFocused {
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(Theme.selection, lineWidth: 2)
+                        .padding(.horizontal, 2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .focused($isFocused)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(
+            String(
+                format: NSLocalizedString("%@, average %@, CPU time %@", comment: ""),
+                entry.displayName,
+                Formatters.percent(entry.windowAverageRatio),
+                Formatters.cpuTime(entry.cpuSeconds)
+            )
+        )
+        .accessibilityHint(NSLocalizedString("Opens application CPU consumption details", comment: ""))
+    }
+}
+
+/// 此刻瞬时视图下的按应用聚合单行。
+private struct LiveAppCPURow: View {
+    let entry: LiveAppCPUEntry
+    let action: () -> Void
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                AppAttributionIconView(
+                    kind: entry.key.kind,
+                    bundlePath: entry.bundlePath,
+                    sampleProcess: entry.primaryActionProcess ?? entry.processes.first,
+                    size: 18
+                )
+                Text(entry.displayName)
+                    .font(Theme.Font.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                if entry.processCount > 1 {
+                    Text("×\(entry.processCount)")
+                        .font(Theme.Font.microMono)
+                        .foregroundStyle(Theme.mutedInk)
+                }
+                Spacer(minLength: 4)
+                Text(entry.cpuUsage.map { Formatters.percent($0) } ?? NSLocalizedString("—", comment: ""))
+                    .font(Theme.Font.caption.weight(.medium))
+                    .foregroundStyle(Theme.ink)
+                    .monospacedDigit()
+                    .frame(width: 52, alignment: .trailing)
+                Text(Formatters.bytes(entry.memoryBytes))
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Theme.secondaryInk)
+                    .monospacedDigit()
+                    .frame(width: 64, alignment: .trailing)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .v2InteractiveSurface()
+            .background(isHovered ? Theme.hoverFill : Color.clear)
+            .overlay {
+                if isFocused {
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(Theme.selection, lineWidth: 2)
+                        .padding(.horizontal, 2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .focused($isFocused)
+        .onHover { isHovered = $0 }
+        .accessibilityHint(NSLocalizedString("Opens application details", comment: ""))
+    }
+}
+
+/// Apple Silicon P-Core / E-Core 分组瞬时核心分布视图。
+private struct ClusteredCoreDistribution: View {
+    let usages: [Double]
+    let coreKinds: [CPUCoreKind]
+
+    private var performanceCores: [(index: Int, usage: Double)] {
+        zip(usages.indices, usages).compactMap { index, usage in
+            coreKinds.indices.contains(index) && coreKinds[index] == .performance
+                ? (index, usage)
+                : nil
+        }
+    }
+
+    private var efficiencyCores: [(index: Int, usage: Double)] {
+        zip(usages.indices, usages).compactMap { index, usage in
+            coreKinds.indices.contains(index) && coreKinds[index] == .efficiency
+                ? (index, usage)
+                : nil
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            clusterRow(titleKey: "P-Cores", cores: performanceCores)
+            clusterRow(titleKey: "E-Cores", cores: efficiencyCores)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Logical cores")
+    }
+
+    /// 渲染单个核心集群（名称、集群均值 % 与横向 28pt 核心圆环）。
+    private func clusterRow(titleKey: String, cores: [(index: Int, usage: Double)]) -> some View {
+        let average = cores.isEmpty
+            ? 0
+            : cores.reduce(0) { $0 + CoreUtilizationBand.normalized($1.usage) } / Double(cores.count)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(LocalizedStringKey(titleKey))
+                    .font(Theme.Font.micro.weight(.semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+                Text(Formatters.percent(average))
+                    .font(Theme.Font.microMono)
+                    .foregroundStyle(Theme.mutedInk)
+                    .monospacedDigit()
+            }
+            ScrollView(.horizontal) {
+                HStack(alignment: .bottom, spacing: CoreGaugeLayout.itemSpacing) {
+                    ForEach(cores, id: \.index) { item in
+                        CoreUtilizationGauge(coreIndex: item.index, usage: item.usage)
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+        }
     }
 }
 

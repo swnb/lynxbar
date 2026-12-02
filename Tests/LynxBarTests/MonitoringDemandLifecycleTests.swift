@@ -114,10 +114,17 @@ final class MonitoringDemandLifecycleTests: XCTestCase {
         let firstToken = coordinator.acquire(module: .cpu, reason: .panel(.cpu), owner: owner)
         try? await Task.sleep(for: .milliseconds(400))
 
-        let historyBeforeStop = viewModel.historyResult
+        // `CPUViewModel.selectedRange` 默认指向 `.hour`（15 秒聚合桶），400ms 内的两次采样会落入
+        // 同一个 15 秒桶；未聚合的逐样本历史由 `recentHistory`（`.minute`）承载，用于精确锁住
+        // 「restart 立即采到新样本且保留 stop 之前的历史点」这一不变量。
+        let recentBeforeStop = viewModel.recentHistory
         XCTAssertFalse(
-            historyBeforeStop.points.isEmpty,
+            recentBeforeStop.points.isEmpty,
             "前置条件：停止前必须已经发生真实采样，否则后面的断言锁不住任何东西"
+        )
+        XCTAssertFalse(
+            viewModel.historyResult.points.isEmpty,
+            "前置条件：默认聚合窗口也应已记录首个桶"
         )
 
         firstToken.cancel()
@@ -128,13 +135,13 @@ final class MonitoringDemandLifecycleTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(400))
 
         XCTAssertGreaterThan(
-            viewModel.historyResult.points.count,
-            historyBeforeStop.points.count,
+            viewModel.recentHistory.points.count,
+            recentBeforeStop.points.count,
             "经 coordinator 重新需求后必须立即采到新样本，不能等 10 秒间隔"
         )
         XCTAssertEqual(
-            Array(viewModel.historyResult.points.prefix(historyBeforeStop.points.count)),
-            historyBeforeStop.points,
+            Array(viewModel.recentHistory.points.prefix(recentBeforeStop.points.count)),
+            recentBeforeStop.points,
             "restart 不得丢弃 stop 之前已积累的历史"
         )
 

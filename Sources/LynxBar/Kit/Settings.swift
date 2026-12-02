@@ -141,6 +141,9 @@ final class Settings: ObservableObject {
     /// Allowed low-frequency background refresh intervals for Battery and GPU modules.
     static let hardwareBackgroundRefreshIntervals: [ScheduledRefreshInterval] = ScheduledRefreshModule.battery.allowedIntervals
 
+    /// Allowed background attribution sampling intervals for recent top CPU apps history.
+    static let cpuAttributionIntervals: [ScheduledRefreshInterval] = ScheduledRefreshModule.cpuAttribution.allowedIntervals
+
     private static let xctestSuiteName = "com.swnb.LynxBar.xctest.\(ProcessInfo.processInfo.processIdentifier)"
     private static let xctestDefaultStore: UserDefaults = {
         let suite = UserDefaults(suiteName: xctestSuiteName) ?? UserDefaults()
@@ -186,6 +189,7 @@ final class Settings: ObservableObject {
         static let publicIPRefreshInterval = "network.publicIP.refreshInterval"
         static let batteryBackgroundRefreshInterval = "battery.backgroundRefreshInterval"
         static let gpuBackgroundRefreshInterval = "gpu.backgroundRefreshInterval"
+        static let cpuAttributionInterval = "process.cpuAttribution.interval"
     }
 
     private enum AIUsageSyncTarget: Equatable {
@@ -346,6 +350,9 @@ final class Settings: ObservableObject {
     /// Optional low-frequency background refresh cadence for GPU telemetry (`.off` by default).
     @NormalizedPublished var gpuBackgroundRefreshInterval: ScheduledRefreshInterval
 
+    /// Lightweight background attribution cadence for recent CPU top apps (`.thirtySeconds` by default).
+    @NormalizedPublished var cpuAttributionInterval: ScheduledRefreshInterval
+
     /// 允许测试使用隔离的 UserDefaults suite；XCTest 宿主默认隔离，生产单例使用 standard。
     init(defaults: UserDefaults = Settings.makeDefaultStore()) {
         self.defaults = defaults
@@ -462,6 +469,18 @@ final class Settings: ObservableObject {
                 fallback: ScheduledRefreshModule.gpu.defaultInterval
             )
         }
+        let initialCPUAttributionInterval = ScheduledRefreshInterval.validated(
+            (defaults.object(forKey: Key.cpuAttributionInterval) as? NSNumber)?.doubleValue,
+            allowed: Self.cpuAttributionIntervals,
+            fallback: ScheduledRefreshModule.cpuAttribution.defaultInterval
+        )
+        self._cpuAttributionInterval = NormalizedPublished(wrappedValue: initialCPUAttributionInterval) {
+            ScheduledRefreshInterval.validated(
+                $0.rawValue,
+                allowed: Self.cpuAttributionIntervals,
+                fallback: ScheduledRefreshModule.cpuAttribution.defaultInterval
+            )
+        }
 
         self._updateInterval.onCommit = { defaults.set($0, forKey: Key.updateInterval) }
         self._processTopN.onCommit = { defaults.set($0, forKey: Key.processTopN) }
@@ -470,6 +489,7 @@ final class Settings: ObservableObject {
         self._publicIPRefreshInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.publicIPRefreshInterval) }
         self._batteryBackgroundRefreshInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.batteryBackgroundRefreshInterval) }
         self._gpuBackgroundRefreshInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.gpuBackgroundRefreshInterval) }
+        self._cpuAttributionInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.cpuAttributionInterval) }
     }
 
     /// 修改一个槽时交换重复项，保持用户选择的有序三槽，而不是静默丢弃另一槽。

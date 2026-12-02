@@ -5,6 +5,7 @@ import Foundation
 /// 统一的分钟/小时级定时更新间隔枚举，用于 AI 额度、公网 IP 及可选硬件模块的后台低频刷新。
 enum ScheduledRefreshInterval: TimeInterval, CaseIterable, Identifiable, Sendable {
     case off = 0
+    case thirtySeconds = 30
     case oneMinute = 60
     case fiveMinutes = 300
     case tenMinutes = 600
@@ -26,6 +27,7 @@ enum ScheduledRefreshInterval: TimeInterval, CaseIterable, Identifiable, Sendabl
     var shortLabelKey: String {
         switch self {
         case .off: return "Off"
+        case .thirtySeconds: return "30 sec"
         case .oneMinute: return "1 min"
         case .fiveMinutes: return "5 min"
         case .tenMinutes: return "10 min"
@@ -45,6 +47,7 @@ enum ScheduledRefreshInterval: TimeInterval, CaseIterable, Identifiable, Sendabl
     var scheduleLabelKey: String {
         switch self {
         case .off: return "Refresh on open"
+        case .thirtySeconds: return "Every 30 seconds"
         case .oneMinute: return "Every 1 minute"
         case .fiveMinutes: return "Every 5 minutes"
         case .tenMinutes: return "Every 10 minutes"
@@ -77,6 +80,8 @@ enum ScheduledRefreshModule: String, CaseIterable, Identifiable, Sendable {
     case aiUsage
     case battery
     case gpu
+    /// 面板关闭后的轻量级后台进程 CPU 归因采样，用于支撑 CPU 近期大头应用分布。
+    case cpuAttribution
 
     /// 稳定的 `Identifiable` 标识。
     var id: Self { self }
@@ -87,16 +92,19 @@ enum ScheduledRefreshModule: String, CaseIterable, Identifiable, Sendable {
         case .aiUsage: return .aiUsage
         case .battery: return .battery
         case .gpu: return .gpu
+        case .cpuAttribution: return .process
         }
     }
 
-    /// 该模块允许用户选择的分钟/小时级定时更新档位。
+    /// 该模块允许用户选择的后台定时更新档位。
     var allowedIntervals: [ScheduledRefreshInterval] {
         switch self {
         case .aiUsage:
             return [.off, .oneMinute, .fiveMinutes, .fifteenMinutes, .thirtyMinutes, .oneHour]
         case .battery, .gpu:
             return [.off, .oneMinute, .fiveMinutes, .fifteenMinutes, .thirtyMinutes]
+        case .cpuAttribution:
+            return [.off, .thirtySeconds, .oneMinute, .fiveMinutes]
         }
     }
 
@@ -105,6 +113,7 @@ enum ScheduledRefreshModule: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .aiUsage: return .fiveMinutes
         case .battery, .gpu: return .off
+        case .cpuAttribution: return .thirtySeconds
         }
     }
 }
@@ -134,6 +143,7 @@ final class ScheduledRefreshCoordinator: MonitoringDemandOwner {
         var aiUsageInterval: ScheduledRefreshInterval
         var batteryInterval: ScheduledRefreshInterval
         var gpuInterval: ScheduledRefreshInterval
+        var cpuAttributionInterval: ScheduledRefreshInterval
 
         var anyAIUsageEnabled: Bool {
             claudeEnabled || codexEnabled || antigravityEnabled
@@ -183,7 +193,8 @@ final class ScheduledRefreshCoordinator: MonitoringDemandOwner {
             antigravityEnabled: settings.antigravityUsageEnabled,
             aiUsageInterval: settings.aiUsageRefreshInterval,
             batteryInterval: settings.batteryBackgroundRefreshInterval,
-            gpuInterval: settings.gpuBackgroundRefreshInterval
+            gpuInterval: settings.gpuBackgroundRefreshInterval,
+            cpuAttributionInterval: settings.cpuAttributionInterval
         )
         subscribeToSettings()
     }
@@ -310,6 +321,15 @@ final class ScheduledRefreshCoordinator: MonitoringDemandOwner {
                 self?.reconcileLeases()
             }
             .store(in: &cancellables)
+
+        settings.$cpuAttributionInterval
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] interval in
+                self?.mirror.cpuAttributionInterval = interval
+                self?.reconcileLeases()
+            }
+            .store(in: &cancellables)
     }
 
     /// 根据当前设置镜像对所有注册模块逐一对齐 `.scheduledRefresh` 租约（只增删变更项，不抖动既有租约）。
@@ -338,6 +358,8 @@ final class ScheduledRefreshCoordinator: MonitoringDemandOwner {
             return mirror.batteryInterval.isEnabled
         case .gpu:
             return mirror.gpuInterval.isEnabled
+        case .cpuAttribution:
+            return mirror.cpuAttributionInterval.isEnabled
         }
     }
 }
