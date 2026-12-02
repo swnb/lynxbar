@@ -164,6 +164,53 @@ final class MemoryRedesignTests: XCTestCase {
         XCTAssertLessThanOrEqual(scaled, 10.0 * 1_073_741_824.0)
     }
 
+    /// 验证 `MemoryPanelPresentation` 的内存构成比例归一化与 `swapUsed / swapTotal` 状态副文案。
+    func testMemoryCompositionSegmentsAndSwapDetailFormatting() {
+        let snapshot = MemorySnapshot(
+            total: 16 * 1_073_741_824,
+            appMemory: 6 * 1_073_741_824,
+            wired: 2 * 1_073_741_824,
+            compressed: 2 * 1_073_741_824,
+            cached: 4 * 1_073_741_824,
+            free: 2 * 1_073_741_824,
+            swapUsed: 3 * 1_073_741_824,
+            swapTotal: 4 * 1_073_741_824,
+            usage: 10.0 / 16.0
+        )
+
+        let segments = MemoryPanelPresentation.compositionSegments(for: snapshot)
+        XCTAssertEqual(segments.map(\.kind), [.app, .wired, .compressed, .cached, .free])
+        let totalFraction = segments.reduce(0.0) { $0 + $1.fraction }
+        XCTAssertEqual(totalFraction, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(segments[3].fraction, 0.25, accuracy: 0.0001) // Cached 4/16
+
+        let emptySegments = MemoryPanelPresentation.compositionSegments(for: MemorySnapshot())
+        XCTAssertTrue(emptySegments.allSatisfy { $0.fraction == 0 })
+
+        let lowSwap = MemoryPanelPresentation.swapDetailText(swapUsed: 512 * 1_048_576, swapTotal: 2 * 1_073_741_824)
+        XCTAssertNotNil(lowSwap)
+        XCTAssertTrue(lowSwap?.contains("2.0 GB") == true)
+
+        let elevatedSwap = MemoryPanelPresentation.swapDetailText(swapUsed: 3 * 1_073_741_824, swapTotal: 4 * 1_073_741_824)
+        XCTAssertTrue(elevatedSwap?.contains("4.0 GB") == true)
+        XCTAssertTrue(elevatedSwap?.contains("·") == true)
+
+        XCTAssertNil(MemoryPanelPresentation.swapDetailText(swapUsed: 0, swapTotal: 0))
+    }
+
+    /// 回归锁：`MemoryPanelView` 源码中不得再出现越界的 CPU 排序切换（`ProcessListView.Metric` / `byCpu`）。
+    func testMemoryPanelViewRemovesCPUSortToggle() throws {
+        let testFile = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let panelURL = repoRoot.appendingPathComponent("Sources/LynxBar/Modules/Memory/MemoryPanelView.swift")
+        let source = try String(contentsOf: panelURL, encoding: .utf8)
+        XCTAssertFalse(source.contains("processViewModel.byCpu"), "MemoryPanelView must not switch to CPU process ranking")
+        XCTAssertFalse(source.contains("ProcessListView.Metric"), "MemoryPanelView must not retain legacy CPU/Memory sort switcher")
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(2),
         predicate: @MainActor () -> Bool
