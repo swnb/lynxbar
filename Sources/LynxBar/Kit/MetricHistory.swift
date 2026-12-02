@@ -24,6 +24,7 @@ enum HistoryRange: String, CaseIterable, Codable, Sendable, Identifiable {
 enum MetricSeries: String, Codable, Sendable, CaseIterable {
     case cpuUsage
     case memoryUsage
+    case memorySwapUsed
     case diskCapacityUsage
     case diskRead
     case diskWrite

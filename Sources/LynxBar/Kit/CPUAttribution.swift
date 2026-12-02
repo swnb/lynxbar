@@ -191,6 +191,42 @@ struct LiveAppCPUEntry: Identifiable, Sendable, Equatable {
     }
 }
 
+/// 内存页按应用聚合的实时占用条目，合并多进程应用（如浏览器/IDE 及其 Helper）的全部常驻物理内存。
+struct LiveAppMemoryEntry: Identifiable, Sendable, Equatable {
+    let key: AppAttributionKey
+    let displayName: String
+    let bundlePath: String?
+    /// 当前帧归属该应用的全部存活进程常驻内存之和（字节，溢出饱和）。
+    let memoryBytes: UInt64
+    /// 辅助展示的瞬时 CPU 占比（整机 `0...1` 口径），不参与内存排行排序。
+    let cpuUsage: Double?
+    /// 当前活跃归属该应用的进程数量。
+    let processCount: Int
+    /// 按内存占用降序排列的活跃子进程列表。
+    let processes: [DisplayProcess]
+    /// 若存在可安全处置的主 GUI 进程实例，用于直达 `ProcessRemediationSheet`。
+    let primaryActionProcess: DisplayProcess?
+
+    var id: String { key.rawKey }
+
+    /// 计算该应用内存占整机物理内存的比例（`0...1`）。
+    func shareOfSystemMemory(totalSystemMemory: UInt64) -> Double {
+        guard totalSystemMemory > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(memoryBytes) / Double(totalSystemMemory)))
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.key == rhs.key
+            && lhs.displayName == rhs.displayName
+            && lhs.bundlePath == rhs.bundlePath
+            && lhs.memoryBytes == rhs.memoryBytes
+            && lhs.cpuUsage == rhs.cpuUsage
+            && lhs.processCount == rhs.processCount
+            && lhs.processes.map(\.pid) == rhs.processes.map(\.pid)
+            && lhs.primaryActionProcess?.pid == rhs.primaryActionProcess?.pid
+    }
+}
+
 /// 已解析的 `.app` 包元数据，缓存后避免高频重读磁盘 `Info.plist`。
 struct AppBundleMetadata: Sendable, Equatable {
     let bundleIdentifier: String?
