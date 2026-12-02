@@ -957,3 +957,31 @@
 "CPU top apps attribution interval" = "CPU 近期大头后台归因间隔";
 "Local aggregates while panel is closed" = "面板关闭时本地有界聚合";
 "Enable Show public IP in Privacy" = "请先在「隐私」中开启显示公网 IP";
+
+/* P1-A 内存、网络与概览升级 */
+"Usage" = "用量";
+"Swap trend" = "Swap 趋势";
+"Swap history" = "Swap 历史";
+"%@ of RAM" = "占物理内存 %@";
+"Top memory apps" = "内存大头应用";
+"Top memory processes" = "高内存进程";
+"App %@, Cached %@, Free %@" = "应用 %@，缓存 %@，可用 %@";
+"%@, memory %@" = "%@，内存 %@";
+"Opens application memory details" = "打开该应用的内存占用详情";
+"Memory footprint" = "内存占用";
+"Resident" = "常驻内存";
+"Share of RAM" = "占总内存";
+"Down" = "下载";
+"Up" = "上传";
+"Peak ↓ %@ · ↑ %@" = "峰值 ↓ %@ · ↑ %@";
+"VPN active (%@)" = "VPN 已连接（%@）";
+"VPN tunnel traffic may differ from physical primary-interface totals" = "VPN 隧道流量可能与物理主接口统计存在差异";
+"IPv6" = "IPv6";
+"Network activity" = "网络活动";
+"Session total" = "本次会话累计";
+"Session (%@)" = "本次会话（%@）";
+"Executable path" = "可执行路径";
+"Inspect without changing the process" = "仅检查，不改动该进程";
+"Opens process network details" = "打开该进程的网络流量详情";
+"Hidden in bottom bar" = "已在底栏隐藏";
+"Back to Overview" = "返回概览";
