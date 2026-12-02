@@ -702,6 +702,17 @@ enum ProcessProvider {
         return resolved.isEmpty ? nil : resolved
     }
 
+    /// 按需单次读取指定 PID 的当前常驻物理内存字节数（`PROC_PIDTASKINFO`），不可读或已退出时返回 `nil`，绝不伪造为 0。
+    static func residentMemoryBytes(for pid: Int32) -> UInt64? {
+        guard pid > 0 else { return nil }
+        var taskInfo = proc_taskinfo()
+        let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, taskSize) > 0 else {
+            return nil
+        }
+        return UInt64(taskInfo.pti_resident_size)
+    }
+
     private static func kernelIdentity(pid: Int32, bsdInfo: inout proc_bsdinfo, name: String) -> ProcessKernelIdentity? {
         guard bsdInfo.pbi_start_tvsec > 0, bsdInfo.pbi_start_tvusec < 1_000_000 else { return nil }
         return ProcessKernelIdentity(pid: pid,

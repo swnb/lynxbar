@@ -1,29 +1,52 @@
 import Charts
 import SwiftUI
 
-/// 字节量级历史曲线的纵轴上界计算辅助（纯函数，便于单测验证 0 样本与超大字节边界）。
+/// 字节量级历史曲线的纵轴上界与安全类型转换辅助（纯函数，便于单测验证 0 样本与超大字节/非有限值边界）。
 enum BytesHistoryChartScale {
     /// 默认最小纵轴上界（512 MiB），避免 Swap 为 0 时刻度退化为无意义的 `0..1 B`。
     static let defaultMinimumUpperBound: Double = 512 * 1_048_576
+    /// 可无崩溃转换回 `UInt64` 的最大有限 `Double` 上界（`Double(UInt64.max).nextDown`）。
+    static let maxSafeByteDouble: Double = Double(UInt64.max).nextDown
 
-    /// 计算大于等于 `minimumUpperBound` 且按二进制友好步进取整的纵轴上界。
+    /// 将任意 `Double` 饱和转换为 `UInt64` 字节数：`NaN` 与非正数归 `0`，`+Infinity` 或超过 `2^64` 饱和为 `UInt64.max`。
+    static func clampedBytes(_ value: Double) -> UInt64 {
+        guard !value.isNaN, value > 0 else { return 0 }
+        guard value.isFinite, value < maxSafeByteDouble else { return .max }
+        return UInt64(value)
+    }
+
+    /// 计算大于等于 `minimumUpperBound` 且按二进制友好步进取整的有限纵轴上界（严格有界于 `maxSafeByteDouble`）。
     static func upperBound(
         for points: [MetricPoint],
         minimumUpperBound: Double = defaultMinimumUpperBound
     ) -> Double {
-        let floorBound = minimumUpperBound.isFinite && minimumUpperBound > 0
-            ? minimumUpperBound
-            : defaultMinimumUpperBound
-        let observedMax = points.map(\.value).filter(\.isFinite).max() ?? 0
-        let target = max(floorBound, observedMax * 1.15)
+        let floorBound: Double
+        if minimumUpperBound.isFinite, minimumUpperBound > 0 {
+            floorBound = min(maxSafeByteDouble, minimumUpperBound)
+        } else {
+            floorBound = defaultMinimumUpperBound
+        }
+        let observedMax = points.lazy
+            .map(\.value)
+            .filter { $0.isFinite && $0 >= 0 }
+            .map { min(maxSafeByteDouble, $0) }
+            .max() ?? 0
+        let paddedMax: Double = observedMax > maxSafeByteDouble / 1.15
+            ? maxSafeByteDouble
+            : observedMax * 1.15
+        let target = min(maxSafeByteDouble, max(floorBound, paddedMax))
         let gib = 1_073_741_824.0
         let mib = 1_048_576.0
         if target >= gib {
             let scaledGiB = NetworkChartScalePolicy.niceUpperBound(for: target / gib)
-            return scaledGiB * gib
+            let candidate = scaledGiB * gib
+            guard candidate.isFinite, candidate > 0 else { return maxSafeByteDouble }
+            return min(maxSafeByteDouble, max(floorBound, candidate))
         }
         let scaledMiB = NetworkChartScalePolicy.niceUpperBound(for: target / mib)
-        return max(floorBound, scaledMiB * mib)
+        let candidate = scaledMiB * mib
+        guard candidate.isFinite, candidate > 0 else { return floorBound }
+        return min(maxSafeByteDouble, max(floorBound, candidate))
     }
 }
 
@@ -108,7 +131,7 @@ struct BytesHistoryChart: View {
                         .foregroundStyle(Theme.chartGrid)
                     AxisValueLabel {
                         if let number = value.as(Double.self) {
-                            Text(Formatters.bytes(UInt64(max(0, number))))
+                            Text(Formatters.bytes(BytesHistoryChartScale.clampedBytes(number)))
                                 .font(Theme.Font.micro)
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         }
@@ -249,8 +272,9 @@ struct BytesHistoryChart: View {
     }
 
     private var accessibilityValueText: String {
-        let latest = result.points.last.map { Formatters.bytes(UInt64(max(0, $0.value))) }
-            ?? NSLocalizedString("No samples", comment: "")
+        let latest = result.points.last.map {
+            Formatters.bytes(BytesHistoryChartScale.clampedBytes($0.value))
+        } ?? NSLocalizedString("No samples", comment: "")
         return "\(latest), \(historySubtitle(result))"
     }
 }

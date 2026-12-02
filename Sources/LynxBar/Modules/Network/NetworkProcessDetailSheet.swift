@@ -1,62 +1,143 @@
 import AppKit
 import SwiftUI
 
-/// 网络进程详情弹窗：展示当前实时上下行速率、本次观测会话累计流量、按需读取的可执行路径，并支持无缝进入安全处置流程。
+/// 网络进程详情页单次检查结果：仅在内核身份与 `nettop` 进程名核验一致时才绑定可执行路径与安全处置对象。
+struct NetworkProcessInspectionResult: Sendable {
+    let executablePath: String?
+    let actionProcess: DisplayProcess?
+}
+
+/// 绑定 `(pid, rawProcessName)` 的检查触发键，防止同 PID 被新进程复用后继续沿用旧进程的路径与身份。
+private struct NetworkProcessInspectionKey: Hashable {
+    let pid: Int32
+    let rawProcessName: String
+}
+
+/// 网络进程详情弹窗：展示当前实时上下行速率、本次观测会话累计流量、按需核验后的可执行路径，并支持无缝进入安全处置流程。
 struct NetworkProcessDetailSheet: View {
     let usage: NetworkProcessProvider.Usage
     let sessionStartedAt: Date?
     let remediationContextProvider: @MainActor () -> ProcessRemediationContext
-    private let executablePathLookup: (Int32) -> String?
-    private let actionProcessResolver: @MainActor (NetworkProcessProvider.Usage) -> DisplayProcess?
+    private let inspector: @MainActor (NetworkProcessProvider.Usage) -> NetworkProcessInspectionResult
     private let now: () -> Date
 
     @Environment(\.dismiss) private var dismiss
-    @State private var executablePath: String?
-    @State private var resolvedProcess: DisplayProcess?
+    @State private var inspectionResult = NetworkProcessInspectionResult(
+        executablePath: nil,
+        actionProcess: nil
+    )
+    @State private var highWaterDownloadBytes: UInt64 = 0
+    @State private var highWaterUploadBytes: UInt64 = 0
     @State private var selectedProcessForRemediation: DisplayProcess?
 
-    /// 构造网络进程详情弹窗；默认仅在展示时按需执行单次 `proc_pidpath` 与内核身份解析，无后台轮询。
+    /// 构造网络进程详情弹窗；默认仅在展示时按需执行单次身份核验、`proc_pidpath` 与常驻内存读取，无后台轮询。
     init(
         usage: NetworkProcessProvider.Usage,
         sessionStartedAt: Date?,
         remediationContextProvider: @escaping @MainActor () -> ProcessRemediationContext,
-        executablePathLookup: ((Int32) -> String?)? = nil,
-        actionProcessResolver: (@MainActor (NetworkProcessProvider.Usage) -> DisplayProcess?)? = nil,
+        inspector: (@MainActor (NetworkProcessProvider.Usage) -> NetworkProcessInspectionResult)? = nil,
         now: (() -> Date)? = nil
     ) {
         self.usage = usage
         self.sessionStartedAt = sessionStartedAt
         self.remediationContextProvider = remediationContextProvider
-        self.executablePathLookup = executablePathLookup ?? { ProcessProvider.executablePath(for: $0) }
-        self.actionProcessResolver = actionProcessResolver ?? { Self.resolveActionProcess(for: $0) }
+        self.inspector = inspector ?? { Self.inspectProcess(for: $0) }
         self.now = now ?? { Date() }
+        _highWaterDownloadBytes = State(initialValue: usage.sessionDownloadBytes)
+        _highWaterUploadBytes = State(initialValue: usage.sessionUploadBytes)
     }
 
-    /// 按需单次读取目标 PID 的内核身份与 GUI 应用快照，构造可交给 `ProcessRemediationSheet` 评估资格的 `DisplayProcess`。
+    /// 核验内核进程名、应用本地化名或可执行文件名是否与 `nettop` 原始进程名一致（兼容 `nettop` / `pbi_name` 截断），防止 PID 复用错绑。
+    static func matchesProcessIdentity(
+        usage: NetworkProcessProvider.Usage,
+        kernelIdentity: ProcessKernelIdentity,
+        application: RunningApplicationSnapshot?,
+        executablePath: String?
+    ) -> Bool {
+        let observedRaw = usage.rawProcessName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !observedRaw.isEmpty else { return false }
+
+        var candidates: [String] = [kernelIdentity.name]
+        if let path = executablePath {
+            let basename = URL(fileURLWithPath: path).lastPathComponent
+            if !basename.isEmpty { candidates.append(basename) }
+        }
+        if let localized = application?.localizedName, !localized.isEmpty {
+            candidates.append(localized)
+        }
+        if let executableName = application?.executableURL?.lastPathComponent, !executableName.isEmpty {
+            candidates.append(executableName)
+        }
+
+        return candidates.contains { rawCandidate in
+            let candidate = rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !candidate.isEmpty else { return false }
+            return candidate == observedRaw
+                || candidate.hasPrefix(observedRaw)
+                || observedRaw.hasPrefix(candidate)
+        }
+    }
+
+    /// 按需单次读取并核验目标 PID 的应用快照、内核身份、可执行路径与真实常驻内存。
+    /// 遵循与 `SystemRunningApplicationController` 一致的采集顺序：先获取 GUI 应用对象，再读内核身份，最后核验进程名一致性。
     @MainActor
-    static func resolveActionProcess(
+    static func inspectProcess(
         for usage: NetworkProcessProvider.Usage,
-        identityLookup: (Int32) -> ProcessKernelIdentity? = { ProcessProvider.identity(for: $0) },
         applicationLookup: @MainActor (Int32) -> RunningApplicationSnapshot? = {
             SystemRunningApplicationController().snapshot(for: $0)
+        },
+        identityLookup: (Int32) -> ProcessKernelIdentity? = { ProcessProvider.identity(for: $0) },
+        executablePathLookup: (Int32) -> String? = { ProcessProvider.executablePath(for: $0) },
+        memoryBytesLookup: (Int32) -> UInt64? = { ProcessProvider.residentMemoryBytes(for: $0) }
+    ) -> NetworkProcessInspectionResult {
+        // 严格先采集 GUI 应用快照再读内核身份，与 SystemRunningApplicationController 保持一致顺序。
+        let application = applicationLookup(usage.pid)
+        guard let kernelIdentity = identityLookup(usage.pid) else {
+            return NetworkProcessInspectionResult(executablePath: nil, actionProcess: nil)
         }
-    ) -> DisplayProcess? {
-        guard let kernelIdentity = identityLookup(usage.pid) else { return nil }
+        let path = executablePathLookup(usage.pid)
+        guard matchesProcessIdentity(
+            usage: usage,
+            kernelIdentity: kernelIdentity,
+            application: application,
+            executablePath: path
+        ) else {
+            return NetworkProcessInspectionResult(executablePath: nil, actionProcess: nil)
+        }
+
+        // 仅在能够读取真实常驻内存时才构造用于 ProcessRemediationSheet 的 DisplayProcess，绝不伪造 0 B 内存。
+        guard let residentBytes = memoryBytesLookup(usage.pid) else {
+            return NetworkProcessInspectionResult(executablePath: path, actionProcess: nil)
+        }
+
         let identity = ProcessProvider.ProcessIdentity(
             pid: kernelIdentity.pid,
             startTime: kernelIdentity.startTime.seconds
         )
-        let actionTarget = applicationLookup(usage.pid).map {
+        let actionTarget = application.map {
             ProcessActionTarget(process: kernelIdentity, application: $0)
         }
-        return DisplayProcess(
+        let displayProcess = DisplayProcess(
             pid: usage.pid,
             name: usage.name,
             cpuUsage: nil,
-            memoryBytes: 0,
+            memoryBytes: residentBytes,
             identity: identity,
             actionTarget: actionTarget
         )
+        return NetworkProcessInspectionResult(executablePath: path, actionProcess: displayProcess)
+    }
+
+    private var inspectionKey: NetworkProcessInspectionKey {
+        NetworkProcessInspectionKey(pid: usage.pid, rawProcessName: usage.rawProcessName)
+    }
+
+    private var displayedSessionDownloadBytes: UInt64 {
+        max(highWaterDownloadBytes, usage.sessionDownloadBytes)
+    }
+
+    private var displayedSessionUploadBytes: UInt64 {
+        max(highWaterUploadBytes, usage.sessionUploadBytes)
     }
 
     var body: some View {
@@ -67,7 +148,7 @@ struct NetworkProcessDetailSheet: View {
                 VStack(alignment: .leading, spacing: 12) {
                     activityCard
                     sessionTotalsCard
-                    if let executablePath {
+                    if let executablePath = inspectionResult.executablePath {
                         executablePathCard(executablePath)
                     }
                     actionsCard
@@ -78,9 +159,20 @@ struct NetworkProcessDetailSheet: View {
         .frame(width: 460, height: 420)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
-        .task(id: usage.pid) {
-            executablePath = executablePathLookup(usage.pid)
-            resolvedProcess = actionProcessResolver(usage)
+        .task(id: inspectionKey) {
+            highWaterDownloadBytes = usage.sessionDownloadBytes
+            highWaterUploadBytes = usage.sessionUploadBytes
+            inspectionResult = inspector(usage)
+        }
+        .onChange(of: usage.sessionDownloadBytes) { _, newValue in
+            if newValue > highWaterDownloadBytes {
+                highWaterDownloadBytes = newValue
+            }
+        }
+        .onChange(of: usage.sessionUploadBytes) { _, newValue in
+            if newValue > highWaterUploadBytes {
+                highWaterUploadBytes = newValue
+            }
         }
         .sheet(item: $selectedProcessForRemediation) { process in
             ProcessRemediationSheet(
@@ -109,7 +201,7 @@ struct NetworkProcessDetailSheet: View {
         .padding(16)
     }
 
-    /// 实时下载/上传速率汇总卡片，并按需衔接 `Inspect & Manage…` 安全处置入口。
+    /// 实时下载/上传速率汇总卡片，并在通过身份核验与真实内存读取后衔接 `Inspect & Manage…` 入口。
     private var activityCard: some View {
         V2Card {
             VStack(alignment: .leading, spacing: 10) {
@@ -117,13 +209,13 @@ struct NetworkProcessDetailSheet: View {
                     Text("Network activity")
                         .font(Theme.Font.subheadline.weight(.semibold))
                     Spacer()
-                    if let resolvedProcess {
+                    if let actionProcess = inspectionResult.actionProcess {
                         LynxActionPillButton(
                             title: "Inspect & Manage…",
                             tint: Theme.networkInput,
                             isProminent: true
                         ) {
-                            selectedProcessForRemediation = resolvedProcess
+                            selectedProcessForRemediation = actionProcess
                         }
                     }
                 }
@@ -144,7 +236,7 @@ struct NetworkProcessDetailSheet: View {
         }
     }
 
-    /// 本次观测会话内的累计下载与上传总量卡片。
+    /// 本次观测会话内的累计下载与上传总量卡片（保持单调不回退）。
     private var sessionTotalsCard: some View {
         V2Card {
             VStack(alignment: .leading, spacing: 10) {
@@ -159,12 +251,12 @@ struct NetworkProcessDetailSheet: View {
                 HStack(spacing: 8) {
                     metricColumn(
                         title: "Downloaded",
-                        value: Formatters.bytes(usage.sessionDownloadBytes),
+                        value: Formatters.bytes(displayedSessionDownloadBytes),
                         tint: Theme.networkInput
                     )
                     metricColumn(
                         title: "Uploaded",
-                        value: Formatters.bytes(usage.sessionUploadBytes),
+                        value: Formatters.bytes(displayedSessionUploadBytes),
                         tint: Theme.networkOutput
                     )
                 }
@@ -173,7 +265,7 @@ struct NetworkProcessDetailSheet: View {
         }
     }
 
-    /// 按需读取的进程可执行文件绝对路径（支持选中复制）。
+    /// 按需读取并通过身份核验的进程可执行文件绝对路径（支持选中复制）。
     private func executablePathCard(_ path: String) -> some View {
         V2Card {
             VStack(alignment: .leading, spacing: 6) {

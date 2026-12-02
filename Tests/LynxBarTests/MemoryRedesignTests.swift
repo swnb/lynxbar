@@ -211,6 +211,107 @@ final class MemoryRedesignTests: XCTestCase {
         XCTAssertFalse(source.contains("ProcessListView.Metric"), "MemoryPanelView must not retain legacy CPU/Memory sort switcher")
     }
 
+    /// 回归锁（Audit #5）：`BytesHistoryChartScale` 对 NaN、Infinity 与超大 UInt64/Double 永不崩溃且保持有限正上界。
+    func testBytesHistoryChartScaleHandlesNonFiniteAndHugeByteValuesSafely() {
+        XCTAssertEqual(BytesHistoryChartScale.clampedBytes(.nan), 0)
+        XCTAssertEqual(BytesHistoryChartScale.clampedBytes(-.infinity), 0)
+        XCTAssertEqual(BytesHistoryChartScale.clampedBytes(-42), 0)
+        XCTAssertEqual(BytesHistoryChartScale.clampedBytes(0), 0)
+        XCTAssertEqual(BytesHistoryChartScale.clampedBytes(.infinity), .max)
+        XCTAssertEqual(BytesHistoryChartScale.clampedBytes(Double(UInt64.max)), .max)
+        XCTAssertEqual(BytesHistoryChartScale.clampedBytes(.greatestFiniteMagnitude), .max)
+
+        let hugePoints = [
+            MetricPoint(timestamp: Date(), value: 1e19),
+            MetricPoint(timestamp: Date(), value: .greatestFiniteMagnitude),
+            MetricPoint(timestamp: Date(), value: .nan),
+            MetricPoint(timestamp: Date(), value: .infinity),
+        ]
+        let upper = BytesHistoryChartScale.upperBound(
+            for: hugePoints,
+            minimumUpperBound: Double(UInt64.max)
+        )
+        XCTAssertTrue(upper.isFinite)
+        XCTAssertGreaterThan(upper, 0)
+        XCTAssertLessThanOrEqual(upper, BytesHistoryChartScale.maxSafeByteDouble)
+        _ = BytesHistoryChartScale.clampedBytes(upper)
+    }
+
+    /// 回归锁（Audit #6）：并发采样循环被 `stopSampling()` 中断时不得误丢 `selectRange` 的合法查询结果。
+    @MainActor
+    func testSelectRangeStillCommitsWhenConcurrentSamplingLoopStops() async {
+        let suiteName = "LynxBarTests.MemorySelectRangeRace.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = Settings(defaults: defaults)
+        let store = MetricHistoryStore(fileURL: nil)
+        let now = Date(timeIntervalSince1970: 1_765_000_000)
+
+        await store.record(.memoryUsage, value: 0.42, at: now.addingTimeInterval(-3_600))
+        await store.record(.memorySwapUsed, value: 512 * 1_048_576, at: now.addingTimeInterval(-3_600))
+
+        let viewModel = MemoryViewModel(
+            settings: settings,
+            historyStore: store,
+            sampler: {
+                MemorySnapshot(
+                    total: 16 * 1_073_741_824,
+                    appMemory: 6 * 1_073_741_824,
+                    wired: 2 * 1_073_741_824,
+                    compressed: 1_073_741_824,
+                    cached: 4 * 1_073_741_824,
+                    free: 3 * 1_073_741_824,
+                    swapUsed: 1_073_741_824,
+                    swapTotal: 2 * 1_073_741_824,
+                    usage: 0.56
+                )
+            },
+            sleeper: { _ in try await Task.sleep(for: .seconds(60)) },
+            now: { now }
+        )
+
+        viewModel.startSampling()
+        viewModel.selectRange(.day)
+        viewModel.stopSampling()
+
+        let committed = await waitUntil {
+            viewModel.historyResult.range == .day && viewModel.swapHistoryResult.range == .day
+        }
+        XCTAssertTrue(committed)
+        XCTAssertEqual(viewModel.selectedRange, .day)
+        XCTAssertEqual(viewModel.historyResult.range, .day)
+        XCTAssertEqual(viewModel.swapHistoryResult.range, .day)
+    }
+
+    /// 回归锁（Audit #7）：5 段内存构成条在含极小分段时总宽度 + 间距严格不超过容器宽度，不裁切右端 `Free` 段。
+    func testMemoryCompositionBarWidthsNeverOverflowContainerWithFiveSegments() {
+        let snapshot = MemorySnapshot(
+            total: 10_000,
+            appMemory: 4_000,
+            wired: 2_500,
+            compressed: 2_500,
+            cached: 980,
+            free: 20, // 0.2% 极小 Free 段会触发最小 2pt 宽度
+            swapUsed: 0,
+            swapTotal: 0,
+            usage: 0.9
+        )
+        let segments = MemoryPanelPresentation.compositionSegments(for: snapshot)
+        let containerWidth: CGFloat = 380
+        let spacing: CGFloat = 1
+        let layout = MemoryPanelPresentation.compositionBarWidths(
+            segments: segments,
+            totalWidth: containerWidth,
+            spacing: spacing,
+            minimumSegmentWidth: 2
+        )
+
+        XCTAssertEqual(layout.count, 5)
+        let totalRendered = layout.reduce(CGFloat(0)) { $0 + $1.width } + spacing * CGFloat(layout.count - 1)
+        XCTAssertLessThanOrEqual(totalRendered, containerWidth + 0.001)
+        XCTAssertGreaterThanOrEqual(layout.last?.width ?? 0, 2.0 - 0.001)
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(2),
         predicate: @MainActor () -> Bool

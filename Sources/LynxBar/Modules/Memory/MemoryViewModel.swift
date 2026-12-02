@@ -28,7 +28,8 @@ final class MemoryViewModel: ObservableObject, DemandDrivenModule {
     private let now: @Sendable () -> Date
     private var task: Task<Void, Never>?
     private var pressureSource: DispatchSourceMemoryPressure?
-    private var rangeQueryGeneration: UInt64 = 0
+    /// 仅由 `selectRange(_:)` 递增的选窗代次：避免采样循环中途取消时误伤并发 `selectRange` 的合法查询结果。
+    private var rangeSelectionGeneration: UInt64 = 0
 
     /// 初始化内存视图模型，支持依赖注入采样器、时钟与休眠函数以实现确定性离线单测。
     init(
@@ -72,8 +73,7 @@ final class MemoryViewModel: ObservableObject, DemandDrivenModule {
                 guard !Task.isCancelled else { return }
 
                 let range = self.selectedRange
-                self.rangeQueryGeneration &+= 1
-                let queryGen = self.rangeQueryGeneration
+                let selectionGen = self.rangeSelectionGeneration
                 let history = await self.historyStore.query(
                     .memoryUsage,
                     range: range,
@@ -92,7 +92,7 @@ final class MemoryViewModel: ObservableObject, DemandDrivenModule {
                 self.snapshot = next
                 self.lastNumericSampleAt = timestamp
                 self.recentHistory = recent
-                if self.rangeQueryGeneration == queryGen, self.selectedRange == range {
+                if self.rangeSelectionGeneration == selectionGen, self.selectedRange == range {
                     self.historyResult = history
                     self.swapHistoryResult = swapHistory
                 }
@@ -105,12 +105,12 @@ final class MemoryViewModel: ObservableObject, DemandDrivenModule {
         }
     }
 
-    /// 切换内存详情页时间窗口并同步刷新内存占用率与 Swap 历史，按代次门控防旧查询回写。
+    /// 切换内存详情页时间窗口并同步刷新内存占用率与 Swap 历史，按选窗代次门控防旧查询回写。
     func selectRange(_ range: HistoryRange) {
         guard Self.allowedRanges.contains(range) else { return }
         selectedRange = range
-        rangeQueryGeneration &+= 1
-        let queryGen = rangeQueryGeneration
+        rangeSelectionGeneration &+= 1
+        let selectionGen = rangeSelectionGeneration
         let queryNow = now()
         Task { [weak self] in
             guard let self else { return }
@@ -124,7 +124,7 @@ final class MemoryViewModel: ObservableObject, DemandDrivenModule {
                 range: range,
                 now: queryNow
             )
-            guard self.rangeQueryGeneration == queryGen, self.selectedRange == range else {
+            guard self.rangeSelectionGeneration == selectionGen, self.selectedRange == range else {
                 return
             }
             self.historyResult = usageHistory

@@ -61,6 +61,45 @@ enum MemoryPanelPresentation {
         }
     }
 
+    /// 计算内存构成条各可见分段的精确渲染宽度，扣除段间间距并在最小段宽触发时按比例缩减，保证总宽度严格不超过 `totalWidth`。
+    static func compositionBarWidths(
+        segments: [MemoryCompositionSegment],
+        totalWidth: CGFloat,
+        spacing: CGFloat = 1,
+        minimumSegmentWidth: CGFloat = 2
+    ) -> [(segment: MemoryCompositionSegment, width: CGFloat)] {
+        let visible = segments.filter { $0.fraction > 0 }
+        guard !visible.isEmpty, totalWidth.isFinite, totalWidth > 0 else { return [] }
+
+        let totalSpacing = CGFloat(max(0, visible.count - 1)) * max(0, spacing)
+        let usableWidth = max(0, totalWidth - totalSpacing)
+        guard usableWidth > 0 else { return [] }
+
+        let effectiveMin = min(max(0, minimumSegmentWidth), usableWidth / CGFloat(visible.count))
+        let totalFraction = visible.reduce(0.0) { $0 + $1.fraction }
+        guard totalFraction > 0 else { return [] }
+
+        var widths = visible.map { segment in
+            max(effectiveMin, usableWidth * CGFloat(segment.fraction / totalFraction))
+        }
+        let currentSum = widths.reduce(0, +)
+        if currentSum > usableWidth {
+            let excess = currentSum - usableWidth
+            let reducible = widths.map { max(0, $0 - effectiveMin) }
+            let totalReducible = reducible.reduce(0, +)
+            if totalReducible > 0 {
+                let scale = min(1, excess / totalReducible)
+                widths = zip(widths, reducible).map { width, margin in
+                    width - margin * scale
+                }
+            } else {
+                let evenWidth = usableWidth / CGFloat(visible.count)
+                widths = Array(repeating: evenWidth, count: visible.count)
+            }
+        }
+        return Array(zip(visible, widths)).map { (segment: $0.0, width: max(0, $0.1)) }
+    }
+
     /// 组装 Swap 副标题：存在 `swapTotal` 时展示总量上下文，高 Swap 时追加状态告警。
     static func swapDetailText(swapUsed: UInt64, swapTotal: UInt64) -> String? {
         let totalText: String? = swapTotal > 0
@@ -272,7 +311,7 @@ struct MemoryPanelView: View {
                     legendDot(color: Theme.memory, label: "App", bytes: viewModel.snapshot.appMemory)
                     legendDot(color: Theme.health, label: "Cached", bytes: viewModel.snapshot.cached)
                     Spacer(minLength: 4)
-                    legendDot(color: Theme.raisedStrong, label: "Free", bytes: viewModel.snapshot.free)
+                    legendDot(color: Theme.mutedInk.opacity(0.55), label: "Free", bytes: viewModel.snapshot.free)
                 }
             }
             .padding(.horizontal, 10)
@@ -394,6 +433,7 @@ struct MemoryPanelView: View {
                             rowCount: grouping == .apps ? memoryApps.count : memoryProcesses.count,
                             visibleRowCount: 4
                         )
+                        .fixedSize(horizontal: true, vertical: false)
                         LynxSegmentedPill(
                             options: MemoryDistributionGrouping.allCases,
                             selection: grouping,
@@ -402,7 +442,6 @@ struct MemoryPanelView: View {
                             itemHeight: 19,
                             onSelect: { grouping = $0 }
                         )
-                        ActivityMonitorShortcutButton(tint: Theme.memory)
                     }
                 }
                 .padding(.horizontal, 10)
@@ -551,12 +590,17 @@ private struct MemoryCompositionBar: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let totalWidth = max(0, geometry.size.width)
+            let layout = MemoryPanelPresentation.compositionBarWidths(
+                segments: segments,
+                totalWidth: geometry.size.width,
+                spacing: 1,
+                minimumSegmentWidth: 2
+            )
             HStack(spacing: 1) {
-                ForEach(segments.filter { $0.fraction > 0 }) { segment in
+                ForEach(layout, id: \.segment.id) { item in
                     Rectangle()
-                        .fill(color(for: segment.kind))
-                        .frame(width: max(2, totalWidth * segment.fraction))
+                        .fill(color(for: item.segment.kind))
+                        .frame(width: item.width)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -573,7 +617,7 @@ private struct MemoryCompositionBar: View {
         case .wired: return Theme.warning
         case .compressed: return Theme.cpu
         case .cached: return Theme.health
-        case .free: return Theme.raisedStrong
+        case .free: return Theme.mutedInk.opacity(0.45)
         }
     }
 }

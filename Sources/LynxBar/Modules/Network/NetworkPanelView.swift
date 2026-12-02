@@ -5,7 +5,6 @@ struct NetworkPanelView: View {
     var remediationContextProvider: @MainActor () -> ProcessRemediationContext = { .inspectionOnly }
     @ObservedObject private var settings = Settings.shared
     @State private var interfacesExpanded = false
-    @State private var processSortMode: NetworkProcessSortMode = .all
     @State private var selectedProcess: NetworkProcessProvider.Usage?
 
     private var primary: NetworkProvider.Interface? {
@@ -45,9 +44,14 @@ struct NetworkPanelView: View {
         )
     }
 
-    /// 按当前选中的排序维度（综合 / 下载 / 上传）重排进程流量列表。
+    /// 供进程榜展示的已排序列表；正常模式直接复用 `NetworkViewModel` 在全量活跃进程上先排后截断的结果。
     private var sortedProcessTraffic: [NetworkProcessProvider.Usage] {
-        NetworkProcessProvider.sorted(displayedProcessTraffic, by: processSortMode)
+#if DEBUG
+        if let fixtureUsages = NetworkInsightsVisualQAFixture.networkUsages {
+            return NetworkProcessProvider.sorted(fixtureUsages, by: viewModel.processSortMode)
+        }
+#endif
+        return viewModel.processTraffic
     }
 
     /// 活跃 VPN 徽章的 VoiceOver 标签，列出当前在线的隧道接口名。
@@ -129,8 +133,8 @@ struct NetworkPanelView: View {
                     NetworkProcessTrafficCard(
                         usages: sortedProcessTraffic,
                         availability: displayedAttributionAvailability,
-                        sortMode: processSortMode,
-                        onSelectSortMode: { processSortMode = $0 },
+                        sortMode: viewModel.processSortMode,
+                        onSelectSortMode: { viewModel.selectProcessSortMode($0) },
                         onSelectUsage: { selectedProcess = $0 }
                     )
                 }
@@ -266,13 +270,40 @@ struct NetworkPanelView: View {
         }
         .scrollIndicators(.hidden)
         .sheet(item: $selectedProcess) { usage in
-            let liveUsage = displayedProcessTraffic.first(where: { $0.pid == usage.pid }) ?? usage
+            let liveUsage = resolvedSheetUsage(for: usage)
             NetworkProcessDetailSheet(
                 usage: liveUsage,
                 sessionStartedAt: viewModel.processAttributionSessionStartedAt,
                 remediationContextProvider: remediationContextProvider
             )
         }
+    }
+
+    /// 为打开中的详情弹窗解析最新会话读数：避免进程转为空闲或退出时倒退回点击瞬间的旧速率。
+    private func resolvedSheetUsage(
+        for selected: NetworkProcessProvider.Usage
+    ) -> NetworkProcessProvider.Usage {
+#if DEBUG
+        if let fixtureUsages = NetworkInsightsVisualQAFixture.networkUsages,
+           let matched = fixtureUsages.first(where: {
+               $0.pid == selected.pid && $0.rawProcessName == selected.rawProcessName
+           }) {
+            return matched
+        }
+#endif
+        if let live = viewModel.liveSessionUsage(for: selected) {
+            return live
+        }
+        // 进程已不在本会话追踪表中（已退出或归因重置）时，将实时速率归零而非回退展示过期的瞬时速率。
+        return NetworkProcessProvider.Usage(
+            pid: selected.pid,
+            name: selected.name,
+            rawProcessName: selected.rawProcessName,
+            downloadBytesPerSecond: 0,
+            uploadBytesPerSecond: 0,
+            sessionDownloadBytes: selected.sessionDownloadBytes,
+            sessionUploadBytes: selected.sessionUploadBytes
+        )
     }
 
     private var publicIPDetail: String? {
@@ -290,15 +321,6 @@ struct NetworkPanelView: View {
             format: NSLocalizedString("Refresh now · %@", comment: ""),
             NSLocalizedString(settings.publicIPRefreshInterval.scheduleLabelKey, comment: "")
         )
-    }
-
-    private var displayedProcessTraffic: [NetworkProcessProvider.Usage] {
-#if DEBUG
-        if let usages = NetworkInsightsVisualQAFixture.networkUsages {
-            return usages
-        }
-#endif
-        return viewModel.processTraffic
     }
 
     private var displayedAttributionAvailability: NetworkProcessAttributionAvailability {

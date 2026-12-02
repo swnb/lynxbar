@@ -23,6 +23,8 @@ enum NetworkProcessProvider {
     struct Usage: Sendable, Equatable, Identifiable {
         let pid: Int32
         let name: String
+        /// `nettop` 报告的原始进程名（独立于 LaunchServices 展示名），用于防 PID 复用校验与实时会话匹配。
+        let rawProcessName: String
         let downloadBytesPerSecond: Double
         let uploadBytesPerSecond: Double
         /// 本次网络归因观测会话内该进程累计下载字节数（PID 复用时自动重置）。
@@ -30,10 +32,11 @@ enum NetworkProcessProvider {
         /// 本次网络归因观测会话内该进程累计上传字节数（PID 复用时自动重置）。
         let sessionUploadBytes: UInt64
 
-        /// 构造进程网络速率与会话累计记录；会话累计字节默认为 `0`，保持与存量测试和 fixture 兼容。
+        /// 构造进程网络速率与会话累计记录；`rawProcessName` 默认等于 `name`，会话累计字节默认为 `0` 以兼容存量测试。
         init(
             pid: Int32,
             name: String,
+            rawProcessName: String? = nil,
             downloadBytesPerSecond: Double,
             uploadBytesPerSecond: Double,
             sessionDownloadBytes: UInt64 = 0,
@@ -41,6 +44,7 @@ enum NetworkProcessProvider {
         ) {
             self.pid = pid
             self.name = name
+            self.rawProcessName = rawProcessName ?? name
             self.downloadBytesPerSecond = downloadBytesPerSecond
             self.uploadBytesPerSecond = uploadBytesPerSecond
             self.sessionDownloadBytes = sessionDownloadBytes
@@ -58,11 +62,12 @@ enum NetworkProcessProvider {
             return overflow ? .max : sum
         }
 
-        /// 返回替换展示名称后的副本，保留实时速率与会话累计字节。
+        /// 返回替换展示名称后的副本，保留原始进程名、实时速率与会话累计字节。
         func replacingName(with displayName: String) -> Self {
             Self(
                 pid: pid,
                 name: displayName,
+                rawProcessName: rawProcessName,
                 downloadBytesPerSecond: downloadBytesPerSecond,
                 uploadBytesPerSecond: uploadBytesPerSecond,
                 sessionDownloadBytes: sessionDownloadBytes,
@@ -184,44 +189,55 @@ enum NetworkProcessProvider {
         return sorted(entries, by: .all)
     }
 
-    /// 按指定排序维度重排进程网络用量，供网络进程榜 `All / Down / Up` 切换复用。
+    /// 按指定排序维度重排进程网络用量，供网络进程榜 `All / Down / Up` 切换复用；对非有限速率做规范化以维持严格弱序。
     static func sorted(
         _ usages: [Usage],
         by mode: NetworkProcessSortMode
     ) -> [Usage] {
         usages.sorted { lhs, rhs in
+            let lhsTotal = sortableRate(lhs.totalBytesPerSecond)
+            let rhsTotal = sortableRate(rhs.totalBytesPerSecond)
             switch mode {
             case .all:
-                if lhs.totalBytesPerSecond != rhs.totalBytesPerSecond {
-                    return lhs.totalBytesPerSecond > rhs.totalBytesPerSecond
+                if lhsTotal != rhsTotal {
+                    return lhsTotal > rhsTotal
                 }
                 if lhs.sessionTotalBytes != rhs.sessionTotalBytes {
                     return lhs.sessionTotalBytes > rhs.sessionTotalBytes
                 }
             case .download:
-                if lhs.downloadBytesPerSecond != rhs.downloadBytesPerSecond {
-                    return lhs.downloadBytesPerSecond > rhs.downloadBytesPerSecond
+                let lhsDown = sortableRate(lhs.downloadBytesPerSecond)
+                let rhsDown = sortableRate(rhs.downloadBytesPerSecond)
+                if lhsDown != rhsDown {
+                    return lhsDown > rhsDown
                 }
                 if lhs.sessionDownloadBytes != rhs.sessionDownloadBytes {
                     return lhs.sessionDownloadBytes > rhs.sessionDownloadBytes
                 }
-                if lhs.totalBytesPerSecond != rhs.totalBytesPerSecond {
-                    return lhs.totalBytesPerSecond > rhs.totalBytesPerSecond
+                if lhsTotal != rhsTotal {
+                    return lhsTotal > rhsTotal
                 }
             case .upload:
-                if lhs.uploadBytesPerSecond != rhs.uploadBytesPerSecond {
-                    return lhs.uploadBytesPerSecond > rhs.uploadBytesPerSecond
+                let lhsUp = sortableRate(lhs.uploadBytesPerSecond)
+                let rhsUp = sortableRate(rhs.uploadBytesPerSecond)
+                if lhsUp != rhsUp {
+                    return lhsUp > rhsUp
                 }
                 if lhs.sessionUploadBytes != rhs.sessionUploadBytes {
                     return lhs.sessionUploadBytes > rhs.sessionUploadBytes
                 }
-                if lhs.totalBytesPerSecond != rhs.totalBytesPerSecond {
-                    return lhs.totalBytesPerSecond > rhs.totalBytesPerSecond
+                if lhsTotal != rhsTotal {
+                    return lhsTotal > rhsTotal
                 }
             }
             if lhs.name != rhs.name { return lhs.name < rhs.name }
             return lhs.pid < rhs.pid
         }
+    }
+
+    /// 将非有限速率规范化为 `-infinity`，防止 `NaN` 破坏排序器的严格弱序契约。
+    private static func sortableRate(_ value: Double) -> Double {
+        value.isFinite ? value : -.infinity
     }
 
     static func countersByPID(_ counters: [Counter]) -> [Int32: Counter] {
@@ -315,6 +331,7 @@ struct NetworkProcessAttributionTracker: Sendable {
     }
 
     /// 吸收一次 `nettop` 采样结果，更新进程瞬时速率与本次观测会话的累计上下行字节数。
+    /// 即使系统时钟出现短暂回拨（`elapsed <= 0`），仍持续累加单调字节计数并清理已退出或复用的 PID，仅跳过瞬时速率除法。
     mutating func finish(
         _ snapshot: NetworkProcessProvider.Snapshot,
         at timestamp: Date
@@ -324,9 +341,9 @@ struct NetworkProcessAttributionTracker: Sendable {
         switch snapshot {
         case let .success(counters):
             if let lastSuccessAt {
+                let currentTotals = accumulateSessionTotals(current: counters)
                 let elapsed = timestamp.timeIntervalSince(lastSuccessAt)
                 if elapsed.isFinite, elapsed > 0 {
-                    let currentTotals = accumulateSessionTotals(current: counters)
                     usages = NetworkProcessProvider.rates(
                         current: counters,
                         previous: previousCounters,
@@ -349,6 +366,30 @@ struct NetworkProcessAttributionTracker: Sendable {
             usages = []
             availability = .unavailable
         }
+    }
+
+    /// 按 `(pid, rawProcessName)` 查询指定进程在当前归因会话中的最新状态：
+    /// 仍在活跃流中返回实时速率与累计值，暂时空闲但仍存活返回 `0 B/s` 速率与最新累计值，已退出或 PID 复用则返回 `nil`。
+    func sessionUsage(
+        pid: Int32,
+        rawProcessName: String
+    ) -> NetworkProcessProvider.Usage? {
+        if let active = usages.first(where: { $0.pid == pid && $0.rawProcessName == rawProcessName }) {
+            return active
+        }
+        guard let accumulated = sessionTotalsByPID[pid],
+              accumulated.processName == rawProcessName else {
+            return nil
+        }
+        return NetworkProcessProvider.Usage(
+            pid: pid,
+            name: accumulated.processName,
+            rawProcessName: accumulated.processName,
+            downloadBytesPerSecond: 0,
+            uploadBytesPerSecond: 0,
+            sessionDownloadBytes: accumulated.downloadBytes,
+            sessionUploadBytes: accumulated.uploadBytes
+        )
     }
 
     mutating func cancelAttempt() {

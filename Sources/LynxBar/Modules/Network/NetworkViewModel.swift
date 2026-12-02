@@ -12,14 +12,45 @@ struct NetworkSnapshot: Sendable {
     var publicIP: String?
     var publicIPIsCached = false
 
-    /// 当前处于活跃状态且已分配 IP 地址的 VPN 隧道接口列表，供主接口卡片展示 VPN 徽章与提示。
+    /// 当前处于活跃状态且已分配可路由地址（排除 `fe80::/10` 链路本地 IPv6 与 `169.254.*` 自动链路地址）的 VPN 隧道接口列表。
     var activeVPNInterfaces: [NetworkProvider.Interface] {
         interfaces.filter { interface in
             interface.kind == .vpn
                 && interface.isUp
                 && interface.isRunning
-                && (interface.ipv4 != nil || interface.ipv6 != nil)
+                && (Self.isRoutableIPv4(interface.ipv4) || Self.isRoutableIPv6(interface.ipv6))
         }
+    }
+
+    /// 判断 IPv4 地址是否为可路由的非链路本地 / 非回环地址（用于排除未激活隧道的无效地址）。
+    static func isRoutableIPv4(_ address: String?) -> Bool {
+        guard let trimmed = address?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return false
+        }
+        return !trimmed.hasPrefix("169.254.")
+            && !trimmed.hasPrefix("127.")
+            && trimmed != "0.0.0.0"
+    }
+
+    /// 判断 IPv6 地址是否为可路由的非链路本地（`fe80::/10`）/ 非回环地址，防止 macOS 系统常驻 `utun0–3` 产生误报。
+    static func isRoutableIPv6(_ address: String?) -> Bool {
+        guard var trimmed = address?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return false
+        }
+        if let scopeIndex = trimmed.firstIndex(of: "%") {
+            trimmed = String(trimmed[..<scopeIndex])
+        }
+        guard !trimmed.isEmpty, trimmed != "::", trimmed != "::1" else { return false }
+        // RFC 4291 链路本地地址前缀为 fe80::/10（首段 16 进制落在 fe80...febf）。
+        if trimmed.hasPrefix("fe8")
+            || trimmed.hasPrefix("fe9")
+            || trimmed.hasPrefix("fea")
+            || trimmed.hasPrefix("feb") {
+            return false
+        }
+        return true
     }
 }
 
@@ -42,6 +73,8 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     @Published private(set) var processTraffic: [NetworkProcessProvider.Usage] = []
     @Published private(set) var processAttributionAvailability:
         NetworkProcessAttributionAvailability = .collecting
+    /// 当前网络进程榜单的排序维度（在全量活跃进程上先排序再截断 Top N，避免高上传进程被总速率截断遗漏）。
+    @Published private(set) var processSortMode: NetworkProcessSortMode = .all
     /// 当前网络进程归因会话建立首个基线的起始时刻；重置归因时同步清空。
     @Published private(set) var processAttributionSessionStartedAt: Date?
     /// 指示当前是否有公网 IP 查询在途，供网络详情页手动刷新按钮呈现状态。
@@ -489,6 +522,8 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     func startAttribution() {
         processAttributionTracker = NetworkProcessAttributionTracker()
         processAttributionSessionStartedAt = nil
+        processTraffic = []
+        processAttributionAvailability = .collecting
         attributionDemanded = true
         // 当公网 IP 定时更新设为 `.off`（仅打开时刷新）且用户开启了公网 IP 时，
         // 每次打开网络页面按 60 秒冷却触发一次最新公网 IP 查询。
@@ -499,6 +534,30 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
         }
     }
 
+    /// 切换网络进程榜单的排序维度，立即基于全量活跃进程重新排序并仅对最终 Top N 解析展示名。
+    func selectProcessSortMode(_ mode: NetworkProcessSortMode) {
+        guard processSortMode != mode else { return }
+        processSortMode = mode
+        if processAttributionTracker.availability == .ready {
+            publishProcessAttribution()
+        }
+    }
+
+    /// 查询详情弹窗正在查看的进程在本会话内的最新读数（活跃时带实时速率，空闲存活时回落 `0 B/s` 并保留累计总量，已退出返回 `nil`）。
+    func liveSessionUsage(
+        for usage: NetworkProcessProvider.Usage
+    ) -> NetworkProcessProvider.Usage? {
+        guard let latest = processAttributionTracker.sessionUsage(
+            pid: usage.pid,
+            rawProcessName: usage.rawProcessName
+        ) else {
+            return nil
+        }
+        return latest.replacingName(
+            with: nameCache.name(forPID: latest.pid, fallback: usage.name)
+        )
+    }
+
     /// 只停止后续新的 nettop 尝试；已积累的 `processTraffic`/
     /// `processAttributionAvailability` 不清空（与 `stopSampling()` 的
     /// “不清空历史”原则一致）。
@@ -506,29 +565,16 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
         attributionDemanded = false
     }
 
-    /// `usages` 已经按流量降序排好（`NetworkProcessProvider.rates()`），这里
-    /// 先 `prefix(topN)` 再解析显示名——与 `ProcessViewModel` 同样的道理：
-    /// `NSRunningApplication` 要跨进程查 LaunchServices，只对最终展示的
-    /// Top N 付出这个代价。`nameCache` 是与 `ProcessViewModel` 共享的同一个
-    /// 缓存实例（`.shared`），但这里没有 start time（nettop 的 CSV 输出只有
-    /// pid），走 `name(forPID:fallback:)` 入口，内部会重新解析 identity。
-    ///
-    /// 故意不调用 `nameCache.retain(identities:)`：`retain(identities:)` 是
-    /// 硬性「只保留传入集合里的」，`ProcessViewModel` 每轮传入的是
-    /// `ProcessProvider.sample()` 枚举出的全部存活进程（真正的超集，包含
-    /// nettop 能报告的一切），如果这里也调用、传入的却是 nettop 报告的、
-    /// 有流量的进程子集（通常远小于全量存活进程），会把 `ProcessViewModel`
-    /// 缓存的、暂时没有网络流量的 CPU/Memory 榜单条目冲掉，实质性削弱
-    /// 那边的缓存效果。让 `ProcessViewModel` 独占驱逐权，`nameCache`
-    /// 自身的 `capacity` 硬上限兜底这里可能出现的无界增长（`retain` 只在
-    /// `.process` demand 被 acquire——即 Overview/CPU/Memory 面板打开——时
-    /// 才会跑；只开 Network 面板、或 `#if DEBUG` 的 visual QA 窗口停在
-    /// `.network` 而主面板停在 `.overview` 这种两个 demand 并发的场景下，
-    /// `retain` 可能长期不触发这一侧写入的条目）。
+    /// 先按 `processSortMode` 对全量活跃进程排序并 `prefix(topN)`，再解析最终 Top N 的展示名，
+    /// 既避免只对预截断切片排序导致高上传/高下载进程被埋没，也把 `NSRunningApplication` 查表成本严格控制在 Top N 内。
     private func publishProcessAttribution() {
         processAttributionAvailability = processAttributionTracker.availability
         processAttributionSessionStartedAt = processAttributionTracker.sessionStartedAt
-        processTraffic = processAttributionTracker.usages.prefix(settings.processTopN).map { usage in
+        let ranked = NetworkProcessProvider.sorted(
+            processAttributionTracker.usages,
+            by: processSortMode
+        )
+        processTraffic = ranked.prefix(settings.processTopN).map { usage in
             usage.replacingName(with: nameCache.name(forPID: usage.pid, fallback: usage.name))
         }
     }
