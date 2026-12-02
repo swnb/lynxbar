@@ -107,6 +107,10 @@ struct DashboardView: View {
                 }
             )
 
+            if Self.isSectionHiddenFromDock(selection: selection, visibleSections: visibleSections) {
+                HiddenSectionReturnBar(onReturnOverview: { selection = .overview })
+            }
+
             Group {
                 switch selection {
                 case .overview:
@@ -209,6 +213,16 @@ struct DashboardView: View {
             && battery.snapshot.chargeState == .charging
     }
 
+    /// 判断当前详情页是否已从底部导航栏隐藏（`Overview` 与顶部齿轮 `Settings` 除外），用于显示顶部返回 `Overview` 导航条。
+    static func isSectionHiddenFromDock(
+        selection: DashboardSection,
+        visibleSections: [DashboardSection]
+    ) -> Bool {
+        selection != .overview
+            && selection != .settings
+            && !visibleSections.contains(selection)
+    }
+
     /// Returns the ordered list of destinations currently enabled for the bottom navigation bar.
     private var visibleSections: [DashboardSection] {
         var sections: [DashboardSection] = [.overview]
@@ -220,6 +234,55 @@ struct DashboardView: View {
         if settings.batteryEnabled { sections.append(.battery) }
         if settings.aiUsageSectionVisible { sections.append(.aiUsage) }
         return sections
+    }
+}
+
+/// 当用户从 `Overview` 或异常横幅跳入已被底部导航隐藏的详情页时，提供一键返回 `Overview` 的紧凑面包屑条。
+private struct HiddenSectionReturnBar: View {
+    let onReturnOverview: () -> Void
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onReturnOverview) {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(Theme.Font.micro.weight(.semibold))
+                    Text("Overview")
+                        .font(Theme.Font.caption.weight(.semibold))
+                }
+                .foregroundStyle(Theme.selection)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .v2InteractiveSurface()
+                .background(isHovered ? Theme.selectionSoft : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay {
+                    if isFocused {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Theme.selection, lineWidth: 2)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .focused($isFocused)
+            .onHover { isHovered = $0 }
+            .accessibilityLabel(NSLocalizedString("Back to Overview", comment: ""))
+
+            Spacer(minLength: 6)
+
+            Text("Hidden in bottom bar")
+                .font(Theme.Font.micro)
+                .foregroundStyle(Theme.mutedInk)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .background(Theme.surface.opacity(0.6))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Theme.cardHairline).frame(height: 0.5)
+        }
     }
 }
 
