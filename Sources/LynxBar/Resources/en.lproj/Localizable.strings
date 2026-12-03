@@ -1031,3 +1031,37 @@
 "1 volume" = "1 volume";
 "1 disk" = "1 disk";
 "Dismiss error" = "Dismiss error";
+
+/* P2: AI Quota Burn-Rate & Pinned Window + Settings Governance */
+"Quota exhausted until reset" = "Quota exhausted until reset";
+"~%@ left at %@" = "~%@ left at %@";
+"On track until reset · %@" = "On track until reset · %@";
+"%@ pace" = "%@ pace";
+"Pin to Overview & Menu Bar" = "Pin to Overview & Menu Bar";
+"Pinned to Overview & Menu Bar (click to unpin)" = "Pinned to Overview & Menu Bar (click to unpin)";
+"Pin %@ to Overview and Menu Bar" = "Pin %@ to Overview and Menu Bar";
+"Unpin %@ from Overview and Menu Bar" = "Unpin %@ from Overview and Menu Bar";
+"Menu bar preview" = "Menu bar preview";
+"Checking local history…" = "Checking local history…";
+"1 bucket" = "1 bucket";
+"%lld buckets" = "%lld buckets";
+"history-v3.plist · %@ · %@" = "history-v3.plist · %@ · %@";
+"In memory · %@" = "In memory · %@";
+"No saved history yet" = "No saved history yet";
+"Reveal history archive in Finder" = "Reveal history archive in Finder";
+"Export JSON…" = "Export JSON…";
+"Exporting…" = "Exporting…";
+"Clear History…" = "Clear History…";
+"Clearing…" = "Clearing…";
+"Clear local history?" = "Clear local history?";
+"Clear History" = "Clear History";
+"Removes up to 1 week of saved trend and CPU app history from this Mac. Your preferences will not be changed." = "Removes up to 1 week of saved trend and CPU app history from this Mac. Your preferences will not be changed.";
+"Local history cleared" = "Local history cleared";
+"Exported %@" = "Exported %@";
+"Preferences" = "Preferences";
+"Restore default intervals, slots, and toggles" = "Restore default intervals, slots, and toggles";
+"Preferences restored to defaults" = "Preferences restored to defaults";
+"Reset Defaults…" = "Reset Defaults…";
+"Reset preferences to defaults?" = "Reset preferences to defaults?";
+"Reset Defaults" = "Reset Defaults";
+"Restores menu bar slots, sampling intervals, privacy switches, and appearance to defaults. Saved local history is kept." = "Restores menu bar slots, sampling intervals, privacy switches, and appearance to defaults. Saved local history is kept.";

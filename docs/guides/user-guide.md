@@ -16,7 +16,7 @@ LynxBar runs as a menu bar agent (`LSUIElement`) with no Dock icon.
 - **Bottom Navigation (`62pt`)**: Switch between `Overview` (`概览`), enabled hardware tabs, and `AI` (`AI` / `AI 额度`).
 
 ### Menu Bar Display Modes (`Settings` → `Menu bar` / `设置` → `菜单栏`)
-Choose one of three **Display mode** (`显示模式`) options:
+Choose one of three **Display mode** (`显示模式`) options and inspect the live **Preview** (`预览`) strip right inside the card as you switch modes or edit slots:
 - **Minimal** (`精简`): System health indicator only.
 - **Focus** (`单项`): Displays 1 selected metric slot.
 - **Compact** (`紧凑`): Displays up to 3 metric slots (defaults to `CPU`, `DSK`, `NET`).
@@ -73,11 +73,13 @@ AI subscription quota tracking for **Claude**, **OpenAI Codex**, and **Antigravi
    - **OpenAI Codex**: Reads `$CODEX_HOME/auth.json` (when `CODEX_HOME` is set) or `~/.codex/auth.json`.
    - **Antigravity**: Queries your local Antigravity desktop app, IDE, or `agy` CLI session (replacing the sunset consumer Gemini CLI).
 
-### Reading Your Quotas, Multi-Provider Overview & Display Style
+### Reading Your Quotas, Burn-Rate Pace, Window Pinning & Display Style
 - **Multi-Entry AI Tab**: Each enabled provider renders its own card with plan/account badges, per-provider refresh, rolling or model quota windows (`5-hour session`, `7-day weekly`, `Code Review`, `Gemini Models`, `Claude and GPT`, model-specific breakdowns), **Extra usage** (Claude), **Credits** (Codex), and reset countdowns colored by remaining headroom (green `> 30%`, amber `10%–30%`, red `≤ 10%`).
+- **In-Memory Burn-Rate & Depletion Pace**: Once at least 2 minutes of quota growth (`≥ 1%`) is observed within a rolling cycle, LynxBar displays a compact pace hint below that window's bar—for example `~2h 15m left at 18%/h` (`约剩 2小时15分（18%/h）`) when the current pace would exhaust the quota before reset, `On track until reset · 8.5%/h` (`可撑至重置 · 8.5%/h`) when sustainable, or `Quota exhausted until reset` (`已耗尽，等待重置`). Trajectories reset automatically on cycle rollover and stay purely in memory.
+- **Pin Representative Window**: When a provider reports multiple windows, click the pin icon (`Pin to Overview & Menu Bar` / `固定到概览与菜单栏`) beside any window to promote it as that provider's representative window in both **Overview** and the menu bar `AI` slot. Click again to unpin and return to the default primary window.
 - **Compact `Overview` Row & `AI` Menu Bar Slot**:
-  - In `Overview`, 1–3 enabled providers fit inside the fixed `36pt` summary row (`420×600` layout budget preserved).
-  - In the menu bar `AI` slot, LynxBar displays the most-constrained fresh provider's percentage (e.g., `AI 78%`) within the `132pt` Focus / `300pt` Compact width budgets, lists every active provider and percentage in the VoiceOver label/tooltip, and falls back to `AI —` when all enabled providers are off, errored without fresh data, or past the `15m` TTL.
+  - In `Overview`, 1–3 enabled providers fit inside the fixed `36pt` summary row (`420×600` layout budget preserved), honoring each provider's pinned window when set.
+  - In the menu bar `AI` slot, LynxBar displays the most-constrained fresh provider's representative window percentage (e.g., `AI 78%`) within the `132pt` Focus / `300pt` Compact width budgets, lists every active provider and percentage in the VoiceOver label/tooltip, and falls back to `AI —` when all enabled providers are off, errored without fresh data, or past the `15m` TTL.
 - **Remaining vs. Used Percentage**: Switch directly in the AI panel footer (`Left` / `Used` / `剩余` / `已用`) or under **Settings → Privacy → Quota display** (`设置` → `隐私` → `额度显示口径` — **Remaining quota** / `剩余额度` vs. **Used quota** / `已用额度`).
 - **Hiding the AI Tab**: Toggle **AI Quota** off under **Settings → Visible destinations** (`可见目的地`) if you prefer a hardware-only dashboard.
 
@@ -89,7 +91,7 @@ AI subscription quota tracking for **Claude**, **OpenAI Codex**, and **Antigravi
 - **Keychain authorization denied (Claude)**: If you clicked Deny on the Keychain prompt and `~/.claude/.credentials.json` is absent, LynxBar stops automatic retries so macOS will not repeatedly prompt you. Re-authenticate via `claude /login` or click **Retry** after granting read access.
 - **Rate limited (`429`)**: LynxBar retains the affected provider's last valid snapshot with a per-card status banner and backs off automatically without disturbing sibling providers.
 
-> **Disclaimer**: AI quota monitoring queries non-public endpoints used by local CLI tools (`api.anthropic.com/api/oauth/usage`, `chatgpt.com/backend-api/wham/usage`, `cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` & `:retrieveUserQuota`). LynxBar is an independent project with no affiliation with Anthropic, OpenAI, or Google.
+> **Disclaimer**: AI quota monitoring uses `CodexBarCore` (with browser cookies disabled) to query non-public endpoints or local CLI/app sessions (`api.anthropic.com/api/oauth/usage`, `chatgpt.com/backend-api/wham/usage`, and local Antigravity / `agy` sessions). LynxBar is an independent project with no affiliation with Anthropic, OpenAI, or Google.
 
 ---
 
@@ -102,5 +104,6 @@ Open **Settings** (`⚙` in the top-right header) to configure:
 - **Standard Bluetooth battery service (`标准蓝牙电量服务`, under `Accessory battery` / `外设电量`)**: Off by default. Retrieves connected and nearby standard BLE Battery Service (`180F` / `2A19`) peripherals only while accessory battery data has active demand.
 - **iPhone & iPad battery (USB / Wi-Fi) (`iPhone 与 iPad 电量（USB / Wi-Fi）`, under `Accessory battery` / `外设电量`)**: Off by default. Soft-loads macOS's built-in `MobileDevice.framework` to query `com.apple.mobile.battery` for previously USB-trusted devices (and over local Wi-Fi when Finder's "Show this iPhone when on Wi-Fi" is enabled).
 - **Launch at login (`开机启动`, under `General` / `通用`)**: Uses macOS `SMAppService`.
+- **Reset Defaults… (`恢复默认…`, under `General` → `Preferences` / `通用` → `偏好设置`)**: Restores menu bar slots, sampling intervals, privacy switches, pinned AI windows, and appearance to defaults after confirmation without deleting your saved local history.
 - **Application (`应用`)**: Displays the installed LynxBar version alongside direct **About LynxBar** (`关于 LynxBar`) and **Quit LynxBar** (`退出 LynxBar`) actions.
-- **Bounded Local History (`历史`)**: Stores up to 1 week of aggregate buckets (plus bounded 24-hour CPU app attribution buckets) locally in `~/Library/Application Support/LynxBar/history-v3.plist` with zero cloud sync.
+- **Bounded Local History (`历史`)**: Stores up to 1 week of aggregate buckets (plus bounded 24-hour CPU app attribution buckets) locally in `~/Library/Application Support/LynxBar/history-v3.plist` with zero cloud sync. The `History` card shows current archive size and bucket count alongside **Reveal in Finder** (`在访达中显示`), privacy-sanitized **Export JSON…** (`导出 JSON…`, stripping host paths and never including credentials or public IPs), and confirmation-gated **Clear History…** (`清空历史…`).

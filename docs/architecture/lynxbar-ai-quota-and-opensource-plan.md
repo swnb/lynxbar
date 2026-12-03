@@ -283,16 +283,16 @@ protocol AIUsageProvider: Sendable {
 - `BottomNavigation`（高度 `62pt`）仅放核心视图目的地：`Overview` + 已启用的资源模块（`CPU` / `Memory` / `Disk` / `Network` / `GPU` / `Battery`）+ `AI`（最多 8 格，与现有宽度密度持平，英文/中文标签均不截断）。
 - `Settings` 中的「可见目的地」新增 `AI Quota` 开关（控制底部 `AI` Tab 显隐；开启 Tab 不等于开启外网拉取，外网读取仍由独立隐私开关 `aiUsageEnabled` 控制，避免误触）。
 
-- **多服务商原生支持补充（Codex & Gemini）**：
-  - **OpenAI Codex（`CodexCredentialReader` + `CodexUsageProvider`）**：严格只读 `$CODEX_HOME/auth.json` 或 `~/.codex/auth.json`（不兑换 `refresh_token`），请求 `GET https://chatgpt.com/backend-api/wham/usage`（附带 `ChatGPT-Account-Id` 请求头若存在），解码主/次窗口、`Code Review`、`additional_rate_limits` 与 `credits`，过期/缺失引导 `codex login`。
-  - **Gemini（`GeminiCredentialReader` + `GeminiUsageProvider`）**：严格只读 `~/.gemini/settings.json`（校验 `oauth-personal` 或未配置认证类型）与 `~/.gemini/oauth_creds.json`，顺序调用 `POST https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` 与 `:retrieveUserQuota`，按最低剩余比例聚合 `Gemini Pro`、`Gemini Flash` 与其余模型窗口，过期/缺失引导 `gemini`。
+- **多服务商运行时适配与离线协议测试夹具说明**：
+  - **运行时主链路（`CodexBarUsageProvider`）**：Claude、OpenAI Codex 与 Antigravity 三个运行时服务商统一经由 `CodexBarUsageProvider` 委托给 `CodexBarCore`（MIT），且统一锁死 `cookieSource = .off`、`webExtrasEnabled = false`、`desktopCookiesEnabled = false`（零浏览器 Cookie 抓取）。其中 Antigravity 通过本机 Antigravity App / IDE / `agy` CLI 会话读取配额（已替代早期退役的消费级 Gemini CLI 方案）。
+  - **离线 HTTP 协议测试夹具（`ClaudeUsageProvider` / `CodexUsageProvider`）**：代码库继续保留 `ClaudeUsageProvider`（含 `ClaudeCredentialReader`）与 `CodexUsageProvider`（含 `CodexCredentialReader`）作为离线可注入 `AIUsageHTTPTransport` 的协议契约参考实现与 Tier 1–5 单元测试夹具，用于在不触碰真实 Keychain/网络的环境下回归验证 JSON 宽容解码、OAuth 过期预检与 `401 / 429 / 5xx` 映射语义，运行时默认工厂不直接实例化它们。
 
 #### 2) 菜单栏槽位（`MenuBarStatusSlot.aiUsage`）
 - 新增 `case aiUsage` 映射到 `MonitoringModule.aiUsage`。
 - `MenuBarStatusFormatter`：
   - 短标签：`AI`
-  - 数值：从已启用且仍在 `15m`（`900s`）TTL 内的服务商中选取最受限（已用比例最高）的主窗口格式化为 `AI 78%`，确保严格适配 `Focus`（`132pt`）与 `Compact`（`300pt`）宽度预算而不会折叠为 `"●"`；全部未启用、无有效数据或超过 TTL 时显示 `AI —`。
-  - 无障碍/Tooltip 完整文案：按 `Claude` → `OpenAI Codex` → `Gemini` 规范顺序列出所有活跃且未过期服务商的名称、百分比口径与重置倒计时。
+  - 数值：从已启用且仍在 `15m`（`900s`）TTL 内的服务商中选取最受限（已用比例最高）的代表窗口（优先采用用户通过 `Settings.aiPinnedWindowIDs` 固定的窗口，若该窗口失效或未固定则自动回退 `primaryWindow`）格式化为 `AI 78%`，确保严格适配 `Focus`（`132pt`）与 `Compact`（`300pt`）宽度预算而不会折叠为 `"●"`；全部未启用、无有效数据或超过 TTL 时显示 `AI —`。
+  - 无障碍/Tooltip 完整文案：按 `Claude` → `OpenAI Codex` → `Antigravity` 规范顺序列出所有活跃且未过期服务商的名称、代表窗口百分比口径与重置倒计时。
 - 当菜单栏槽位包含 `.aiUsage` 但 `settings.anyAIUsageEnabled == false` 时，槽位显示 `AI —`（不静默发请求），并在 Settings 槽位选择区给出一行提示。
 
 #### 3) Overview 紧凑摘要与 420×600 垂直高度预算
@@ -300,7 +300,7 @@ protocol AIUsageProvider: Sendable {
 
 因此采用**自适应零滚动布局**：
 - 当 `settings.aiUsageEnabled == false`：保持现有 4 卡片精确高度（零视觉回归）。
-- 当 `settings.aiUsageEnabled == true`（任一服务商开启）：在 `healthCard` 与 `trendCard` 之间插入一张 `36pt` 高度的紧凑 `OverviewAIQuotaRow`（单服务商展示图标 + 名称 + `LynxProgressBar` + 百分比 + 倒计时；多服务商 2–3 个同时开启时横向分布为紧凑单行胶囊，始终严格保持 `36pt` 高度不换行、不溢出，VoiceOver 完整播报全部活跃服务商），同时微调高度保持总高严格 ≤ `494pt`：
+- 当 `settings.aiUsageEnabled == true`（任一服务商开启）：在 `healthCard` 与 `trendCard` 之间插入一张 `36pt` 高度的紧凑 `OverviewAIQuotaRow`（单服务商展示图标 + 名称 + `LynxProgressBar` + 百分比 + 窗口短标 + 倒计时；多服务商 2–3 个同时开启时横向分布为紧凑单行胶囊，支持按服务商联动用户在 AI 页固定的代表窗口，始终严格保持 `36pt` 高度不换行、不溢出，VoiceOver 完整播报全部活跃服务商），同时微调高度保持总高严格 ≤ `494pt`：
   - `healthCard`: `120pt`（-6pt）
   - `aiQuotaRow`: `36pt`（新增）
   - `trendCard`: `120pt`（-21pt）
@@ -308,12 +308,14 @@ protocol AIUsageProvider: Sendable {
   - `processCard`: `126pt`（-10pt）
   - 间距与内边距：`4×6 + 12 = 36pt` → 总高 `494pt ≤ 496pt`，无溢出、无需滚动。
 
-#### 4) AI 详情页（`AIUsagePanelView`）多条目状态矩阵
-- **未启用态（默认首屏）**：清晰说明卡片——展示「选择要监控的本机 AI CLI 订阅，所有服务商默认关闭、严格只读」，提供 Claude / OpenAI Codex / Gemini 三个独立开关与本地凭据路径说明；关闭期间零凭据读取。
+#### 4) AI 详情页（`AIUsagePanelView`）多条目状态矩阵与 P2 演进能力
+- **未启用态（默认首屏）**：清晰说明卡片——展示「选择要监控的本机 AI CLI 订阅，所有服务商默认关闭、严格只读」，提供 Claude / OpenAI Codex / Antigravity 三个独立开关与本地凭据/会话路径说明；关闭期间零凭据读取。
 - **已启用·多卡片态**：
   - 顶部标题行与紧凑开关条：展示整体最新更新时间戳与全部刷新按钮，并通过顶部三枚独立开关胶囊随时勾选/取消任一服务商。
   - 每个已启用服务商渲染一张独立 `V2Card`：服务商名称/图标、`planLabel` / `accountLabel`（若有）、单卡更新时间与独立刷新按钮、全部配额窗口（`LynxProgressBar` + 语义色 + 倒计时）、Anthropic `extraUsage` 或 Codex `credits` 摘要。
-  - **独立错误 / 引导态**：单卡凭据缺失/过期显示可一键复制的对应终端命令（`claude /login` / `codex login` / `gemini`）与 `Retry` 按钮；遇到 `429` 或网络异常若有旧快照则卡内顶部展示黄色提示条并保留旧数据，且互不干扰同屏其他服务商状态。
+  - **多窗口固定（Per-Provider Pinned Window）**：当某服务商返回 `≥ 2` 个配额窗口时，每行左侧提供紧凑图钉按钮（`WindowPinButton`），点击即可将该窗口固定为 `Overview` 与菜单栏 `AI` 槽位的代表窗口（持久化在 `Settings.aiPinnedWindowIDs`，再次点击取消固定恢复默认主窗口；若固定窗口在新快照中消失则自动回退 `primaryWindow`）。
+  - **纯内存消耗速率与耗尽估算（`AIQuotaBurnRate` / `AIQuotaPaceAssessment`）**：`AIUsageViewModel` 在内存中按 `(providerID, windowID)` 有界保留最近 12 条真实拉取样本（不落盘、不发额外请求）。遇到 `resetsAt` 跳变或 `usedRatio` 回落（`> 0.05`）即视为周期重置并自动重建轨迹基线。仅当真实观测跨度 `≥ 120s` 且累计用量上升 `≥ 1%` 时，在进度条下方渲染紧凑单行节奏微标：`Quota exhausted until reset`、`~<duration> left at <rate>/h`（预计早于重置耗尽，琥珀警告）、`On track until reset · <rate>/h` 或 `<rate>/h pace`（无重置时间戳时）；数据不足或完全静置时诚实隐藏，绝不编造数字。
+  - **独立错误 / 引导态**：单卡凭据缺失/过期显示可一键复制的对应终端命令（`claude /login` / `codex login` / `agy login`）与 `Retry` 按钮；遇到 `429` 或网络异常若有旧快照则卡内顶部展示黄色提示条并保留旧数据，且互不干扰同屏其他服务商状态。
   - **底部信息条**：内嵌 `LynxSegmentedPill` 直接切换 `Left` / `Used` 显示口径，附 `Settings` 快捷跳转与只读隐私说明。
 
 ---
@@ -332,9 +334,9 @@ protocol AIUsageProvider: Sendable {
 
 ### 4.2 隐私默认值与说明
 - `Settings.showPublicIP` 默认值从 `true` 改为 `false`（保留老用户已写入 UserDefaults 的显式偏好）。
-- `SettingsView` 的 Privacy 分组清晰说明两项**唯二**可能触发外网请求的可选功能：
-  1. **Show public IP**（默认关，每 10 分钟请求 `ipify / ifconfig.me / icanhazip`）
-  2. **Claude subscription quota**（默认关，只读本机 Claude Code OAuth，每 5 分钟按需请求 `api.anthropic.com`）
+- `SettingsView` 的 Privacy 分组清晰说明所有可能触发外网/本机外部会话请求的可选功能（全部默认关闭）：
+  1. **Show public IP**（默认关，按设定周期请求 `ipify / ifconfig.me / icanhazip`）
+  2. **AI subscription quota（Claude / OpenAI Codex / Antigravity）**（各自独立默认关，经 `CodexBarUsageProvider` + `CodexBarCore` 只读本机 OAuth/会话并显式关闭浏览器 Cookie 抓取）
 
 ### 4.3 规范 Entitlements（非沙盒 Developer ID 分发路径）
 - 新增 `Sources/LynxBar/Resources/LynxBar.entitlements`：
