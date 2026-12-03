@@ -1,0 +1,311 @@
+import AppKit
+import Foundation
+import SwiftUI
+import XCTest
+@testable import LynxBar
+
+@MainActor
+final class DiskRedesignTests: XCTestCase {
+    func testDiskVolumePurgeableHintRequiresAtLeastOneGiBDelta() {
+        let oneGiB: UInt64 = 1_073_741_824
+        let belowThreshold = DiskVolume(
+            device: "/dev/disk3s1s1",
+            name: "Macintosh HD",
+            mountPoint: "/",
+            fileSystem: "apfs",
+            totalBytes: 500 * oneGiB,
+            freeBytes: 50 * oneGiB,
+            isInternal: true,
+            isEjectable: true,
+            importantUsageAvailableBytes: 50 * oneGiB + oneGiB - 1
+        )
+        XCTAssertNil(belowThreshold.purgeableHintBytes)
+        XCTAssertFalse(belowThreshold.isEjectable, "Root volume must never be marked ejectable")
+
+        let aboveThreshold = DiskVolume(
+            device: "/dev/disk3s1s1",
+            name: "Macintosh HD",
+            mountPoint: "/",
+            fileSystem: "apfs",
+            totalBytes: 500 * oneGiB,
+            freeBytes: 50 * oneGiB,
+            isInternal: true,
+            isEjectable: false,
+            importantUsageAvailableBytes: 85 * oneGiB
+        )
+        XCTAssertEqual(aboveThreshold.purgeableHintBytes, 35 * oneGiB)
+    }
+
+    func testDiskVolumeActionsEjectGuardRejectsRootSystemAndNonEjectableVolumes() async {
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "/", isEjectable: true))
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "///", isEjectable: true))
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "", isEjectable: true))
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "/System/Volumes/Data", isEjectable: true))
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "/Volumes/BackupSSD", isEjectable: false))
+        XCTAssertTrue(DiskVolumeActions.canEject(mountPoint: "/Volumes/BackupSSD", isEjectable: true))
+
+        let rootResult = await DiskVolumeActions.eject(mountPoint: "/", isEjectable: true)
+        if case .failure(.notEjectable) = rootResult {
+            // Expected rejection for root volume
+        } else {
+            XCTFail("Expected .failure(.notEjectable) for root volume, got \(rootResult)")
+        }
+
+        let systemResult = await DiskVolumeActions.eject(
+            mountPoint: "/System/Volumes/Data",
+            isEjectable: true
+        )
+        if case .failure(.notEjectable) = systemResult {
+            // Expected rejection for system volume
+        } else {
+            XCTFail("Expected .failure(.notEjectable) for system volume, got \(systemResult)")
+        }
+    }
+
+    func testDiskProcessSortModesAndNaNSafety() {
+        let reader = DiskProcessProvider.Usage(
+            identity: ProcessProvider.ProcessIdentity(pid: 101, startTime: 10),
+            name: "Reader",
+            readBytesPerSecond: 9_000,
+            writeBytesPerSecond: 100
+        )
+        let writer = DiskProcessProvider.Usage(
+            identity: ProcessProvider.ProcessIdentity(pid: 102, startTime: 10),
+            name: "Writer",
+            readBytesPerSecond: 200,
+            writeBytesPerSecond: 7_000
+        )
+        let balanced = DiskProcessProvider.Usage(
+            identity: ProcessProvider.ProcessIdentity(pid: 103, startTime: 10),
+            name: "Balanced",
+            readBytesPerSecond: 5_000,
+            writeBytesPerSecond: 5_000
+        )
+        let corrupt = DiskProcessProvider.Usage(
+            identity: ProcessProvider.ProcessIdentity(pid: 104, startTime: 10),
+            name: "Corrupt",
+            readBytesPerSecond: .nan,
+            writeBytesPerSecond: .infinity
+        )
+
+        let byAll = DiskProcessProvider.sorted([reader, writer, balanced, corrupt], by: .all)
+        XCTAssertEqual(byAll.map(\.name), ["Balanced", "Reader", "Writer", "Corrupt"])
+
+        let byRead = DiskProcessProvider.sorted([writer, balanced, reader, corrupt], by: .read)
+        XCTAssertEqual(byRead.map(\.name), ["Reader", "Balanced", "Writer", "Corrupt"])
+
+        let byWrite = DiskProcessProvider.sorted([reader, balanced, writer, corrupt], by: .write)
+        XCTAssertEqual(byWrite.map(\.name), ["Writer", "Balanced", "Reader", "Corrupt"])
+    }
+
+    func testDiskProcessAttributionTrackerAccumulatesSessionTotalsHandlesIdleClockStepAndExit() throws {
+        var tracker = DiskProcessAttributionTracker()
+        let anchor = Date(timeIntervalSince1970: 1_760_600_000)
+        let idA = ProcessProvider.ProcessIdentity(pid: 301, startTime: 1_000)
+        let idB = ProcessProvider.ProcessIdentity(pid: 302, startTime: 1_000)
+
+        // Baseline sample
+        tracker.finish(
+            .success([
+                DiskProcessProvider.Counter(identity: idA, processName: "swiftc", readBytes: 1_000, writeBytes: 2_000),
+                DiskProcessProvider.Counter(identity: idB, processName: "clang", readBytes: 500, writeBytes: 500),
+            ]),
+            at: anchor
+        )
+        XCTAssertEqual(tracker.availability, .collecting)
+        XCTAssertEqual(tracker.sessionStartedAt, anchor)
+
+        // Normal forward step: both active
+        tracker.finish(
+            .success([
+                DiskProcessProvider.Counter(identity: idA, processName: "swiftc", readBytes: 5_000, writeBytes: 10_000),
+                DiskProcessProvider.Counter(identity: idB, processName: "clang", readBytes: 1_500, writeBytes: 500),
+            ]),
+            at: anchor.addingTimeInterval(2)
+        )
+        XCTAssertEqual(tracker.availability, .ready)
+        let activeA = try XCTUnwrap(tracker.sessionUsage(identity: idA))
+        XCTAssertEqual(activeA.sessionReadBytes, 4_000)
+        XCTAssertEqual(activeA.sessionWriteBytes, 8_000)
+        XCTAssertEqual(activeA.readBytesPerSecond, 2_000, accuracy: 0.1)
+
+        // Backward clock step: still accumulates byte deltas without losing session totals
+        tracker.finish(
+            .success([
+                DiskProcessProvider.Counter(identity: idA, processName: "swiftc", readBytes: 6_000, writeBytes: 12_000),
+                DiskProcessProvider.Counter(identity: idB, processName: "clang", readBytes: 1_500, writeBytes: 500),
+            ]),
+            at: anchor.addingTimeInterval(1)
+        )
+        XCTAssertTrue(tracker.usages.isEmpty)
+        let afterClockStepA = try XCTUnwrap(tracker.sessionUsage(identity: idA))
+        XCTAssertEqual(afterClockStepA.sessionReadBytes, 5_000)
+        XCTAssertEqual(afterClockStepA.sessionWriteBytes, 10_000)
+        XCTAssertEqual(afterClockStepA.readBytesPerSecond, 0)
+
+        // Forward step: idA goes idle (0 delta) while still alive, idB exits
+        tracker.finish(
+            .success([
+                DiskProcessProvider.Counter(identity: idA, processName: "swiftc", readBytes: 6_000, writeBytes: 12_000),
+            ]),
+            at: anchor.addingTimeInterval(3)
+        )
+        let idleA = try XCTUnwrap(tracker.sessionUsage(identity: idA))
+        XCTAssertEqual(idleA.readBytesPerSecond, 0)
+        XCTAssertEqual(idleA.writeBytesPerSecond, 0)
+        XCTAssertEqual(idleA.sessionReadBytes, 5_000)
+        XCTAssertEqual(idleA.sessionWriteBytes, 10_000)
+        XCTAssertNil(tracker.sessionUsage(identity: idB))
+    }
+
+    func testDiskViewModelSortsFullProcessListBeforeTopNClearsStaleOnRestartAndComputesPeaks() async throws {
+        let suiteName = "LynxBarTests.DiskRedesign.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        settings.processTopN = 5
+
+        let anchor = Date(timeIntervalSince1970: 1_760_700_000)
+        let clockBox = DiskTestLockedBox(anchor)
+        let tickBox = DiskTestLockedBox(0)
+
+        // 7 active processes: first 6 are read-heavy (high total), 7th is pure writer (lower total, highest write)
+        let baselineCounters: [DiskProcessProvider.Counter] = (0..<7).map { index in
+            DiskProcessProvider.Counter(
+                identity: ProcessProvider.ProcessIdentity(pid: Int32(500 + index), startTime: 100),
+                processName: index == 6 ? "TopWriter" : "Reader\(index)",
+                readBytes: 1_000,
+                writeBytes: 1_000
+            )
+        }
+        let nextCounters: [DiskProcessProvider.Counter] = (0..<7).map { index in
+            if index == 6 {
+                return DiskProcessProvider.Counter(
+                    identity: ProcessProvider.ProcessIdentity(pid: Int32(500 + index), startTime: 100),
+                    processName: "TopWriter",
+                    readBytes: 1_000,
+                    writeBytes: 1_000 + 8_000
+                )
+            }
+            return DiskProcessProvider.Counter(
+                identity: ProcessProvider.ProcessIdentity(pid: Int32(500 + index), startTime: 100),
+                processName: "Reader\(index)",
+                readBytes: 1_000 + UInt64((20 - index) * 2_000),
+                writeBytes: 1_000 + 100
+            )
+        }
+
+        let viewModel = DiskViewModel(
+            settings: settings,
+            historyStore: MetricHistoryStore(fileURL: nil),
+            activitySampler: {
+                .success([
+                    DiskActivityProvider.RawDiskCounter(
+                        bsdName: "disk0",
+                        name: "APPLE SSD",
+                        isInternal: true,
+                        readBytes: UInt64(tickBox.withLock { $0 }) * 4_000,
+                        writeBytes: UInt64(tickBox.withLock { $0 }) * 2_000,
+                        readOperations: 10,
+                        writeOperations: 10
+                    )
+                ])
+            },
+            processSampler: {
+                let tick = tickBox.withLock { value -> Int in
+                    let current = value
+                    value += 1
+                    return current
+                }
+                return .success(tick == 0 ? baselineCounters : nextCounters)
+            },
+            sleeper: { _ in
+                clockBox.withLock { $0 = $0.addingTimeInterval(2) }
+                try await Task.sleep(for: .milliseconds(15))
+            },
+            now: { clockBox.withLock { $0 } },
+            nameCache: ProcessDisplayNameCache(resolve: { _ in nil })
+        )
+
+        viewModel.startProcessAttribution()
+        viewModel.startActivitySampling()
+
+        let deadline = Date().addingTimeInterval(2)
+        while viewModel.processActivity.isEmpty && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        viewModel.stopActivitySampling()
+        viewModel.stopProcessAttribution()
+
+        XCTAssertEqual(viewModel.processActivity.count, 5)
+        XCTAssertFalse(
+            viewModel.processActivity.contains { $0.name == "TopWriter" },
+            "In All mode TopWriter sits below Top-5 read-heavy processes"
+        )
+
+        viewModel.selectProcessSortMode(.write)
+        XCTAssertEqual(viewModel.processActivity.first?.name, "TopWriter")
+        XCTAssertEqual(viewModel.processActivity.first?.sessionWriteBytes, 8_000)
+
+        // Restarting attribution must clear stale list immediately
+        viewModel.startProcessAttribution()
+        XCTAssertTrue(viewModel.processActivity.isEmpty)
+        XCTAssertEqual(viewModel.processAttributionAvailability, .collecting)
+        XCTAssertNil(viewModel.processAttributionSessionStartedAt)
+
+        let peaks = DiskViewModel.peakActivityRates(
+            read: MetricHistoryResult(
+                range: .minute,
+                points: [
+                    MetricPoint(timestamp: anchor, value: 1_000),
+                    MetricPoint(timestamp: anchor.addingTimeInterval(2), value: .nan),
+                    MetricPoint(timestamp: anchor.addingTimeInterval(4), value: 9_500),
+                ],
+                availableDuration: 4,
+                isWarmingUp: true
+            ),
+            write: MetricHistoryResult(
+                range: .minute,
+                points: [MetricPoint(timestamp: anchor, value: 3_200)],
+                availableDuration: 0,
+                isWarmingUp: true
+            )
+        )
+        XCTAssertEqual(try XCTUnwrap(peaks.read), 9_500, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(peaks.write), 3_200, accuracy: 0.1)
+    }
+
+    func testDiskPanelViewHostsCleanlyInBothStorageAndActivityModes() {
+        let suiteName = "LynxBarTests.DiskPanelHost.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let viewModel = DiskViewModel(settings: Settings(defaults: defaults))
+        for mode in DiskPanelMode.allCases {
+            let hosting = NSHostingView(
+                rootView: DiskPanelView(viewModel: viewModel, initialMode: mode)
+                    .frame(width: 420, height: 496)
+            )
+            hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 496)
+            hosting.layoutSubtreeIfNeeded()
+            XCTAssertEqual(hosting.frame.width, 420)
+            XCTAssertEqual(hosting.frame.height, 496)
+        }
+    }
+}
+
+private final class DiskTestLockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func withLock<Result>(_ body: (inout Value) -> Result) -> Result {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
+    }
+}

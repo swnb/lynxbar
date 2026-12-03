@@ -25,8 +25,20 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
     @Published private(set) var selectedActivityTotals = DiskRangeTransferTotals.empty(.minute)
     @Published private(set) var processActivity: [DiskProcessProvider.Usage] = []
     @Published private(set) var processAttributionAvailability: DiskProcessAttributionAvailability = .collecting
+    @Published private(set) var processSortMode: DiskProcessSortMode = .all
+    @Published private(set) var processAttributionSessionStartedAt: Date?
 
     var history: [Double] { historyResult.points.map(\.value) }
+
+    /// 计算选定时间窗内物理磁盘读/写速率的有效峰值（字节/秒）；无有效有限非负样本时对应方向返回 `nil`。
+    nonisolated static func peakActivityRates(
+        read: MetricHistoryResult,
+        write: MetricHistoryResult
+    ) -> (read: Double?, write: Double?) {
+        let readPeak = read.points.lazy.map(\.value).filter { $0.isFinite && $0 >= 0 }.max()
+        let writePeak = write.points.lazy.map(\.value).filter { $0.isFinite && $0 >= 0 }.max()
+        return (readPeak, writePeak)
+    }
 
     private let historyStore: MetricHistoryStore
     private let settings: Settings
@@ -42,6 +54,7 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
     private var cadenceCancellable: AnyCancellable?
     private var isRunning = false
     private var samplingGeneration: UInt64 = 0
+    private var capacityRangeGeneration: UInt64 = 0
     private var activeSampleCount = 0
     private var refreshRequestPending = false
 
@@ -49,6 +62,7 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
     private var activityTask: Task<Void, Never>?
     private var isActivityRunning = false
     private var activityGeneration: UInt64 = 0
+    private var activityRangeGeneration: UInt64 = 0
     private var previousDiskCounters: [String: DiskActivityProvider.RawDiskCounter] = [:]
     private var previousDiskCounterAt: Date?
     private var processAttributionTracker = DiskProcessAttributionTracker()
@@ -187,17 +201,24 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         scheduleSampling()
     }
 
-    /// 切换磁盘容量趋势的时间窗口（`1h / 1d / 1w`）。
+    /// 切换磁盘容量趋势的时间窗口（`1h / 1d / 1w`），以选窗代次防乱序覆盖。
     func selectRange(_ range: HistoryRange) {
         guard Self.allowedRanges.contains(range) else { return }
         selectedRange = range
+        capacityRangeGeneration &+= 1
+        let rangeGen = capacityRangeGeneration
         Task { [weak self] in
             guard let self else { return }
-            self.historyResult = await self.historyStore.query(
+            let queried = await self.historyStore.query(
                 .diskCapacityUsage,
                 range: range,
                 now: self.now()
             )
+            guard self.capacityRangeGeneration == rangeGen,
+                  self.selectedRange == range else {
+                return
+            }
+            self.historyResult = queried
         }
     }
 
@@ -271,9 +292,12 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
 
     /// 启动进程级磁盘读写归因（由 `.diskProcessAttribution` demand 独立控制）。
     ///
-    /// 重置归因 tracker 基线，确保重开面板后首个样本进入 `.collecting` 冷启动，不稀释关闭期间累计量。
+    /// 立即重置归因 tracker 基线并清空上一会话遗留排行，确保重开面板后首个样本诚实进入 `.collecting` 冷启动。
     func startProcessAttribution() {
         processAttributionTracker = DiskProcessAttributionTracker()
+        processActivity = []
+        processAttributionAvailability = .collecting
+        processAttributionSessionStartedAt = nil
         attributionDemanded = true
     }
 
@@ -283,10 +307,31 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         processAttributionTracker.cancelAttempt()
     }
 
-    /// 切换磁盘读写活动趋势与累计读写汇总的时间窗口（`1m / 1h / 5h / 1d`）。
+    /// 切换磁盘进程榜单排序维度（`All / Read / Write`），并立即基于全量活跃列表重排后截取 Top-N。
+    func selectProcessSortMode(_ mode: DiskProcessSortMode) {
+        guard processSortMode != mode else { return }
+        processSortMode = mode
+        publishProcessAttribution()
+    }
+
+    /// 查询打开「写入目标」弹窗的指定进程在当前会话中的最新状态（实时速率与单调累计字节）；进程已退出返回 `nil`。
+    func liveSessionUsage(
+        for process: DiskProcessProvider.Usage
+    ) -> DiskProcessProvider.Usage? {
+        guard let usage = processAttributionTracker.sessionUsage(identity: process.identity) else {
+            return nil
+        }
+        return usage.replacingName(
+            with: nameCache.name(for: usage.identity, fallback: process.name)
+        )
+    }
+
+    /// 切换磁盘读写活动趋势与累计读写汇总的时间窗口（`1m / 1h / 5h / 1d`），以选窗代次防乱序覆盖。
     func selectActivityRange(_ range: HistoryRange) {
         guard Self.allowedActivityRanges.contains(range) else { return }
         selectedActivityRange = range
+        activityRangeGeneration &+= 1
+        let rangeGen = activityRangeGeneration
         Task { [weak self] in
             guard let self else { return }
             let timestamp = self.now()
@@ -307,7 +352,10 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
             let readResult = await read
             let writeResult = await write
             let totalsResult = await totals
-            guard self.selectedActivityRange == range else { return }
+            guard self.activityRangeGeneration == rangeGen,
+                  self.selectedActivityRange == range else {
+                return
+            }
             self.readHistoryResult = readResult
             self.writeHistoryResult = writeResult
             self.selectedActivityTotals = self.presentableActivityTotals(totalsResult)
@@ -409,9 +457,15 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         return true
     }
 
+    /// 先对全量活跃进程按当前 `processSortMode` 排序，再截取 `processTopN` 并解析应用显示名，防止预截断排序遗漏单向读写大户。
     private func publishProcessAttribution() {
         processAttributionAvailability = processAttributionTracker.availability
-        processActivity = processAttributionTracker.usages
+        processAttributionSessionStartedAt = processAttributionTracker.sessionStartedAt
+        let sorted = DiskProcessProvider.sorted(
+            processAttributionTracker.usages,
+            by: processSortMode
+        )
+        processActivity = sorted
             .prefix(settings.processTopN)
             .map { usage in
                 usage.replacingName(
@@ -420,9 +474,10 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
             }
     }
 
-    /// 锁定单次 `selectedActivityRange` 串行查询读写历史与区间累计量，防止切换范围时的撕裂读。
+    /// 锁定单次 `selectedActivityRange` 与选窗代次串行查询读写历史与区间累计量，防止切换范围时的撕裂读。
     private func refreshActivityHistoryViews(at timestamp: Date, generation: UInt64) async {
         let range = selectedActivityRange
+        let rangeGen = activityRangeGeneration
         let read = await historyStore.query(
             .diskRead,
             range: range,
@@ -439,6 +494,7 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         )
         guard !Task.isCancelled,
               generation == activityGeneration,
+              rangeGen == activityRangeGeneration,
               selectedActivityRange == range else {
             return
         }

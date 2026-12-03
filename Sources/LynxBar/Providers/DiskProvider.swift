@@ -1,7 +1,8 @@
-import Foundation
+import AppKit
 import Darwin
+import Foundation
 
-/// 单个挂载卷的容量信息。
+/// 单个挂载卷的容量与硬件属性元数据。
 struct DiskVolume: Sendable, Identifiable {
     /// 物理设备路径，如 `/dev/disk3s1s1`。
     let device: String
@@ -13,9 +14,52 @@ struct DiskVolume: Sendable, Identifiable {
     let fileSystem: String
     let totalBytes: UInt64
     let freeBytes: UInt64
+    /// 是否内置卷（来自 `URLResourceKey.volumeIsInternalKey`）；未知时为 `nil`。
+    let isInternal: Bool?
+    /// 是否为允许用户安全弹出的外接/可移除卷（根卷 `/` 与 `/System/Volumes/*` 强制为 `false`）。
+    let isEjectable: Bool
+    /// macOS 面向重要用途的可用容量（含 APFS 可清除空间，与 Finder 显示口径一致）。
+    let importantUsageAvailableBytes: UInt64?
+
+    /// 构造挂载卷元数据；新增硬件与 APFS 扩展字段均带安全默认值以兼容存量调用。
+    init(
+        device: String,
+        name: String,
+        mountPoint: String,
+        fileSystem: String,
+        totalBytes: UInt64,
+        freeBytes: UInt64,
+        isInternal: Bool? = nil,
+        isEjectable: Bool = false,
+        importantUsageAvailableBytes: UInt64? = nil
+    ) {
+        self.device = device
+        self.name = name
+        self.mountPoint = mountPoint
+        self.fileSystem = fileSystem
+        self.totalBytes = totalBytes
+        self.freeBytes = freeBytes
+        self.isInternal = isInternal
+        self.isEjectable = DiskVolumeActions.canEject(
+            mountPoint: mountPoint,
+            isEjectable: isEjectable
+        )
+        self.importantUsageAvailableBytes = importantUsageAvailableBytes
+    }
+
     var usedBytes: UInt64 { totalBytes > freeBytes ? totalBytes - freeBytes : 0 }
     var usage: Double { totalBytes > 0 ? Double(usedBytes) / Double(totalBytes) : 0 }
     var id: String { mountPoint }
+
+    /// 相比 `statfs.f_bavail`，macOS APFS 可清除空间（Purgeable）带来的额外可用余量；仅当差值 >= 1 GiB 时返回。
+    var purgeableHintBytes: UInt64? {
+        guard let importantUsageAvailableBytes,
+              importantUsageAvailableBytes > freeBytes else {
+            return nil
+        }
+        let delta = importantUsageAvailableBytes - freeBytes
+        return delta >= 1_073_741_824 ? delta : nil
+    }
 }
 
 struct DiskSnapshot: Sendable {
@@ -27,13 +71,77 @@ struct DiskSnapshot: Sendable {
     var usage: Double { totalCapacity > 0 ? Double(totalUsed) / Double(totalCapacity) : 0 }
 }
 
-/// 磁盘容量采集（getmntinfo）。无状态，线程安全。
+/// 卷安全弹出动作失败原因。
+enum DiskVolumeActionError: Error, Equatable, Sendable {
+    /// 目标卷属于系统根卷或不可弹出卷，被安全边界拒绝。
+    case notEjectable
+    /// 系统弹出失败（例如卷上仍有文件被占用）。
+    case ejectFailed(String)
+}
+
+/// 磁盘卷与废纸篓的轻量系统动作边界（零目录遍历、零 TCC 权限弹窗、严格防护系统卷）。
+enum DiskVolumeActions {
+    /// 校验挂载点是否允许安全弹出：硬性拒绝空路径、根目录 `/` 及 `/System/Volumes/*` 系统核心卷。
+    static func canEject(mountPoint: String, isEjectable: Bool) -> Bool {
+        guard isEjectable else { return false }
+        let trimmed = mountPoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = (trimmed as NSString).standardizingPath
+        guard normalized != "/",
+              !normalized.hasPrefix("/System/Volumes") else {
+            return false
+        }
+        return true
+    }
+
+    /// 在 Finder 中直接打开指定挂载卷根目录。
+    @MainActor
+    static func revealInFinder(mountPoint: String) {
+        let trimmed = mountPoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: trimmed))
+    }
+
+    /// 通过 Finder 打开当前用户废纸篓窗口，不遍历 `~/.Trash` 内容，避免触发 macOS TCC 权限弹窗。
+    @MainActor
+    static func openTrash() {
+        guard let trashURL = FileManager.default.urls(
+            for: .trashDirectory,
+            in: .userDomainMask
+        ).first else {
+            return
+        }
+        NSWorkspace.shared.open(trashURL)
+    }
+
+    /// 在后台线程安全卸载并弹出外接可移除卷；严格拒绝根卷 `/` 与系统卷，避免阻塞主线程。
+    static func eject(
+        mountPoint: String,
+        isEjectable: Bool
+    ) async -> Result<Void, DiskVolumeActionError> {
+        guard canEject(mountPoint: mountPoint, isEjectable: isEjectable) else {
+            return .failure(.notEjectable)
+        }
+        let targetURL = URL(fileURLWithPath: mountPoint)
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                try NSWorkspace.shared.unmountAndEjectDevice(at: targetURL)
+                return .success(())
+            } catch {
+                return .failure(.ejectFailed(error.localizedDescription))
+            }
+        }.value
+    }
+}
+
+/// 磁盘容量采集（getmntinfo + URL 卷属性）。无状态，线程安全。
 enum DiskProvider {
     /// 真实文件系统白名单；排除 devfs / autofs / 虚拟挂载等。
     private static let realFileSystems: Set<String> = [
         "apfs", "hfs", "msdos", "exfat", "ntfs", "ufsd_NTFS", "apfs_mutex",
     ]
 
+    /// 采集当前挂载的真实磁盘卷容量、内置/可弹出属性及 APFS 重要用途可用空间。
     static func sample() -> DiskSnapshot {
         var snapshot = DiskSnapshot()
         var buffer: UnsafeMutablePointer<statfs>?
@@ -56,13 +164,29 @@ enum DiskProvider {
             let total = UInt64(info.f_blocks) * blockSize
             let free = UInt64(info.f_bavail) * blockSize
 
+            let mountURL = URL(fileURLWithPath: mountPoint)
+            let resourceValues = try? mountURL.resourceValues(forKeys: [
+                .volumeIsInternalKey,
+                .volumeIsEjectableKey,
+                .volumeIsRemovableKey,
+                .volumeAvailableCapacityForImportantUsageKey,
+            ])
+            let isInternal = resourceValues?.volumeIsInternal
+            let rawEjectable = (resourceValues?.volumeIsEjectable ?? false)
+                || (resourceValues?.volumeIsRemovable ?? false)
+            let importantAvailable = resourceValues?.volumeAvailableCapacityForImportantUsage
+                .flatMap { $0 >= 0 ? UInt64($0) : nil }
+
             let volume = DiskVolume(
                 device: device,
                 name: FileManager.default.displayName(atPath: mountPoint),
                 mountPoint: mountPoint,
                 fileSystem: fileSystem,
                 totalBytes: total,
-                freeBytes: free
+                freeBytes: free,
+                isInternal: isInternal,
+                isEjectable: rawEjectable,
+                importantUsageAvailableBytes: importantAvailable
             )
             snapshot.volumes.append(volume)
         }
