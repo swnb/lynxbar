@@ -177,7 +177,7 @@ struct NetworkPanelView: View {
                                         }
                                         .help(vpnBadgeHelpText)
                                         .accessibilityLabel(vpnBadgeAccessibilityLabel)
-                                    MetricHelpBadge(topic: .networkVPN, tint: Theme.networkOutput)
+                                    MetricHelpBadge(topic: .networkVPN)
                                 }
                             }
                         }
@@ -397,7 +397,7 @@ private struct NetworkProcessTrafficCard: View {
                         .font(Theme.Font.micro)
                         .foregroundStyle(Theme.mutedInk)
                         .lineLimit(1)
-                    MetricHelpBadge(topic: .networkExternalTraffic, tint: Theme.networkInput)
+                    MetricHelpBadge(topic: .networkExternalTraffic)
                 }
                 Spacer(minLength: 4)
                 Text("Download")

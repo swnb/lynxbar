@@ -180,7 +180,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 - **完整可见命中区域（`v2InteractiveSurface()`）**：自定义 `plain` button 在完成 frame 布局后统一声明 `contentShape(Rectangle())`，确保 tab、范围选择器、底部导航、健康行、行动行、进程行、复制按钮和折叠行整个可见背景均可点击，而非仅响应文字或图标本身。
 - **Hover 与键盘焦点分离**：可交互行提供 `hoverFill` 反馈；`FocusState` 使用独立焦点环颜色（`Theme.focusRingColor(isSelected:)`），与选中态填充（`selectionSoft` / `selectedFill`）明确区隔。
 - **精确剪贴板边界**：`ClipboardAction` 对空值拒绝写入，非空值逐字节写入 `NSPasteboard`，成功后展示限时反馈与明确 AX label。
-- **悬停指标解释注册表（`MetricHelpTopic` / `MetricHelpBadge`）**：在各资源与 AI 详情页的专业指标旁统一提供紧凑 `?` 徽标（`Overview` 保持零干扰不挂 `?`），悬停约 `160ms` 或点击固定后弹出结构化双语卡片（「含义 / What it is」与「有什么用 / Why it matters」），同时暴露完整的 VoiceOver 标签与提示；所有解释文案集中维护在 `Kit/MetricHelp.swift` 与双语 `Localizable.strings` 中，确保与真实系统数据源口径一致。
+- **悬停指标解释注册表（`MetricHelpTopic` / `MetricHelpCoordinator` / `MetricHelpBadge`）**：在各资源与 AI 详情页的专业指标旁统一提供紧凑 `?` 徽标（`Overview` 与 `OverviewAIQuotaRow` 保持零干扰不挂 `?`），悬停约 `160ms` 或点击固定后由单例 `MetricHelpCoordinator` 通过非激活无边框浮层（`NonActivatingHelpPanel`，不抢占 `StatusBarPanel` 键焦点，保持 `⌘,` 与 `⌘1–⌘8` 快捷键可用，且 `Esc` 优先仅关闭浮卡）在触发点上方（顶部空间不足时自动翻转至下方）弹出结构化双语卡片（「含义 / What it is」与「有什么用 / Why it matters」），并随滚动、点击外部或切页自动收起；所有解释文案集中维护在 `Kit/MetricHelp.swift` 与双语 `Localizable.strings` 中，确保与真实系统数据源口径一致。
 - **诚实空状态与 AX 语义**：导航与范围选择器具备 `.isSelected` trait；折叠区明确暴露 `Expanded` / `Collapsed` AX value；所有采集前/异常/缓存场景诚实显示 `Collecting` / `Unavailable` / `Cached` / `Warming up`。
 
 ---

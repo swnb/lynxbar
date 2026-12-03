@@ -597,6 +597,49 @@ struct CopyableValueRow: View {
     }
 }
 
+/// Shared compact metric summary column with icon, label, optional `?` help badge, primary value, and secondary detail line.
+struct ContextColumn: View {
+    let systemName: String
+    let label: String
+    let value: String
+    let detail: String?
+    var color: Color = Theme.secondaryInk
+    var helpTopic: MetricHelpTopic? = nil
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: systemName)
+                .font(Theme.Font.callout.weight(.semibold))
+                .foregroundStyle(color)
+                .frame(width: 14)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 3) {
+                    Text(LocalizedStringKey(label))
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
+                    if let helpTopic {
+                        MetricHelpBadge(topic: helpTopic, tint: color)
+                    }
+                }
+                Text(value)
+                    .font(Theme.Font.bodyRounded.weight(.semibold))
+                    .monospacedDigit()
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.mutedInk)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: helpTopic == nil ? .combine : .contain)
+    }
+}
+
 struct DisclosureRow<Content: View>: View {
     let title: String
     let subtitle: String

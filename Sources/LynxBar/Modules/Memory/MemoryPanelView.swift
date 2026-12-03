@@ -257,23 +257,24 @@ struct MemoryPanelView: View {
                     .frame(width: 30, height: 30)
                     .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(LocalizedStringKey(pressureTitle))
-                            .font(Theme.Font.title3.weight(.bold))
-                            .foregroundStyle(pressureColor)
-                        HStack(spacing: 3) {
+                    HStack(alignment: .bottom, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(LocalizedStringKey(pressureTitle))
+                                .font(Theme.Font.title3.weight(.bold))
+                                .foregroundStyle(pressureColor)
                             Text("Memory pressure")
                                 .font(Theme.Font.micro)
                                 .foregroundStyle(Theme.mutedInk)
                                 .lineLimit(1)
-                            MetricHelpBadge(topic: .memoryPressure, tint: pressureColor)
                         }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Memory pressure")
+                        .accessibilityValue(Text(LocalizedStringKey(pressureTitle)))
+
+                        MetricHelpBadge(topic: .memoryPressure, tint: pressureColor)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("Memory pressure")
-                .accessibilityValue(Text(LocalizedStringKey(pressureTitle)))
 
                 Rectangle()
                     .fill(Theme.cardHairline)
@@ -430,7 +431,7 @@ struct MemoryPanelView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
         }
-        .frame(height: 62)
+        .frame(minHeight: 62)
     }
 
     /// 内存大头榜：彻底聚焦内存维度，支持按应用聚合（默认）与按 PID 明细切换。
@@ -752,7 +753,7 @@ private struct CompositionRow: View {
                 Text(LocalizedStringKey(label))
                     .foregroundStyle(Theme.secondaryInk)
                 if let helpTopic {
-                    MetricHelpBadge(topic: helpTopic, tint: Theme.memory)
+                    MetricHelpBadge(topic: helpTopic)
                 }
             }
             Spacer()

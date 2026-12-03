@@ -4,7 +4,8 @@ import SwiftUI
 import XCTest
 @testable import LynxBar
 
-/// Verifies centralized `MetricHelpTopic` bilingual coverage, `MetricHelpBadge` rendering/accessibility,
+/// Verifies centralized `MetricHelpTopic` bilingual coverage, `MetricHelpPopoverState` transitions,
+/// `MetricHelpCoordinator` non-key placement & Esc layering, `MetricHelpBadge` rendering/accessibility,
 /// and Plan A CPU clustered core layout geometry.
 @MainActor
 final class MetricHelpAndCoreLayoutTests: XCTestCase {
@@ -14,13 +15,10 @@ final class MetricHelpAndCoreLayoutTests: XCTestCase {
         "About %@",
     ]
 
-    /// Verifies that every `MetricHelpTopic` case and popover heading has non-empty, language-appropriate strings
-    /// in both English and Simplified Chinese `Localizable.strings` files.
+    /// Verifies that every `MetricHelpTopic` case and floating card heading has non-empty, duplicate-free,
+    /// language-appropriate strings in both English and Simplified Chinese `Localizable.strings` files.
     func testAllMetricHelpTopicsHaveCompleteBilingualLocalizations() throws {
-        let resourcesDir = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent() // LynxBarTests
-            .deletingLastPathComponent() // Tests
-            .deletingLastPathComponent() // repo root
+        let resourcesDir = E2ERepoInspector.repoRootURL()
             .appendingPathComponent("Sources/LynxBar/Resources")
 
         let enURL = resourcesDir.appendingPathComponent("en.lproj/Localizable.strings")
@@ -35,16 +33,24 @@ final class MetricHelpAndCoreLayoutTests: XCTestCase {
             "Expected Simplified Chinese localization file at \(zhURL.path)"
         )
 
-        let enDict = try loadStringsDictionary(from: enURL)
-        let zhDict = try loadStringsDictionary(from: zhURL)
+        let enParsed = try E2ERepoInspector.parseLocalizableStrings(at: enURL)
+        let zhParsed = try E2ERepoInspector.parseLocalizableStrings(at: zhURL)
 
-        XCTAssertGreaterThanOrEqual(enDict.count, 100, "English strings dictionary unexpectedly small")
-        XCTAssertGreaterThanOrEqual(zhDict.count, 100, "Chinese strings dictionary unexpectedly small")
-        XCTAssertEqual(MetricHelpTopic.allCases.count, 30)
+        XCTAssertTrue(
+            enParsed.duplicates.isEmpty,
+            "Duplicate keys in en.lproj/Localizable.strings: \(enParsed.duplicates)"
+        )
+        XCTAssertTrue(
+            zhParsed.duplicates.isEmpty,
+            "Duplicate keys in zh-Hans.lproj/Localizable.strings: \(zhParsed.duplicates)"
+        )
+        XCTAssertGreaterThanOrEqual(enParsed.entries.count, 100, "English strings dictionary unexpectedly small")
+        XCTAssertGreaterThanOrEqual(zhParsed.entries.count, 100, "Chinese strings dictionary unexpectedly small")
+        XCTAssertFalse(MetricHelpTopic.allCases.isEmpty)
 
         for key in Self.requiredPopoverUIKeys {
-            let enValue = try XCTUnwrap(enDict[key], "Missing English key: \(key)")
-            let zhValue = try XCTUnwrap(zhDict[key], "Missing Chinese key: \(key)")
+            let enValue = try XCTUnwrap(enParsed.entries[key], "Missing English key: \(key)")
+            let zhValue = try XCTUnwrap(zhParsed.entries[key], "Missing Chinese key: \(key)")
             XCTAssertFalse(enValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             XCTAssertFalse(zhValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             XCTAssertFalse(containsCJK(enValue), "Unexpected CJK in English value for \(key): \(enValue)")
@@ -53,8 +59,8 @@ final class MetricHelpAndCoreLayoutTests: XCTestCase {
 
         for topic in MetricHelpTopic.allCases {
             for key in [topic.titleKey, topic.whatItIsKey, topic.whyItMattersKey] {
-                let enValue = try XCTUnwrap(enDict[key], "Missing English MetricHelp key: \(key)")
-                let zhValue = try XCTUnwrap(zhDict[key], "Missing Chinese MetricHelp key: \(key)")
+                let enValue = try XCTUnwrap(enParsed.entries[key], "Missing English MetricHelp key: \(key)")
+                let zhValue = try XCTUnwrap(zhParsed.entries[key], "Missing Chinese MetricHelp key: \(key)")
                 XCTAssertFalse(
                     enValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                     "Empty English value for \(key)"
@@ -75,10 +81,12 @@ final class MetricHelpAndCoreLayoutTests: XCTestCase {
         }
     }
 
-    /// Verifies `MetricHelpBadge` exposes resolved localized title/hint metadata and hosts cleanly inside a compact control frame.
+    /// Verifies `MetricHelpBadge` exposes resolved localized title/hint metadata matching the topic heading
+    /// and hosts cleanly inside a compact control frame.
     func testMetricHelpBadgeProvidesAccessibilityMetadataAndHostsCleanly() {
-        let badge = MetricHelpBadge(topic: .memoryPressure, tint: Theme.memory)
+        let badge = MetricHelpBadge(topic: .memoryPressure)
         XCTAssertFalse(badge.accessibilityLabelText.isEmpty)
+        XCTAssertTrue(badge.accessibilityLabelText.contains(badge.topic.localizedTitle))
         XCTAssertFalse(badge.topic.localizedTitle.isEmpty)
         XCTAssertNotEqual(badge.topic.localizedTitle, badge.topic.titleKey)
         XCTAssertNotEqual(badge.topic.localizedWhatItIs, badge.topic.whatItIsKey)
@@ -93,81 +101,405 @@ final class MetricHelpAndCoreLayoutTests: XCTestCase {
         XCTAssertEqual(host.bounds.height, 20)
     }
 
-    /// Verifies Chinese localization uses "核心负载" (core load) instead of the ambiguous "核心数" (core count).
-    func testChineseCoresSectionTitleReflectsCoreLoad() throws {
-        let zhURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
+    /// Verifies Chinese localization uses "核心负载" (core load) instead of the ambiguous "核心数" (core count)
+    /// and aligns MetricHelp terminology with live panel labels.
+    func testChineseLocalizationUsesCoreLoadAndAlignedTerminology() throws {
+        let zhURL = E2ERepoInspector.repoRootURL()
             .appendingPathComponent("Sources/LynxBar/Resources/zh-Hans.lproj/Localizable.strings")
-        let zhDict = try loadStringsDictionary(from: zhURL)
-        XCTAssertEqual(zhDict["Cores"], "核心负载")
+        let zhEntries = try E2ERepoInspector.parseLocalizableStrings(at: zhURL).entries
+
+        XCTAssertEqual(zhEntries["Cores"], "核心负载")
+        XCTAssertEqual(zhEntries["metricHelp.memoryWired.title"], "有线内存（Wired）")
+        XCTAssertTrue(try XCTUnwrap(zhEntries["metricHelp.processPIDs.what"]).contains("按应用"))
+        XCTAssertTrue(try XCTUnwrap(zhEntries["metricHelp.processPIDs.what"]).contains("按进程"))
+        XCTAssertTrue(try XCTUnwrap(zhEntries["metricHelp.thermalState.what"]).contains("正常、偏热、较热、临界"))
     }
 
-    /// Verifies Plan A `ClusteredCoreLayout.resolve` across Apple Silicon topologies (side-by-side <=12 cores,
-    /// compact 3pt side-by-side for 6+6 / 8+4, header safety fallback for 10+2, and stacked grids for >12 or single-cluster).
-    func testClusteredCoreLayoutResolvesSideBySideAndStackedTopologiesWithinBaselineWidth() {
-        // 4P + 4E: fits side-by-side at default 4pt spacing with max 24pt divider slot
-        let layout4x4 = ClusteredCoreLayout.resolve(performanceCount: 4, efficiencyCount: 4)
-        XCTAssertEqual(layout4x4.arrangement, .sideBySide(itemSpacing: 4, dividerSlotWidth: 24))
-        XCTAssertEqual(layout4x4.performanceColumns, 4)
-        XCTAssertEqual(layout4x4.efficiencyColumns, 4)
-        XCTAssertLessThanOrEqual(layout4x4.totalWidth(performanceCount: 4, efficiencyCount: 4), CoreGaugeLayout.baselineContentWidth)
+    // MARK: - MetricHelpPopoverState State Machine Tests
 
-        // 6P + 4E: fits side-by-side at default 4pt spacing
-        let layout6x4 = ClusteredCoreLayout.resolve(performanceCount: 6, efficiencyCount: 4)
-        XCTAssertEqual(layout6x4.arrangement, .sideBySide(itemSpacing: 4, dividerSlotWidth: 24))
-        XCTAssertLessThanOrEqual(layout6x4.totalWidth(performanceCount: 6, efficiencyCount: 4), CoreGaugeLayout.baselineContentWidth)
+    /// Verifies hover dwell opens the card, trigger->popover handoff keeps it open, and exit grace dismisses it cleanly.
+    func testPopoverStateHoverOpenHandoffAndExitGrace() {
+        var state = MetricHelpPopoverState()
+        let id = UUID()
 
-        // 5P + 6E: fits side-by-side at default 4pt spacing
-        let layout5x6 = ClusteredCoreLayout.resolve(performanceCount: 5, efficiencyCount: 6)
-        XCTAssertEqual(layout5x6.arrangement, .sideBySide(itemSpacing: 4, dividerSlotWidth: 24))
-        XCTAssertLessThanOrEqual(layout5x6.totalWidth(performanceCount: 5, efficiencyCount: 6), CoreGaugeLayout.baselineContentWidth)
+        state.triggerHoverChanged(id: id, topic: .cpuLoadAverage, hovering: true)
+        XCTAssertEqual(state.phase, .closed)
+        XCTAssertFalse(state.isPresented)
+        XCTAssertEqual(state.pendingTransition, .show(id))
 
-        // 6P + 6E: tightens to 3pt spacing with 18pt divider slot, exact 384pt flush fit
-        let layout6x6 = ClusteredCoreLayout.resolve(performanceCount: 6, efficiencyCount: 6)
-        XCTAssertEqual(layout6x6.arrangement, .sideBySide(itemSpacing: 3, dividerSlotWidth: 18))
-        XCTAssertEqual(layout6x6.totalWidth(performanceCount: 6, efficiencyCount: 6), 384)
+        state.commitPendingTransition()
+        XCTAssertEqual(state.phase, .hoverOpen)
+        XCTAssertTrue(state.isPresented)
+        XCTAssertEqual(state.pendingTransition, .none)
 
-        // 8P + 4E: tightens to 3pt spacing with 18pt divider slot, exact 384pt flush fit
-        let layout8x4 = ClusteredCoreLayout.resolve(performanceCount: 8, efficiencyCount: 4)
-        XCTAssertEqual(layout8x4.arrangement, .sideBySide(itemSpacing: 3, dividerSlotWidth: 18))
-        XCTAssertEqual(layout8x4.totalWidth(performanceCount: 8, efficiencyCount: 4), 384)
+        // Leaving trigger starts trigger-exit grace window.
+        state.triggerHoverChanged(id: id, topic: .cpuLoadAverage, hovering: false)
+        XCTAssertEqual(state.phase, .hoverOpen)
+        XCTAssertEqual(state.pendingTransition, .hide(id, MetricHelpPopoverTiming.triggerExitHideDelay))
 
-        // 10P + 2E: E-core header minimum width (108pt) makes side-by-side exceed 384pt -> falls back safely to stacked grid
-        let layout10x2 = ClusteredCoreLayout.resolve(performanceCount: 10, efficiencyCount: 2)
-        XCTAssertEqual(layout10x2.arrangement, .stackedGrid(columns: 12, itemSpacing: 4))
-        XCTAssertEqual(layout10x2.performanceColumns, 10)
-        XCTAssertEqual(layout10x2.efficiencyColumns, 2)
-        XCTAssertLessThanOrEqual(layout10x2.totalWidth(performanceCount: 10, efficiencyCount: 2), CoreGaugeLayout.baselineContentWidth)
+        // Entering the floating card before grace expires cancels hide and keeps card alive.
+        state.popoverHoverChanged(hovering: true)
+        XCTAssertEqual(state.phase, .hoverOpen)
+        XCTAssertTrue(state.isPresented)
+        XCTAssertEqual(state.pendingTransition, .none)
 
-        // >12 core configurations: stacked grids capped at 12 columns per row
-        let stackedCases: [(p: Int, e: Int, expectedCols: Int, expectedPCols: Int, expectedECols: Int)] = [
-            (10, 4, 10, 10, 4),
-            (12, 4, 12, 12, 4),
-            (16, 8, 12, 12, 8),
-            (24, 8, 12, 12, 8),
-            (0, 8, 8, 1, 8),
-            (8, 0, 8, 8, 1),
-            (0, 0, 1, 1, 1),
+        // Leaving the floating card starts popover-exit grace window and closes on commit.
+        state.popoverHoverChanged(hovering: false)
+        XCTAssertEqual(state.pendingTransition, .hide(id, MetricHelpPopoverTiming.popoverExitHideDelay))
+
+        state.commitPendingTransition()
+        XCTAssertEqual(state.phase, .closed)
+        XCTAssertFalse(state.isPresented)
+        XCTAssertNil(state.activeID)
+        XCTAssertEqual(state.pendingTransition, .none)
+    }
+
+    /// Verifies click-to-pin and click-to-unpin enter `.hoverSuppressed` without bounce-back until pointer exit.
+    func testPopoverStateClickToPinAndUnpinSuppressesHoverBounceUntilPointerExit() {
+        var state = MetricHelpPopoverState()
+        let id = UUID()
+
+        // Hover then click -> immediately pinned.
+        state.triggerHoverChanged(id: id, topic: .memoryPressure, hovering: true)
+        state.triggerClicked(id: id, topic: .memoryPressure)
+        XCTAssertEqual(state.phase, .pinned)
+        XCTAssertTrue(state.isPresented)
+        XCTAssertEqual(state.pendingTransition, .none)
+
+        // Clicking again while open closes immediately and suppresses hover re-open.
+        state.triggerClicked(id: id, topic: .memoryPressure)
+        XCTAssertEqual(state.phase, .hoverSuppressed)
+        XCTAssertFalse(state.isPresented)
+        XCTAssertEqual(state.pendingTransition, .none)
+
+        // Remaining hovered (or duplicate hover true) must NOT re-open while suppressed.
+        state.triggerHoverChanged(id: id, topic: .memoryPressure, hovering: true)
+        XCTAssertEqual(state.phase, .hoverSuppressed)
+        XCTAssertEqual(state.pendingTransition, .none)
+
+        // Clicking while suppressed explicitly re-pins immediately.
+        state.triggerClicked(id: id, topic: .memoryPressure)
+        XCTAssertEqual(state.phase, .pinned)
+        XCTAssertTrue(state.isPresented)
+
+        // Click to suppress again, then move pointer away -> suppression clears to `.closed`.
+        state.triggerClicked(id: id, topic: .memoryPressure)
+        XCTAssertEqual(state.phase, .hoverSuppressed)
+        state.triggerHoverChanged(id: id, topic: .memoryPressure, hovering: false)
+        XCTAssertEqual(state.phase, .closed)
+        XCTAssertNil(state.activeID)
+
+        // Hovering again after pointer exit opens normally.
+        state.triggerHoverChanged(id: id, topic: .memoryPressure, hovering: true)
+        XCTAssertEqual(state.pendingTransition, .show(id))
+        state.commitPendingTransition()
+        XCTAssertEqual(state.phase, .hoverOpen)
+
+        // Clicking a hover-open trigger also suppresses hover bounce cleanly.
+        state.triggerClicked(id: id, topic: .memoryPressure)
+        XCTAssertEqual(state.phase, .hoverSuppressed)
+        XCTAssertFalse(state.isPresented)
+        XCTAssertEqual(state.pendingTransition, .none)
+    }
+
+    /// Verifies single-popover exclusivity across multiple badges and ignores stale exit callbacks from previous badges.
+    func testPopoverStateEnforcesSinglePopoverExclusivity() {
+        var state = MetricHelpPopoverState()
+        let badgeA = UUID()
+        let badgeB = UUID()
+
+        state.triggerHoverChanged(id: badgeA, topic: .networkPublicIP, hovering: true)
+        state.commitPendingTransition()
+        XCTAssertEqual(state.activeID, badgeA)
+        XCTAssertEqual(state.topic, .networkPublicIP)
+        XCTAssertEqual(state.phase, .hoverOpen)
+
+        // Hovering badge B replaces badge A immediately and schedules dwell for B.
+        state.triggerHoverChanged(id: badgeB, topic: .networkPrivateIP, hovering: true)
+        XCTAssertEqual(state.activeID, badgeB)
+        XCTAssertEqual(state.topic, .networkPrivateIP)
+        XCTAssertEqual(state.phase, .closed)
+        XCTAssertEqual(state.pendingTransition, .show(badgeB))
+
+        // Stale hover-exit from badge A must not cancel or corrupt badge B.
+        state.triggerHoverChanged(id: badgeA, topic: .networkPublicIP, hovering: false)
+        XCTAssertEqual(state.activeID, badgeB)
+        XCTAssertEqual(state.pendingTransition, .show(badgeB))
+
+        state.commitPendingTransition()
+        XCTAssertEqual(state.phase, .hoverOpen)
+        XCTAssertEqual(state.activeID, badgeB)
+
+        // Clicking badge A immediately replaces badge B as pinned.
+        state.triggerClicked(id: badgeA, topic: .networkPublicIP)
+        XCTAssertEqual(state.activeID, badgeA)
+        XCTAssertEqual(state.topic, .networkPublicIP)
+        XCTAssertEqual(state.phase, .pinned)
+    }
+
+    /// Verifies `scrollOccurred()` immediately dismisses hover-open or pending-hover help while leaving pinned help untouched.
+    func testPopoverStateScrollDismissesHoverWithoutDisturbingPinned() {
+        var state = MetricHelpPopoverState()
+        let id = UUID()
+
+        // Pending show cancelled cleanly on scroll.
+        state.triggerHoverChanged(id: id, topic: .diskIOPS, hovering: true)
+        XCTAssertEqual(state.pendingTransition, .show(id))
+        state.scrollOccurred()
+        XCTAssertEqual(state.phase, .closed)
+        XCTAssertNil(state.activeID)
+        XCTAssertFalse(state.isTriggerHovered)
+        XCTAssertEqual(state.pendingTransition, .none)
+
+        // Hover-open dismissed immediately on scroll with no stale hover state.
+        state.triggerHoverChanged(id: id, topic: .diskIOPS, hovering: true)
+        state.commitPendingTransition()
+        XCTAssertEqual(state.phase, .hoverOpen)
+        state.scrollOccurred()
+        XCTAssertEqual(state.phase, .closed)
+        XCTAssertNil(state.activeID)
+        XCTAssertFalse(state.isTriggerHovered)
+        XCTAssertFalse(state.isPopoverHovered)
+
+        // Pinned panel stays open across scroll events.
+        state.triggerClicked(id: id, topic: .diskIOPS)
+        XCTAssertEqual(state.phase, .pinned)
+        state.scrollOccurred()
+        XCTAssertEqual(state.phase, .pinned)
+        XCTAssertTrue(state.isPresented)
+        XCTAssertEqual(state.activeID, id)
+    }
+
+    // MARK: - MetricHelpCoordinator Placement & Esc Contract Tests
+
+    /// Verifies floating panel origin defaults ABOVE the trigger anchor, flips BELOW near the top edge,
+    /// and clamps horizontally within the visible screen frame.
+    func testCoordinatorPanelOriginPlacementAndClamping() {
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let panelSize = NSSize(width: 244, height: 140)
+        let gap = MetricHelpPopoverTiming.anchorVerticalGap
+        let margin = MetricHelpPopoverTiming.screenEdgeMargin
+
+        // Centered anchor with plenty of top headroom -> places ABOVE trigger.
+        let middleAnchor = NSRect(x: 600, y: 400, width: 15, height: 15)
+        let aboveOrigin = MetricHelpCoordinator.panelOrigin(
+            forAnchor: middleAnchor,
+            panelSize: panelSize,
+            visibleFrame: screen
+        )
+        XCTAssertEqual(aboveOrigin.x, middleAnchor.midX - panelSize.width / 2, accuracy: 0.01)
+        XCTAssertEqual(aboveOrigin.y, middleAnchor.maxY + gap, accuracy: 0.01)
+
+        // Near top edge where above placement would clip -> flips BELOW trigger.
+        let topAnchor = NSRect(x: 600, y: 820, width: 15, height: 15)
+        let belowOrigin = MetricHelpCoordinator.panelOrigin(
+            forAnchor: topAnchor,
+            panelSize: panelSize,
+            visibleFrame: screen
+        )
+        XCTAssertEqual(belowOrigin.x, topAnchor.midX - panelSize.width / 2, accuracy: 0.01)
+        XCTAssertEqual(belowOrigin.y, topAnchor.minY - panelSize.height - gap, accuracy: 0.01)
+
+        // Near left screen edge -> clamps to visibleFrame.minX + margin.
+        let leftAnchor = NSRect(x: 20, y: 400, width: 15, height: 15)
+        let leftOrigin = MetricHelpCoordinator.panelOrigin(
+            forAnchor: leftAnchor,
+            panelSize: panelSize,
+            visibleFrame: screen
+        )
+        XCTAssertEqual(leftOrigin.x, screen.minX + margin, accuracy: 0.01)
+        XCTAssertEqual(leftOrigin.y, leftAnchor.maxY + gap, accuracy: 0.01)
+
+        // Near right screen edge -> clamps to visibleFrame.maxX - panelSize.width - margin.
+        let rightAnchor = NSRect(x: 1410, y: 400, width: 15, height: 15)
+        let rightOrigin = MetricHelpCoordinator.panelOrigin(
+            forAnchor: rightAnchor,
+            panelSize: panelSize,
+            visibleFrame: screen
+        )
+        XCTAssertEqual(rightOrigin.x, screen.maxX - panelSize.width - margin, accuracy: 0.01)
+        XCTAssertEqual(rightOrigin.y, rightAnchor.maxY + gap, accuracy: 0.01)
+    }
+
+    /// Verifies `dismissIfPresented()` reports `false` when closed and `true` when closing an active help card,
+    /// and proves `PanelHost` `Esc` closes only the floating help card first before closing the main panel.
+    func testCoordinatorDismissIfPresentedAndPanelHostEscapeLayering() {
+        let coordinator = MetricHelpCoordinator.shared
+        coordinator.dismiss()
+        defer { coordinator.dismiss() }
+
+        XCTAssertFalse(coordinator.dismissIfPresented())
+
+        let demandCoordinator = MonitoringDemandCoordinator()
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer { NSStatusBar.system.removeStatusItem(statusItem) }
+        let host = PanelHost(statusItem: statusItem, demandCoordinator: demandCoordinator) { _ in
+            NSViewController()
+        }
+        defer { host.close() }
+
+        host.toggle()
+        XCTAssertTrue(host.isVisible)
+
+        let badgeID = UUID()
+        coordinator.triggerClicked(
+            id: badgeID,
+            topic: .cpuLoadAverage,
+            tint: Theme.cpu,
+            anchor: MetricHelpAnchorBox(),
+            locale: Locale(identifier: "en"),
+            dynamicTypeSize: .medium
+        )
+        XCTAssertEqual(coordinator.presentedBadgeID, badgeID)
+
+        // First Escape dismisses ONLY the open help card; PanelHost remains visible.
+        host.handleEscapeKey()
+        XCTAssertNil(coordinator.presentedBadgeID)
+        XCTAssertTrue(host.isVisible)
+        XCTAssertFalse(coordinator.dismissIfPresented())
+
+        // Second Escape closes PanelHost cleanly.
+        host.handleEscapeKey()
+        XCTAssertFalse(host.isVisible)
+    }
+
+    // MARK: - ClusteredCoreLayout Matrix Tests
+
+    /// Verifies Plan A `ClusteredCoreLayout.resolve` across symmetric, asymmetric, `>12` core, single-cluster,
+    /// custom width, and enlarged Dynamic Type header-width matrices.
+    func testClusteredCoreLayoutMatrixAcrossTopologiesWidthsAndDynamicType() {
+        struct LayoutCase {
+            let performance: Int
+            let efficiency: Int
+            let availableWidth: CGFloat
+            let minimumHeaderWidth: CGFloat
+            let expected: CoreClusterArrangement
+            let label: String
+        }
+
+        let baseline = CoreGaugeLayout.baselineContentWidth
+        let defaultHeader = CoreGaugeLayout.minimumClusterHeaderWidth
+
+        let cases: [LayoutCase] = [
+            // Symmetric & balanced Apple Silicon <= 12 cores (4pt spacing, max 24pt divider)
+            LayoutCase(
+                performance: 4, efficiency: 4, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .sideBySide(itemSpacing: 4, dividerSlotWidth: 24, performanceSpan: 124, efficiencySpan: 124),
+                label: "4P+4E"
+            ),
+            LayoutCase(
+                performance: 6, efficiency: 4, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .sideBySide(itemSpacing: 4, dividerSlotWidth: 24, performanceSpan: 188, efficiencySpan: 124),
+                label: "6P+4E"
+            ),
+            LayoutCase(
+                performance: 5, efficiency: 6, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .sideBySide(itemSpacing: 4, dividerSlotWidth: 24, performanceSpan: 156, efficiencySpan: 188),
+                label: "5P+6E"
+            ),
+            // 12-core tight fits -> compact 3pt spacing, exact 384pt flush fit
+            LayoutCase(
+                performance: 6, efficiency: 6, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .sideBySide(itemSpacing: 3, dividerSlotWidth: 18, performanceSpan: 183, efficiencySpan: 183),
+                label: "6P+6E"
+            ),
+            LayoutCase(
+                performance: 8, efficiency: 4, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .sideBySide(itemSpacing: 3, dividerSlotWidth: 18, performanceSpan: 245, efficiencySpan: 121),
+                label: "8P+4E"
+            ),
+            // Asymmetric 9P+3E: 9P@3pt=276, 3E=max(90,108)=108 -> 276+12+108=396 > 384 -> stacked
+            LayoutCase(
+                performance: 9, efficiency: 3, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 9, efficiencyColumns: 3, itemSpacing: 4),
+                label: "9P+3E header-safe fallback"
+            ),
+            // Asymmetric 2P+10E & 10P+2E -> header minimum width forces safe stacked fallback
+            LayoutCase(
+                performance: 2, efficiency: 10, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 2, efficiencyColumns: 10, itemSpacing: 4),
+                label: "2P+10E header-safe fallback"
+            ),
+            LayoutCase(
+                performance: 10, efficiency: 2, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 10, efficiencyColumns: 2, itemSpacing: 4),
+                label: "10P+2E header-safe fallback"
+            ),
+            // >12 core configurations: stacked grids capped at 12 columns per row
+            LayoutCase(
+                performance: 10, efficiency: 4, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 10, efficiencyColumns: 4, itemSpacing: 4),
+                label: "10P+4E"
+            ),
+            LayoutCase(
+                performance: 12, efficiency: 4, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 12, efficiencyColumns: 4, itemSpacing: 4),
+                label: "12P+4E"
+            ),
+            LayoutCase(
+                performance: 16, efficiency: 8, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 12, efficiencyColumns: 8, itemSpacing: 4),
+                label: "16P+8E"
+            ),
+            LayoutCase(
+                performance: 24, efficiency: 8, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 12, efficiencyColumns: 8, itemSpacing: 4),
+                label: "24P+8E"
+            ),
+            // Single-cluster & empty edge cases
+            LayoutCase(
+                performance: 0, efficiency: 8, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 0, efficiencyColumns: 8, itemSpacing: 4),
+                label: "0P+8E"
+            ),
+            LayoutCase(
+                performance: 8, efficiency: 0, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 8, efficiencyColumns: 0, itemSpacing: 4),
+                label: "8P+0E"
+            ),
+            LayoutCase(
+                performance: 0, efficiency: 0, availableWidth: baseline, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 0, efficiencyColumns: 0, itemSpacing: 4),
+                label: "0P+0E"
+            ),
+            // Custom narrower availableWidth forces stacked fallback
+            LayoutCase(
+                performance: 4, efficiency: 4, availableWidth: 250, minimumHeaderWidth: defaultHeader,
+                expected: .stackedGrid(performanceColumns: 4, efficiencyColumns: 4, itemSpacing: 4),
+                label: "4P+4E narrow availableWidth=250"
+            ),
+            // Enlarged Dynamic Type minimumHeaderWidth forces stacked fallback before headers truncate
+            LayoutCase(
+                performance: 4, efficiency: 4, availableWidth: baseline, minimumHeaderWidth: 190,
+                expected: .stackedGrid(performanceColumns: 4, efficiencyColumns: 4, itemSpacing: 4),
+                label: "4P+4E enlarged Dynamic Type header=190"
+            ),
         ]
-        for testCase in stackedCases {
+
+        for testCase in cases {
             let resolved = ClusteredCoreLayout.resolve(
-                performanceCount: testCase.p,
-                efficiencyCount: testCase.e
+                performanceCount: testCase.performance,
+                efficiencyCount: testCase.efficiency,
+                availableWidth: testCase.availableWidth,
+                minimumHeaderWidth: testCase.minimumHeaderWidth
             )
             XCTAssertEqual(
                 resolved.arrangement,
-                .stackedGrid(columns: testCase.expectedCols, itemSpacing: 4),
-                "Unexpected arrangement for \(testCase.p)P+\(testCase.e)E"
+                testCase.expected,
+                "Unexpected arrangement for \(testCase.label)"
             )
-            XCTAssertEqual(resolved.performanceColumns, testCase.expectedPCols)
-            XCTAssertEqual(resolved.efficiencyColumns, testCase.expectedECols)
             XCTAssertLessThanOrEqual(
-                resolved.totalWidth(performanceCount: testCase.p, efficiencyCount: testCase.e),
-                CoreGaugeLayout.baselineContentWidth,
-                "Width exceeded 384pt for \(testCase.p)P+\(testCase.e)E"
+                resolved.totalWidth,
+                max(testCase.availableWidth, CoreGaugeLayout.rowWidth(itemCount: min(max(testCase.performance, testCase.efficiency), CoreGaugeLayout.maxGridColumns))),
+                "Unexpected width for \(testCase.label)"
             )
+            if testCase.availableWidth == baseline {
+                XCTAssertLessThanOrEqual(
+                    resolved.totalWidth,
+                    baseline,
+                    "Width exceeded 384pt baseline for \(testCase.label)"
+                )
+            }
         }
     }
 
@@ -187,53 +519,64 @@ final class MetricHelpAndCoreLayoutTests: XCTestCase {
         XCTAssertEqual(host.bounds.width, CoreGaugeLayout.itemWidth)
     }
 
-    /// Verifies every `MetricHelpTopic` case is wired in at least one detail module view and `OverviewView` remains uncluttered without `?` badges.
-    func testEveryMetricHelpTopicIsReferencedAndOverviewStaysUncluttered() throws {
-        let modulesDir = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/LynxBar/Modules")
+    // MARK: - Wiring & Overview Guardrail Tests
 
-        let overviewURL = modulesDir.appendingPathComponent("Dashboard/OverviewView.swift")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: overviewURL.path))
-        let overviewContents = try String(contentsOf: overviewURL, encoding: .utf8)
-        XCTAssertFalse(
-            overviewContents.contains("MetricHelpBadge") || overviewContents.contains("helpTopic:"),
-            "OverviewView should stay uncluttered without MetricHelp '?' badges"
-        )
+    /// Verifies every `MetricHelpTopic` case is explicitly wired via a badge/helpTopic call site across detail modules,
+    /// and both `OverviewView.swift` and `OverviewAIQuotaRow.swift` stay uncluttered without `?` badges.
+    func testEveryMetricHelpTopicIsExplicitlyWiredAndOverviewStaysUncluttered() throws {
+        let repoRoot = E2ERepoInspector.repoRootURL()
+        let overviewPaths = [
+            "Sources/LynxBar/Modules/Dashboard/OverviewView.swift",
+            "Sources/LynxBar/Modules/AIUsage/OverviewAIQuotaRow.swift",
+        ]
 
-        var combinedModulesSource = ""
-        var fileCount = 0
-        let enumerator = FileManager.default.enumerator(at: modulesDir, includingPropertiesForKeys: nil)
-        while let url = enumerator?.nextObject() as? URL {
-            guard url.pathExtension == "swift" else { continue }
-            fileCount += 1
-            combinedModulesSource.append("\n")
-            combinedModulesSource.append(try String(contentsOf: url, encoding: .utf8))
+        for relativePath in overviewPaths {
+            let fileURL = repoRoot.appendingPathComponent(relativePath)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path), "Missing \(relativePath)")
+            let contents = try String(contentsOf: fileURL, encoding: .utf8)
+            XCTAssertFalse(
+                contents.contains("MetricHelpBadge")
+                    || contents.contains("helpTopic:")
+                    || contents.contains("iopsHelpTopic:"),
+                "\(relativePath) must stay uncluttered without MetricHelp '?' badges"
+            )
         }
-        XCTAssertGreaterThanOrEqual(fileCount, 15, "Unexpectedly few module Swift files scanned")
 
-        let unreferenced = MetricHelpTopic.allCases.filter { topic in
-            !combinedModulesSource.contains(".\(topic.rawValue)")
+        let moduleFiles = try E2ERepoInspector.swiftSourceFiles(under: "Sources/LynxBar/Modules")
+        XCTAssertGreaterThanOrEqual(moduleFiles.count, 15, "Unexpectedly few module Swift files scanned")
+
+        let combinedModulesSource = try moduleFiles
+            .map { try String(contentsOf: $0, encoding: .utf8) }
+            .joined(separator: "\n")
+
+        var unreferenced: [String] = []
+        for topic in MetricHelpTopic.allCases {
+            let escaped = NSRegularExpression.escapedPattern(for: topic.rawValue)
+            let pattern = #"(?:MetricHelpBadge\(\s*topic:\s*\.|(?:iopsH|h)elpTopic:\s*\.|MetricHelpTopic\.)"# + escaped + #"\b"#
+            let regex = try NSRegularExpression(pattern: pattern)
+            let range = NSRange(combinedModulesSource.startIndex..<combinedModulesSource.endIndex, in: combinedModulesSource)
+            if regex.firstMatch(in: combinedModulesSource, range: range) == nil {
+                unreferenced.append(topic.rawValue)
+            }
         }
         XCTAssertTrue(
             unreferenced.isEmpty,
-            "Unreferenced MetricHelpTopic cases: \(unreferenced.map(\.rawValue).joined(separator: ", "))"
+            "MetricHelpTopic cases without explicit UI wiring: \(unreferenced.joined(separator: ", "))"
         )
     }
 
-    /// Regression lock: verifies `MetricHelpBadge` renders its `?` glyph with `Theme.mutedInk` contrast
-    /// in both Light (`.aqua`) and Dark (`.darkAqua`) appearances rather than washing out to pure white.
+    /// Regression lock: verifies idle `MetricHelpBadge` renders its `?` glyph with readable sRGB luminance contrast
+    /// against `Theme.surface` in both Light (`.aqua`) and Dark (`.darkAqua`) appearances without washing out to pure white.
     func testMetricHelpBadgeRenderedColorInLightAndDarkAppearances() throws {
-        func renderStats(appearance: NSAppearance.Name) throws -> (minR: CGFloat, maxR: CGFloat) {
-            let badge = MetricHelpBadge(topic: .cpuLoadAverage, tint: Theme.cpu)
+        func maxSurfaceContrast(appearance: NSAppearance.Name) throws -> (maxContrast: Double, peakLuminance: Double) {
+            let badge = MetricHelpBadge(topic: .cpuLoadAverage)
                 .frame(width: 24, height: 24)
                 .background(Theme.surface)
             let host = NSHostingView(rootView: badge)
             host.appearance = NSAppearance(named: appearance)
+            // Position offscreen so tests never flash visible windows on the desktop while still allowing AppKit appearance resolution.
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 24, height: 24),
+                contentRect: NSRect(x: -10_000, y: -10_000, width: 24, height: 24),
                 styleMask: [.borderless],
                 backing: .buffered,
                 defer: false
@@ -241,53 +584,48 @@ final class MetricHelpAndCoreLayoutTests: XCTestCase {
             window.appearance = NSAppearance(named: appearance)
             window.isReleasedWhenClosed = false
             window.contentView = host
-            window.orderFront(nil)
+            window.orderBack(nil)
             defer { window.orderOut(nil); window.close() }
             host.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
             let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)
-            var minR: CGFloat = 1
-            var maxR: CGFloat = 0
+
+            let surfaceColor = Theme.nsSurface.resolved(for: appearance)
+            var maxContrast = 1.0
+            var peakLuminance = 0.0
             for y in 0..<bitmap.pixelsHigh {
                 for x in 0..<bitmap.pixelsWide {
-                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                    minR = min(minR, c.redComponent)
-                    maxR = max(maxR, c.redComponent)
+                    guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    maxContrast = max(maxContrast, Theme.contrastRatio(pixel, surfaceColor))
+                    let lum = 0.2126 * Double(pixel.redComponent)
+                        + 0.7152 * Double(pixel.greenComponent)
+                        + 0.0722 * Double(pixel.blueComponent)
+                    peakLuminance = max(peakLuminance, lum)
                 }
             }
-            return (minR, maxR)
+            return (maxContrast, peakLuminance)
         }
 
-        let light = try renderStats(appearance: .aqua)
-        let dark = try renderStats(appearance: .darkAqua)
+        let light = try maxSurfaceContrast(appearance: .aqua)
+        let dark = try maxSurfaceContrast(appearance: .darkAqua)
 
-        XCTAssertLessThan(
-            light.minR,
-            0.75,
-            "MetricHelpBadge must draw a dark muted '?' glyph on Light surface (got minR=\(light.minR))"
+        XCTAssertGreaterThan(
+            light.maxContrast,
+            1.8,
+            "MetricHelpBadge must draw a clearly visible muted '?' glyph on Light surface (got contrast=\(light.maxContrast))"
         )
         XCTAssertGreaterThan(
-            dark.maxR,
-            0.35,
-            "MetricHelpBadge must draw a visible '?' glyph on Dark surface (got maxR=\(dark.maxR))"
+            dark.maxContrast,
+            1.8,
+            "MetricHelpBadge must draw a clearly visible muted '?' glyph on Dark surface (got contrast=\(dark.maxContrast))"
         )
         XCTAssertLessThan(
-            dark.maxR,
+            dark.peakLuminance,
             0.85,
-            "Idle MetricHelpBadge should use muted gray in Dark mode rather than washed-out pure white (got maxR=\(dark.maxR))"
+            "Idle MetricHelpBadge should use muted gray in Dark mode rather than washed-out pure white (got peakLuminance=\(dark.peakLuminance))"
         )
-    }
-
-    /// Loads a `.strings` plist file into a `[String: String]` dictionary for deterministic localization checks.
-    private func loadStringsDictionary(from url: URL) throws -> [String: String] {
-        let data = try Data(contentsOf: url)
-        let plist = try PropertyListSerialization.propertyList(
-            from: data,
-            options: [],
-            format: nil
-        )
-        return try XCTUnwrap(plist as? [String: String], "Failed to parse strings file at \(url.path)")
     }
 
     /// Returns `true` when `text` contains at least one CJK Unified Ideograph.

@@ -165,8 +165,7 @@ struct DiskPanelView: View {
                                     .foregroundStyle(storageColor)
                                 MetricHelpBadge(
                                     topic: .diskStorageThresholds,
-                                    tint: storageColor,
-                                    accessibilityTitleOverride: NSLocalizedString("Storage thresholds", comment: "")
+                                    tint: storageColor
                                 )
                             }
                         }
@@ -209,7 +208,7 @@ struct DiskPanelView: View {
                     if let purgeable = primary.purgeableHintBytes,
                        let importantAvailable = primary.importantUsageAvailableBytes {
                         HStack(alignment: .center, spacing: 4) {
-                            MetricHelpBadge(topic: .diskPurgeable, tint: Theme.disk)
+                            MetricHelpBadge(topic: .diskPurgeable)
                             Text(
                                 String(
                                     format: NSLocalizedString(
@@ -319,7 +318,7 @@ struct DiskPanelView: View {
                                     settings.diskCapacityCadence.scheduleLabel
                                 ))
                             )
-                        MetricHelpBadge(topic: .diskCapacityVsIO, tint: Theme.disk)
+                        MetricHelpBadge(topic: .diskCapacityVsIO)
                     }
                 }
                 PercentHistoryChart(

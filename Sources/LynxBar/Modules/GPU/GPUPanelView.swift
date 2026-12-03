@@ -181,6 +181,12 @@ struct GPUPanelView: View {
             inUseBytes: inUse,
             workingSetBytes: workingSet
         )
+        let inUseText = inUse.map(Formatters.bytes) ?? NSLocalizedString("Unavailable", comment: "")
+        let detail = gpuMemoryDetail(allocated: allocated, workingSet: workingSet)
+        let readoutAccessibilityValue = [inUseText, detail]
+            .compactMap { $0 }
+            .joined(separator: ", ")
+
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Image(systemName: "memorychip")
@@ -192,35 +198,34 @@ struct GPUPanelView: View {
                     Text("GPU memory")
                         .font(Theme.Font.caption.weight(.medium))
                         .foregroundStyle(Theme.secondaryInk)
-                    MetricHelpBadge(topic: .gpuMemoryWorkingSet, tint: Theme.gpu)
+                        .accessibilityLabel("GPU memory")
+                        .accessibilityValue(readoutAccessibilityValue)
+                    MetricHelpBadge(topic: .gpuMemoryWorkingSet)
                 }
                 Spacer(minLength: 4)
-                Text(inUse.map(Formatters.bytes) ?? NSLocalizedString("Unavailable", comment: ""))
+                Text(inUseText)
                     .font(Theme.Font.subheadlineRounded.weight(.semibold))
                     .foregroundStyle(inUse == nil ? Theme.mutedInk : Theme.ink)
                     .monospacedDigit()
                     .lynxNumericTransition()
+                    .accessibilityHidden(true)
             }
 
             if let fraction {
                 LynxProgressBar(value: fraction, tint: Theme.gpu, height: 4)
             }
 
-            if let detail = gpuMemoryDetail(
-                allocated: allocated,
-                workingSet: workingSet
-            ) {
+            if let detail {
                 Text(detail)
                     .font(Theme.Font.microMono)
                     .foregroundStyle(Theme.mutedInk)
                     .monospacedDigit()
                     .lineLimit(1)
+                    .accessibilityHidden(true)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("GPU memory")
     }
 
     /// 完整展示全部检测到的 Metal GPU 设备（支持多显卡 / eGPU 逐行查看，不再截断为首台）。

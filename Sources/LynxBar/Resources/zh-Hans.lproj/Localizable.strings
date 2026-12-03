@@ -206,11 +206,6 @@
 "Refreshing" = "正在刷新";
 "Last refresh failed" = "上次刷新失败";
 "Ready" = "就绪";
-"Capacity trend, not disk I/O" = "容量趋势，不是磁盘 I/O";
-"Capacity trend · not disk I/O" = "容量趋势 · 不是磁盘 I/O";
-"Storage thresholds" = "存储阈值";
-"below 15% or 30 GB free" = "剩余低于 15% 或 30 GB";
-"below 5% or 10 GB free" = "剩余低于 5% 或 10 GB";
 "Advanced volumes" = "高级卷信息";
 "%lld mounted volumes" = "%lld 个已挂载卷";
 "No additional volumes" = "没有其他卷";
@@ -336,7 +331,6 @@
 "Download uses cyan solid; upload uses yellow solid" = "下载使用青色实线；上传使用黄色实线";
 "Top network processes" = "进程流量排行";
 "External traffic" = "外部流量";
-"Includes external interfaces and may differ from primary-interface totals" = "包含所有外部接口，可能与主接口总量不同";
 "Collecting process traffic…" = "正在采集进程流量…";
 "No active external process traffic" = "当前没有活跃的外部进程流量";
 "Process traffic unavailable" = "进程流量统计不可用";
@@ -1137,12 +1131,12 @@
 "metricHelp.cpuEfficiencyCores.why" = "能效核忙碌多来自 Spotlight 索引、同步或备份等后台任务，对续航的影响小于性能核满载。";
 
 "metricHelp.processPIDs.title" = "应用聚合与进程 PID";
-"metricHelp.processPIDs.what" = "“应用”将同一软件的主程序与后台子进程合并统计；“PID”按操作系统进程编号逐条列出单个进程。";
-"metricHelp.processPIDs.why" = "看整体开销优先用“应用”，需要精准定位或单独处理某个异常 Helper 子进程时再切到“PID”。";
+"metricHelp.processPIDs.what" = "“按应用”将同一软件的主程序与后台子进程合并统计；“按进程”按操作系统进程编号逐条列出单个进程。";
+"metricHelp.processPIDs.why" = "看整体开销优先用“按应用”，需要精准定位或单独处理某个异常 Helper 子进程时再切到“按进程”。";
 
 "metricHelp.thermalState.title" = "系统热状态";
-"metricHelp.thermalState.what" = "由 macOS 公开接口（ProcessInfo.thermalState）报告的整机热状态等级（正常、偏暖、过热、严重过热）。";
-"metricHelp.thermalState.why" = "进入偏暖及以上等级时，系统可能提高风扇转速或主动降低 CPU/GPU 频率以控制发热。";
+"metricHelp.thermalState.what" = "由 macOS 公开接口（ProcessInfo.thermalState）报告的整机热状态等级（正常、偏热、较热、临界）。";
+"metricHelp.thermalState.why" = "进入偏热及以上等级时，系统可能提高风扇转速或主动降低 CPU/GPU 频率以控制发热。";
 
 "metricHelp.memoryPressure.title" = "内存压力";
 "metricHelp.memoryPressure.what" = "macOS 内核实时发布的压力信号（正常、警告、严重），反映系统当前调度内存的紧张程度。";
@@ -1160,7 +1154,7 @@
 "metricHelp.memoryApp.what" = "当前运行中的各类应用程序与进程主动占用的物理内存（源自 host_statistics64）。";
 "metricHelp.memoryApp.why" = "通常是内存消耗的主要来源，关闭闲置标签页或重度应用可以最直接地释放这部分空间。";
 
-"metricHelp.memoryWired.title" = "联动内存（Wired）";
+"metricHelp.memoryWired.title" = "有线内存（Wired）";
 "metricHelp.memoryWired.what" = "被 macOS 内核与驱动锁定、不可被压缩也不能换出到磁盘的物理内存。";
 "metricHelp.memoryWired.why" = "这部分内存无法被系统按需回收，若长期异常偏高，会直接挤压普通应用的可用余量。";
 

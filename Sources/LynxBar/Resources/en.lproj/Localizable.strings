@@ -206,11 +206,6 @@
 "Refreshing" = "Refreshing";
 "Last refresh failed" = "Last refresh failed";
 "Ready" = "Ready";
-"Capacity trend, not disk I/O" = "Capacity trend, not disk I/O";
-"Capacity trend · not disk I/O" = "Capacity trend · not disk I/O";
-"Storage thresholds" = "Storage thresholds";
-"below 15% or 30 GB free" = "below 15% or 30 GB free";
-"below 5% or 10 GB free" = "below 5% or 10 GB free";
 "Advanced volumes" = "Advanced volumes";
 "%lld mounted volumes" = "%lld mounted volumes";
 "No additional volumes" = "No additional volumes";
@@ -336,7 +331,6 @@
 "Download uses cyan solid; upload uses yellow solid" = "Download uses cyan solid; upload uses yellow solid";
 "Top network processes" = "Top network processes";
 "External traffic" = "External traffic";
-"Includes external interfaces and may differ from primary-interface totals" = "Includes external interfaces and may differ from primary-interface totals";
 "Collecting process traffic…" = "Collecting process traffic…";
 "No active external process traffic" = "No active external process traffic";
 "Process traffic unavailable" = "Process traffic unavailable";
