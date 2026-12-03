@@ -399,7 +399,7 @@ struct BatteryPanelView: View {
                 rows.append(("Adapter", "\(adapterWatts) W"))
             }
             if let batteryWatts = hardware.batteryPowerWatts {
-                rows.append(("Battery power", BatteryPanelPresentation.signedWatts(batteryWatts)))
+                rows.append(("Charge / discharge", BatteryPanelPresentation.signedWatts(batteryWatts)))
             }
             if let systemWatts = hardware.systemLoadWatts {
                 rows.append(("System power", String(format: "%.1f W", systemWatts)))
