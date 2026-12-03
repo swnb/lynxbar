@@ -29,6 +29,10 @@ enum HealthIssueKind: String, Codable, Sendable {
     case thermalFair
     case thermalSerious
     case thermalCritical
+    case lowBattery
+    case criticalBattery
+    case lowAIQuota
+    case aiAuthRequired
 }
 
 struct HealthIssue: Identifiable, Codable, Sendable, Equatable {
@@ -49,6 +53,14 @@ struct SystemHealthInput: Sendable {
     /// 仅公开 ProcessInfo 热状态可影响健康严重度；数值温度仅供上下文，不能
     /// 推算该状态。默认 unknown 保持已有调用者与缺少通知订阅时的语义。
     var thermalState: SystemThermalState = .unknown
+    /// 内置电池当前电量（`0...1`）；仅在有内置电池且已观测到真实电源状态时提供。
+    var batteryLevel: Double? = nil
+    /// 内置电池是否处于外接交流供电状态；仅当明确为 `false`（电池放电）时才触发低电告警。
+    var isBatteryOnAC: Bool? = nil
+    /// 所有已启用且仍在 TTL 内的活跃 AI 代表窗口中的最低剩余比例（`0...1`）；未启用 AI 监控时为 `nil`。
+    var aiLowestFreshRemainingRatio: Double? = nil
+    /// 已启用 AI 服务商中处于凭据缺失/过期/未授权状态的数量；未启用 AI 监控时为 `0`。
+    var aiAuthExpiredProviderCount: Int = 0
 }
 
 struct SystemHealthSummary: Sendable, Equatable {
@@ -65,6 +77,9 @@ enum SystemHealthEvaluator {
     static let diskCriticalFraction = 0.05
     static let diskAttentionBytes: UInt64 = 30 * 1_000_000_000
     static let diskCriticalBytes: UInt64 = 10 * 1_000_000_000
+    static let batteryAttentionThreshold = 0.15
+    static let batteryCriticalThreshold = 0.05
+    static let aiLowQuotaThreshold = 0.10
 
     static func evaluate(_ input: SystemHealthInput) -> SystemHealthSummary {
         var issues: [HealthIssue] = []
@@ -140,6 +155,44 @@ enum SystemHealthEvaluator {
             break
         }
 
+        if input.isBatteryOnAC == false,
+           let level = input.batteryLevel,
+           level.isFinite,
+           (0...1).contains(level) {
+            if level <= batteryCriticalThreshold {
+                issues.append(HealthIssue(
+                    kind: .criticalBattery,
+                    severity: .critical,
+                    measuredValue: level
+                ))
+            } else if level <= batteryAttentionThreshold {
+                issues.append(HealthIssue(
+                    kind: .lowBattery,
+                    severity: .attention,
+                    measuredValue: level
+                ))
+            }
+        }
+
+        if let remaining = input.aiLowestFreshRemainingRatio,
+           remaining.isFinite,
+           (0...1).contains(remaining),
+           remaining <= aiLowQuotaThreshold {
+            issues.append(HealthIssue(
+                kind: .lowAIQuota,
+                severity: .attention,
+                measuredValue: remaining
+            ))
+        }
+
+        if input.aiAuthExpiredProviderCount > 0 {
+            issues.append(HealthIssue(
+                kind: .aiAuthRequired,
+                severity: .attention,
+                measuredValue: Double(input.aiAuthExpiredProviderCount)
+            ))
+        }
+
         issues.sort {
             if $0.severity != $1.severity { return $0.severity > $1.severity }
             return $0.kind.rawValue < $1.kind.rawValue
@@ -170,5 +223,132 @@ enum SystemHealthEvaluator {
             return nil
         }
         return window.map(\.value).reduce(0, +) / Double(window.count)
+    }
+}
+
+extension SystemHealthInput {
+    /// 统一为菜单栏状态点、顶部 Header 与 `Overview` 组装同源健康评估输入，包含零轮询电池电源态与 Opt-in AI 配额/鉴权信号。
+    @MainActor
+    static func live(
+        cpuHistory: [MetricPoint],
+        memoryPressure: MemoryPressureLevel,
+        diskPrimaryVolume: DiskVolume?,
+        networkSnapshot: NetworkSnapshot,
+        thermalState: SystemThermalState,
+        batterySnapshot: BatterySnapshot?,
+        hasObservedBatteryPowerState: Bool,
+        aiUsage: AIUsageViewModel?,
+        enabledAIProviders: [AIUsageProviderID],
+        pinnedAIWindowIDs: [AIUsageProviderID: String],
+        aiRefreshInterval: ScheduledRefreshInterval,
+        now: Date = Date()
+    ) -> Self {
+        let batteryLevel: Double?
+        let isBatteryOnAC: Bool?
+        if hasObservedBatteryPowerState,
+           let battery = batterySnapshot,
+           battery.availability == .available,
+           let level = battery.level,
+           level.isFinite {
+            switch battery.powerSource {
+            case .ac:
+                batteryLevel = level
+                isBatteryOnAC = true
+            case .battery:
+                batteryLevel = level
+                isBatteryOnAC = false
+            case .unknown:
+                batteryLevel = nil
+                isBatteryOnAC = nil
+            }
+        } else {
+            batteryLevel = nil
+            isBatteryOnAC = nil
+        }
+
+        var lowestFreshRemaining: Double?
+        var authExpiredCount = 0
+        if !enabledAIProviders.isEmpty, let aiUsage {
+            let ttl = AIUsageViewModel.menuBarTTL(for: aiRefreshInterval)
+            for providerID in enabledAIProviders {
+                if let snapshot = aiUsage.snapshot(for: providerID) {
+                    let age = now.timeIntervalSince(snapshot.fetchedAt)
+                    if age.isFinite, age >= -60, age <= ttl,
+                       let window = snapshot.representativeWindow(
+                        pinnedWindowID: pinnedAIWindowIDs[providerID]
+                       ) {
+                        if let resetsAt = window.resetsAt, resetsAt <= now {
+                            // 窗口已过重置时间，等待下一次刷新而不是用过期窗口误报。
+                        } else {
+                            let rem = window.remainingRatio
+                            if let existing = lowestFreshRemaining {
+                                lowestFreshRemaining = min(existing, rem)
+                            } else {
+                                lowestFreshRemaining = rem
+                            }
+                        }
+                    }
+                }
+                if let error = aiUsage.lastError(for: providerID),
+                   Self.isAuthActionRequired(error) {
+                    authExpiredCount += 1
+                }
+            }
+        }
+
+        return Self(
+            cpuHistory: cpuHistory,
+            memoryPressure: memoryPressure,
+            diskFreeBytes: diskPrimaryVolume?.freeBytes,
+            diskTotalBytes: diskPrimaryVolume?.totalBytes,
+            hasPrimaryNetwork: networkSnapshot.interfaces.isEmpty
+                ? nil
+                : networkSnapshot.primaryInterface != nil,
+            now: now,
+            thermalState: thermalState,
+            batteryLevel: batteryLevel,
+            isBatteryOnAC: isBatteryOnAC,
+            aiLowestFreshRemainingRatio: lowestFreshRemaining,
+            aiAuthExpiredProviderCount: authExpiredCount
+        )
+    }
+
+    /// 便捷重载：直接从 `Settings` 读取已启用 AI 服务商与固定窗口偏好。
+    @MainActor
+    static func live(
+        cpu: CPUViewModel,
+        memory: MemoryViewModel,
+        disk: DiskViewModel,
+        network: NetworkViewModel,
+        thermal: ThermalViewModel,
+        battery: BatteryViewModel?,
+        aiUsage: AIUsageViewModel?,
+        settings: Settings,
+        now: Date = Date()
+    ) -> Self {
+        live(
+            cpuHistory: cpu.recentHistory.points,
+            memoryPressure: memory.pressure,
+            diskPrimaryVolume: disk.snapshot.primaryVolume,
+            networkSnapshot: network.snapshot,
+            thermalState: thermal.snapshot.publicState,
+            batterySnapshot: battery?.snapshot,
+            hasObservedBatteryPowerState: battery.map { $0.isSampling || $0.hasObservedPowerState } ?? false,
+            aiUsage: aiUsage,
+            enabledAIProviders: settings.enabledAIUsageProviders,
+            pinnedAIWindowIDs: settings.aiPinnedWindowIDs,
+            aiRefreshInterval: settings.aiUsageRefreshInterval,
+            now: now
+        )
+    }
+
+    /// 判定某 AI 拉取错误是否需要用户重新登录/配置凭据（排除瞬态 429 限流与断网错误，避免刷屏）。
+    private static func isAuthActionRequired(_ error: AIUsageFetchError) -> Bool {
+        switch error {
+        case .credentialsMissing, .credentialsMalformed, .tokenExpired, .unauthorized:
+            return true
+        case .disabled, .rateLimited, .endpointUnavailable, .networkFailure, .decodingFailure:
+            return false
+        }
     }
 }

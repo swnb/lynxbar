@@ -488,26 +488,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         reportIssueWindowController?.show()
     }
 
-    /// 计算当前系统整体健康严重度，供报告问题窗口的脱敏诊断摘要复用。
+    /// 计算当前系统整体健康严重度，供报告问题窗口的脱敏诊断摘要复用，与 Overview / 菜单栏同源。
     private func currentHealthSeverity() -> HealthSeverity {
-        let primary = disk.snapshot.primaryVolume
-        return SystemHealthEvaluator.evaluate(SystemHealthInput(
-            cpuHistory: cpu.recentHistory.points,
-            memoryPressure: memory.pressure,
-            diskFreeBytes: primary?.freeBytes,
-            diskTotalBytes: primary?.totalBytes,
-            hasPrimaryNetwork: network.snapshot.interfaces.isEmpty
-                ? nil
-                : network.snapshot.primaryInterface != nil,
-            now: Date(),
-            thermalState: thermal.snapshot.publicState
+        SystemHealthEvaluator.evaluate(SystemHealthInput.live(
+            cpu: cpu,
+            memory: memory,
+            disk: disk,
+            network: network,
+            thermal: thermal,
+            battery: battery,
+            aiUsage: aiUsage,
+            settings: settings
         )).severity
     }
 
     @objc private func openAbout() {
         panelHost?.close()
         if aboutWindowController == nil {
-            aboutWindowController = AboutWindowController()
+            aboutWindowController = AboutWindowController(
+                onReportIssue: { [weak self] in
+                    self?.openReportIssue()
+                }
+            )
         }
         aboutWindowController?.show()
     }

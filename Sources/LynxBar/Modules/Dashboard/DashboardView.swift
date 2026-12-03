@@ -154,6 +154,8 @@ struct DashboardView: View {
                         process: process,
                         aiUsage: aiUsage,
                         thermalState: thermal.snapshot.publicState,
+                        batterySnapshot: battery.snapshot,
+                        hasObservedBatteryPowerState: battery.isSampling || battery.hasObservedPowerState,
                         sessionState: sessionState
                     )
                 case .cpu:
@@ -198,6 +200,7 @@ struct DashboardView: View {
                 case .settings:
                     SettingsView(
                         onOpenAbout: openAbout,
+                        onOpenReportIssue: openReportIssue,
                         onQuit: quitApp,
                         onHistoryCleared: handleHistoryCleared
                     )
@@ -243,19 +246,17 @@ struct DashboardView: View {
         process.clearHistoryState()
     }
 
-    /// 基于与 Overview 同源的实时信号计算系统整体健康严重度，驱动顶部 Header 真实状态徽章。
+    /// 基于与 Overview、菜单栏完全同源的实时信号计算系统整体健康严重度，驱动顶部 Header 真实状态徽章。
     private var systemHealthSummary: SystemHealthSummary {
-        let primary = disk.snapshot.primaryVolume
-        return SystemHealthEvaluator.evaluate(SystemHealthInput(
-            cpuHistory: cpu.recentHistory.points,
-            memoryPressure: memory.pressure,
-            diskFreeBytes: primary?.freeBytes,
-            diskTotalBytes: primary?.totalBytes,
-            hasPrimaryNetwork: network.snapshot.interfaces.isEmpty
-                ? nil
-                : network.snapshot.primaryInterface != nil,
-            now: Date(),
-            thermalState: thermal.snapshot.publicState
+        SystemHealthEvaluator.evaluate(SystemHealthInput.live(
+            cpu: cpu,
+            memory: memory,
+            disk: disk,
+            network: network,
+            thermal: thermal,
+            battery: battery,
+            aiUsage: aiUsage,
+            settings: settings
         ))
     }
 
