@@ -248,24 +248,26 @@ struct LynxActionPillButton: View {
             Text(LocalizedStringKey(title))
                 .font(Theme.Font.caption.weight(.semibold))
                 .foregroundStyle(tint)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 10)
                 .frame(minHeight: 24)
                 .v2InteractiveSurface()
                 .background(
-                    Capsule(style: .continuous)
+                    Capsule(style: .circular)
                         .fill(tint.opacity(fillOpacity))
                 )
                 .overlay {
-                    Capsule(style: .continuous)
+                    Capsule(style: .circular)
                         .strokeBorder(tint.opacity(isProminent ? 0.42 : 0.28), lineWidth: 0.5)
                 }
                 .overlay {
                     if isFocused && isEnabled {
-                        Capsule(style: .continuous)
+                        Capsule(style: .circular)
                             .stroke(Theme.focusRingColor(isSelected: false), lineWidth: 2)
                     }
                 }
-                .opacity(isEnabled ? 1.0 : 0.45)
+                .opacity(isEnabled ? 1.0 : 0.55)
         }
         .buttonStyle(.plain)
         .focused($isFocused)

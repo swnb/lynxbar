@@ -1,9 +1,67 @@
 import AppKit
 
-/// 无边框、可成为 key 窗口的弹出面板（用于接收键盘事件、Esc 关闭等）。
+/// 主面板支持的键盘快捷键指令（仅在无内层 Sheet/Modal 且未处于文本编辑焦点时触发）。
+enum PanelCommandShortcut: Equatable, Sendable {
+    case toggleSettings
+    case selectVisibleIndex(Int)
+}
+
+/// 无边框、可成为 key 窗口的弹出面板（支持 `Esc` 关闭与 `⌘,` / `⌘1–⌘8` 导航快捷键）。
 private final class StatusBarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    var onCancel: (() -> Void)?
+    var onCommandShortcut: ((PanelCommandShortcut) -> Bool)?
+
+    /// 检查当前是否存在活跃的 Modal、子 Sheet 或可见的非阻塞 `NSSavePanel`，存在时禁止主面板截获键盘或关闭事件。
+    private var hasBlockingModalOrSheet: Bool {
+        NSApp.modalWindow != nil
+            || attachedSheet != nil
+            || !sheets.isEmpty
+            || NSApp.windows.contains(where: { $0 is NSSavePanel && $0.isVisible })
+    }
+
+    /// 仅当面板未挂载子 Sheet、Modal 或保存对话框时响应 `Esc` 关闭主面板，避免误伤内层详情 Sheet 或导出弹窗。
+    override func cancelOperation(_ sender: Any?) {
+        guard !hasBlockingModalOrSheet else {
+            super.cancelOperation(sender)
+            return
+        }
+        onCancel?()
+    }
+
+    /// 当 `firstResponder` 停留在面板本身且内层视图未消化 `Esc`（`keyCode == 53`）时兜底触发 `cancelOperation(_:)`，避免系统提示音。
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if event.keyCode == 53, modifiers.isEmpty, !hasBlockingModalOrSheet {
+            cancelOperation(nil)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    /// 处理主面板内 `⌘,` 与 `⌘1–⌘8` 快捷键（兼容大写锁定与数字小键盘）；文本编辑态或子 Sheet 打开时交还系统默认链路。
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard isKeyWindow,
+              !hasBlockingModalOrSheet,
+              !(firstResponder is NSTextView) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard modifiers == .command,
+              let key = event.charactersIgnoringModifiers else {
+            return super.performKeyEquivalent(with: event)
+        }
+        if key == ",", onCommandShortcut?(.toggleSettings) == true {
+            return true
+        }
+        if let digit = Int(key), (1...8).contains(digit),
+           onCommandShortcut?(.selectVisibleIndex(digit)) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 /// 管理某个 `NSStatusItem` 点击后弹出的下拉面板。
@@ -12,11 +70,13 @@ private final class StatusBarPanel: NSPanel {
 /// 多显示器场景下的坐标系问题，确保：
 /// - 面板紧贴菜单栏图标正下方、水平居中；
 /// - 只出现在图标所在的屏幕（多显示器场景正确）；
-/// - 点击面板外部自动关闭。
+/// - 点击面板外部或按 `Esc` 自动关闭。
 @MainActor
 final class PanelHost: NSObject, MonitoringDemandOwner {
     private weak var statusItem: NSStatusItem?
     private let makeContent: @MainActor (@escaping (DashboardSection) -> Void) -> NSViewController
+    private let initialSelectionProvider: @MainActor () -> DashboardSection
+    private let onCommandShortcut: @MainActor (PanelCommandShortcut) -> Bool
     private var panel: StatusBarPanel?
     private var globalMonitor: Any?
     /// CALayer 的颜色是静态快照，不会随 NSAppearance 自动切换；用它监听
@@ -28,18 +88,28 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
     private let demandCoordinator: MonitoringDemandCoordinator
     private var sectionTokens: [DemandToken] = []
     private var currentSelection: DashboardSection = .overview
+    private var pendingOpenSection: DashboardSection?
 
     /// 面板从可见变为关闭时触发一次。Task C.2 用它在历史落盘的 5 分钟节流
     /// 之外补一次低成本 flush；默认 nil，不设置时行为与之前完全一致。
     var onClose: (() -> Void)?
 
+    /// 当前主面板是否处于可见状态（供快捷键与单元测试校验）。
+    var isVisible: Bool {
+        panel?.isVisible == true
+    }
+
     init(
         statusItem: NSStatusItem,
         demandCoordinator: MonitoringDemandCoordinator,
+        initialSelectionProvider: @escaping @MainActor () -> DashboardSection = { .overview },
+        onCommandShortcut: @escaping @MainActor (PanelCommandShortcut) -> Bool = { _ in false },
         content: @escaping @MainActor (@escaping (DashboardSection) -> Void) -> NSViewController
     ) {
         self.statusItem = statusItem
         self.demandCoordinator = demandCoordinator
+        self.initialSelectionProvider = initialSelectionProvider
+        self.onCommandShortcut = onCommandShortcut
         self.makeContent = content
         super.init()
     }
@@ -52,6 +122,36 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
         }
     }
 
+    /// 直接打开或切换主面板至指定 `section`（供状态栏右键菜单「设置…」等入口使用），精确申请对应 demand 并激活键盘焦点。
+    func open(to section: DashboardSection) {
+        if panel?.isVisible == true {
+            updateSelection(section)
+            if !AppDelegate.isRunningUnderXCTest {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            panel?.makeKeyAndOrderFront(nil)
+        } else {
+            pendingOpenSection = section
+            show()
+        }
+    }
+
+    /// 供测试或宿主显式触发与 `Esc` 同路径的取消关闭逻辑。
+    func handleEscapeKey() {
+        panel?.cancelOperation(nil)
+    }
+
+    /// 供单元测试向当前主面板派发原始 `NSEvent` 键盘快捷键，验证大写锁定、小键盘与 `keyDown` Esc 行为。
+    @discardableResult
+    func dispatchKeyEquivalentForTesting(_ event: NSEvent) -> Bool {
+        panel?.performKeyEquivalent(with: event) ?? false
+    }
+
+    /// 供单元测试向当前主面板派发 `keyDown` 事件，验证未绑定焦点的 `Esc` 兜底关闭路径。
+    func dispatchKeyDownForTesting(_ event: NSEvent) {
+        panel?.keyDown(with: event)
+    }
+
     func close() {
         let wasVisible = panel != nil
         panel?.orderOut(nil)
@@ -62,21 +162,21 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
             globalMonitor = nil
         }
         appearanceObservation = nil
-        // 面板不可见即不再需要任何 panel(section) demand；下次打开时
-        // DashboardView 总是从 .overview 的 @State 重新开始，这里同步复位，
-        // 保证下次 show() 按 .overview 重新 acquire，而不是沿用上次关闭前的
-        // section（那个 section 对应的 view 已经被丢弃）。
         releaseSectionTokens()
         currentSelection = .overview
+        pendingOpenSection = nil
         if wasVisible {
             onClose?()
         }
     }
 
     private func show() {
+        defer { pendingOpenSection = nil }
         guard let button = statusItem?.button, let buttonWindow = button.window else { return }
 
-        acquireSectionTokens(for: currentSelection)
+        let openingSection = pendingOpenSection ?? initialSelectionProvider()
+        currentSelection = openingSection
+        acquireSectionTokens(for: openingSection)
         let viewController = makeContent { [weak self] section in
             self?.updateSelection(section)
         }
@@ -84,10 +184,16 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
 
         let panel = StatusBarPanel(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
+        panel.onCancel = { [weak self] in
+            self?.close()
+        }
+        panel.onCommandShortcut = { [weak self] shortcut in
+            self?.onCommandShortcut(shortcut) ?? false
+        }
         panel.contentViewController = viewController
         panel.titleVisibility = .hidden
         panel.isMovableByWindowBackground = false
@@ -119,6 +225,9 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
         position(panel: panel, button: button, buttonWindow: buttonWindow, size: size)
         self.panel = panel
 
+        if !AppDelegate.isRunningUnderXCTest {
+            NSApp.activate(ignoringOtherApps: true)
+        }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.alphaValue = 1
             panel.makeKeyAndOrderFront(nil)

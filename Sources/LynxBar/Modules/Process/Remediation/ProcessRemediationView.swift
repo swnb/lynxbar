@@ -24,8 +24,16 @@ struct ProcessRemediationSheet: View {
 }
 
 private struct ProcessRemediationView: View {
+    private enum CopiedField: Equatable {
+        case name
+        case pid
+    }
+
     @StateObject private var viewModel: ProcessRemediationViewModel
     @Environment(\.dismiss) private var dismiss
+    @State private var copiedField: CopiedField?
+    @State private var copyResetTask: Task<Void, Never>?
+
     @MainActor init(process: DisplayProcess, contextProvider: @escaping @MainActor () -> ProcessRemediationContext,
                     coordinator: RemediationCoordinator) {
         _viewModel = StateObject(wrappedValue: ProcessRemediationViewModel(process: process,
@@ -57,7 +65,11 @@ private struct ProcessRemediationView: View {
             } else { Button("Quit Application") { viewModel.confirmPendingAction() } }
             Button("Cancel", role: .cancel) { viewModel.cancelConfirmation() }
         } message: { Text(confirmationMessage) }
-        .onDisappear { viewModel.sheetClosed() }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+            viewModel.sheetClosed()
+        }
     }
     private var evidenceCard: some View {
         V2Card {
@@ -91,17 +103,33 @@ private struct ProcessRemediationView: View {
                 case .evidence, .awaitingNormalConfirmation:
                     if viewModel.canOfferNormalQuit || viewModel.phase == .awaitingNormalConfirmation {
                         Text("Repeated contribution and current system pressure support a normal quit. LynxBar will verify this exact process instance exits.")
-                        Button("Review Normal Quit…") { viewModel.requestNormalQuitConfirmation() }
-                            .disabled(viewModel.phase != .evidence)
+                        LynxActionPillButton(
+                            title: "Review Normal Quit…",
+                            tint: Theme.warning,
+                            isProminent: true,
+                            action: { viewModel.requestNormalQuitConfirmation() }
+                        )
+                        .disabled(viewModel.phase != .evidence)
                     } else {
                         Text("Current evidence supports inspection only. A single high CPU or memory sample never becomes urgent termination guidance.")
-                        if case let .ineligible(reason) = viewModel.eligibility { Text(LocalizedStringKey(reason.localizationKey)) }
+                        if case let .ineligible(reason) = viewModel.eligibility {
+                            Text(LocalizedStringKey(reason.localizationKey))
+                                .foregroundStyle(Theme.mutedInk)
+                        } else {
+                            Text("Normal quit becomes available automatically when sustained system CPU or memory pressure is active.")
+                                .foregroundStyle(Theme.mutedInk)
+                        }
                     }
                 case .normalQuitFailed, .awaitingForceConfirmation:
                     Text("The application did not exit normally").font(Theme.Font.subheadline.weight(.semibold)).foregroundStyle(Theme.warning)
                     Text("Force Quit can discard unsaved data and interrupt dependent work. Eligibility is checked again before the separate request.")
-                    Button("Review Force Quit…", role: .destructive) { viewModel.requestForceQuitConfirmation() }
-                        .disabled(!viewModel.canOfferForceQuit)
+                    LynxActionPillButton(
+                        title: "Review Force Quit…",
+                        tint: Theme.critical,
+                        isProminent: true,
+                        action: { viewModel.requestForceQuitConfirmation() }
+                    )
+                    .disabled(!viewModel.canOfferForceQuit)
                 case .executingNormalQuit, .executingForceQuit, .verifying:
                     HStack { ProgressView(); Text("Remeasuring process and system evidence…") }
                 case .result:
@@ -124,12 +152,36 @@ private struct ProcessRemediationView: View {
         V2Card {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Inspect without changing the application").font(Theme.Font.subheadline.weight(.semibold))
-                HStack {
-                    Button("Copy Name") { _ = ClipboardAction.copyToPasteboard(viewModel.process.name) }
-                    Button("Copy PID") { _ = ClipboardAction.copyToPasteboard(String(viewModel.process.pid)) }
-                    Button("Open Activity Monitor") { ActivityMonitor.open() }
+                HStack(spacing: 8) {
+                    LynxActionPillButton(
+                        title: copiedField == .name ? "Copied Name" : "Copy Name",
+                        tint: copiedField == .name ? Theme.health : Theme.secondaryInk,
+                        action: { copyValue(viewModel.process.name, field: .name) }
+                    )
+                    LynxActionPillButton(
+                        title: copiedField == .pid ? "Copied PID" : "Copy PID",
+                        tint: copiedField == .pid ? Theme.health : Theme.secondaryInk,
+                        action: { copyValue(String(viewModel.process.pid), field: .pid) }
+                    )
+                    LynxActionPillButton(
+                        title: "Open Activity Monitor",
+                        tint: Theme.selection,
+                        action: { ActivityMonitor.open() }
+                    )
                 }
             }.font(Theme.Font.caption).padding(12)
+        }
+    }
+
+    /// 精确复制进程名或 PID 到剪贴板，并在 1.5 秒内展示即时已复制反馈。
+    private func copyValue(_ value: String, field: CopiedField) {
+        guard ClipboardAction.copyToPasteboard(value) else { return }
+        copyResetTask?.cancel()
+        copiedField = field
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1_500))
+            guard !Task.isCancelled else { return }
+            copiedField = nil
         }
     }
     private func metric(_ title: String, _ value: String) -> some View {

@@ -1,8 +1,21 @@
+import AppKit
 import SwiftUI
 
 struct DiskCleanupView: View {
     @ObservedObject var viewModel: DiskCleanupViewModel
+    private let onOpenTrash: () -> Void
     @State private var candidateFilter: CandidateFilter = .all
+
+    /// 初始化安全清理窗口视图，支持测试注入打开废纸篓回调；默认复用 `DiskVolumeActions.openTrash()` 以避免硬编码路径分叉。
+    init(
+        viewModel: DiskCleanupViewModel,
+        onOpenTrash: @escaping () -> Void = {
+            DiskVolumeActions.openTrash()
+        }
+    ) {
+        self.viewModel = viewModel
+        self.onOpenTrash = onOpenTrash
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -361,14 +374,17 @@ struct DiskCleanupView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(Theme.warning)
             case .result:
+                let hasStagedItems = viewModel.batchResult?.items.contains {
+                    $0.status == .staged
+                } == true
+                Button("Open Trash") {
+                    onOpenTrash()
+                }
+                .disabled(!hasStagedItems)
                 Button("Reveal in Finder") {
                     viewModel.revealFirstStagedItem()
                 }
-                .disabled(
-                    viewModel.batchResult?.items.contains {
-                        $0.status == .staged
-                    } != true
-                )
+                .disabled(!hasStagedItems)
                 Button("Recheck Capacity") {
                     viewModel.recheckCapacity()
                 }

@@ -155,16 +155,19 @@ final class MenuBarStatusPresenter {
                 } else {
                     readings[.aiUsage] = .unavailable
                 }
-                let primary = disk.snapshot.primaryVolume
-                let health = SystemHealthEvaluator.evaluate(SystemHealthInput(
+                let health = SystemHealthEvaluator.evaluate(SystemHealthInput.live(
                     cpuHistory: cpu.recentHistory.points,
                     memoryPressure: memory.pressure,
-                    diskFreeBytes: primary?.freeBytes,
-                    diskTotalBytes: primary?.totalBytes,
-                    hasPrimaryNetwork: network.snapshot.interfaces.isEmpty
-                        ? nil : network.snapshot.primaryInterface != nil,
-                    now: timestamp,
-                    thermalState: thermal.snapshot.publicState
+                    diskPrimaryVolume: disk.snapshot.primaryVolume,
+                    networkSnapshot: network.snapshot,
+                    thermalState: thermal.snapshot.publicState,
+                    batterySnapshot: battery.snapshot,
+                    hasObservedBatteryPowerState: battery.isSampling || battery.hasObservedPowerState,
+                    aiUsage: aiUsage,
+                    enabledAIProviders: aiSettingsMirror.enabledProviderIDs,
+                    pinnedAIWindowIDs: aiSettingsMirror.pinnedWindowIDs,
+                    aiRefreshInterval: aiSettingsMirror.refreshInterval,
+                    now: timestamp
                 ))
                 return MenuBarStatusSnapshot(health: health.severity, readings: readings)
             },
@@ -231,6 +234,7 @@ final class MenuBarStatusPresenter {
         observeAfterPublication(memory.$pressure)
         observeAfterPublication(thermal.$snapshot)
         observeAfterPublication(thermal.$isPublicObservationActive)
+        observeAfterPublication(battery.$snapshot)
         observeAfterPublication(accessoryPower.$snapshot)
         if let aiUsage {
             observeAfterPublication(aiUsage.$providerStates)

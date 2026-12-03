@@ -26,6 +26,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
     private var menuBarPresenter: MenuBarStatusPresenter?
     private var panelHost: PanelHost?
     private var aboutWindowController: AboutWindowController?
+    private var reportIssueWindowController: ReportIssueWindowController?
+    /// 会话期面板导航与各 Tab 子视角状态，跨 `PanelHost` 开关存活而不污染 `UserDefaults`。
+    private let sessionState = DashboardSessionState()
 #if DEBUG
     private var visualQAWindow: NSWindow?
     // Debug 验收窗口不经过 PanelHost 的开关/切换生命周期,只在窗口存活期间
@@ -173,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Apply persisted appearance preference (`.system` by default) before creating windows/panels,
         // and react to live changes in Settings without triggering `@Published` `willSet` stale reads.
+        installStandardMainMenu()
         applyAppearance(settings.appearanceMode)
         observeAppearanceChanges()
         setupStatusItem()
@@ -236,6 +240,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                                 )
                             }) else { return }
                             Self.captureVisualQASnapshot(window: window, to: capturePath)
+                        }
+                    }
+                } else if ProcessInfo.processInfo.arguments.contains("--visual-qa-report-issue") {
+                    NSApp.setActivationPolicy(.regular)
+                    openReportIssue()
+                    if let window = reportIssueWindowController?.window {
+                        applyVisualQAAppearance(to: window)
+                        if let capturePath = visualQACapturePath() {
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(600))
+                                Self.captureVisualQASnapshot(window: window, to: capturePath)
+                            }
+                        }
+                    }
+                } else if ProcessInfo.processInfo.arguments.contains("--visual-qa-about") {
+                    NSApp.setActivationPolicy(.regular)
+                    openAbout()
+                    if let window = aboutWindowController?.window {
+                        applyVisualQAAppearance(to: window)
+                        if let capturePath = visualQACapturePath() {
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(600))
+                                Self.captureVisualQASnapshot(window: window, to: capturePath)
+                            }
                         }
                     }
                 } else if let selection = visualQASelection() {
@@ -345,7 +373,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             demandCoordinator: demandCoordinator
         )
 
-        panelHost = PanelHost(statusItem: item, demandCoordinator: demandCoordinator) {
+        panelHost = PanelHost(
+            statusItem: item,
+            demandCoordinator: demandCoordinator,
+            initialSelectionProvider: { [weak self] in
+                guard let self else { return .overview }
+                let visible = DashboardSection.visibleSections(for: self.settings)
+                let target = self.sessionState.preferredOpeningSection(visibleSections: visible)
+                self.sessionState.select(target)
+                return target
+            },
+            onCommandShortcut: { [weak self] shortcut in
+                guard let self else { return false }
+                let visible = DashboardSection.visibleSections(for: self.settings)
+                switch shortcut {
+                case .toggleSettings:
+                    self.sessionState.toggleSettings(visibleSections: visible)
+                    return true
+                case .selectVisibleIndex(let index):
+                    return self.sessionState.selectVisibleSection(
+                        atOneBasedIndex: index,
+                        visibleSections: visible
+                    )
+                }
+            }
+        ) {
             [
                 weak self,
                 cpu,
@@ -372,9 +424,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 thermal: thermal,
                 accessoryPower: accessoryPower,
                 aiUsage: aiUsage,
+                sessionState: self?.sessionState,
                 onSelectionChange: onSelectionChange,
                 openDiskCleanup: diskCleanup.showWindow,
                 openAbout: { [weak self] in self?.openAbout() },
+                openReportIssue: { [weak self] in self?.openReportIssue() },
                 quitApp: { [weak self] in self?.quit() }
             )
             .environment(\.processRemediationCoordinator, processRemediationCoordinator))
@@ -398,23 +452,137 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        let about = NSMenuItem(title: NSLocalizedString("About LynxBar", comment: ""), action: #selector(openAbout), keyEquivalent: "")
+        let settingsItem = NSMenuItem(
+            title: NSLocalizedString("Settings…", comment: ""),
+            action: #selector(openSettingsFromMenu),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        settingsItem.isEnabled = isHistoryLoaded
+        menu.addItem(settingsItem)
+
+        let reportIssueItem = NSMenuItem(
+            title: NSLocalizedString("Report Issue…", comment: ""),
+            action: #selector(openReportIssue),
+            keyEquivalent: ""
+        )
+        reportIssueItem.target = self
+        menu.addItem(reportIssueItem)
+
+        menu.addItem(.separator())
+
+        let about = NSMenuItem(
+            title: NSLocalizedString("About LynxBar", comment: ""),
+            action: #selector(openAbout),
+            keyEquivalent: ""
+        )
         about.target = self
         menu.addItem(about)
         menu.addItem(.separator())
 
-        let quit = NSMenuItem(title: NSLocalizedString("Quit LynxBar", comment: ""), action: #selector(quit), keyEquivalent: "q")
+        let quit = NSMenuItem(
+            title: NSLocalizedString("Quit LynxBar", comment: ""),
+            action: #selector(quit),
+            keyEquivalent: "q"
+        )
         quit.target = self
         menu.addItem(quit)
 
         menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.maxX, y: button.bounds.minY), in: button)
     }
 
+    /// 从状态栏右键菜单直接打开主面板并定位至设置页签。
+    @objc private func openSettingsFromMenu() {
+        guard isHistoryLoaded else { return }
+        sessionState.select(.settings)
+        panelHost?.open(to: .settings)
+    }
+
+    /// 打开独立的「报告问题（GitHub Issue）」窗口，先收起状态栏弹出面板避免窗口层级遮挡。
+    @objc private func openReportIssue() {
+        panelHost?.close()
+        if reportIssueWindowController == nil {
+            reportIssueWindowController = ReportIssueWindowController(
+                settings: settings,
+                historyStore: .shared,
+                healthSeverityProvider: { [weak self] in
+                    self?.currentHealthSeverity() ?? .collecting
+                }
+            )
+        }
+        reportIssueWindowController?.show()
+    }
+
+    /// 计算当前系统整体健康严重度，供报告问题窗口的脱敏诊断摘要复用，与 Overview / 菜单栏同源。
+    private func currentHealthSeverity() -> HealthSeverity {
+        SystemHealthEvaluator.evaluate(SystemHealthInput.live(
+            cpu: cpu,
+            memory: memory,
+            disk: disk,
+            network: network,
+            thermal: thermal,
+            battery: battery,
+            aiUsage: aiUsage,
+            settings: settings
+        )).severity
+    }
+
     @objc private func openAbout() {
+        panelHost?.close()
         if aboutWindowController == nil {
-            aboutWindowController = AboutWindowController()
+            aboutWindowController = AboutWindowController(
+                onReportIssue: { [weak self] in
+                    self?.openReportIssue()
+                }
+            )
         }
         aboutWindowController?.show()
+    }
+
+    /// 为无 storyboard 的 `LSUIElement` 菜单栏应用安装标准隐式主菜单，使独立窗口内的文本框与视图正常响应 `⌘C/⌘V/⌘X/⌘A/⌘Z/⇧⌘Z/⌘W`；不绑定 `⌘,` / `⌘1–⌘8`，由 `StatusBarPanel` 独占主面板导航快捷键。
+    static func buildStandardMainMenu() -> NSMenu {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(
+            withTitle: NSLocalizedString("Quit LynxBar", comment: ""),
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(
+            withTitle: NSLocalizedString("Close", comment: ""),
+            action: #selector(NSWindow.performClose(_:)),
+            keyEquivalent: "w"
+        )
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        return mainMenu
+    }
+
+    /// 在应用启动阶段安装标准编辑/关闭主菜单。
+    private func installStandardMainMenu() {
+        NSApp.mainMenu = Self.buildStandardMainMenu()
     }
 
     @objc private func quit() {
@@ -519,6 +687,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 initialSelection: selection,
                 openDiskCleanup: diskCleanup.showWindow,
                 openAbout: { [weak self] in self?.openAbout() },
+                openReportIssue: { [weak self] in self?.openReportIssue() },
                 quitApp: { [weak self] in self?.quit() }
             )
             .environment(\.processRemediationCoordinator, processRemediationCoordinator)
@@ -550,15 +719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             defer: false
         )
         // QA 只覆盖当前验收窗口，不修改用户系统外观或菜单栏系统语义。
-        let appearanceArguments = ProcessInfo.processInfo.arguments
-        if let index = appearanceArguments.firstIndex(of: "--visual-qa-appearance"),
-           appearanceArguments.indices.contains(index + 1) {
-            switch appearanceArguments[index + 1] {
-            case "light": window.appearance = NSAppearance(named: .aqua)
-            case "dark": window.appearance = NSAppearance(named: .darkAqua)
-            default: break
-            }
-        }
+        applyVisualQAAppearance(to: window)
         window.title = "LynxBar V2 QA — \(selection.rawValue)"
         window.contentViewController = controller
         // 固定到全局主坐标系，避免启动者当前所在的外接显示器/Space
@@ -587,6 +748,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(600))
                 Self.captureVisualQASnapshot(window: window, to: capturePath)
+            }
+        }
+    }
+
+    /// 将 `--visual-qa-appearance dark|light` 参数应用到指定验收窗口。
+    private func applyVisualQAAppearance(to window: NSWindow) {
+        let appearanceArguments = ProcessInfo.processInfo.arguments
+        if let index = appearanceArguments.firstIndex(of: "--visual-qa-appearance"),
+           appearanceArguments.indices.contains(index + 1) {
+            switch appearanceArguments[index + 1].lowercased() {
+            case "light": window.appearance = NSAppearance(named: .aqua)
+            case "dark": window.appearance = NSAppearance(named: .darkAqua)
+            default: break
             }
         }
     }

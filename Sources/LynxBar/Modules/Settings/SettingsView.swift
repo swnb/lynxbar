@@ -104,6 +104,7 @@ struct SettingsView: View {
     @ObservedObject private var settings: Settings
     private let historyStore: MetricHistoryStore
     private let onOpenAbout: () -> Void
+    private let onOpenReportIssue: () -> Void
     private let onQuit: () -> Void
     private let onHistoryCleared: () -> Void
 
@@ -122,12 +123,14 @@ struct SettingsView: View {
         settings: Settings = .shared,
         historyStore: MetricHistoryStore = .shared,
         onOpenAbout: @escaping () -> Void = {},
+        onOpenReportIssue: @escaping () -> Void = {},
         onQuit: @escaping () -> Void = {},
         onHistoryCleared: @escaping () -> Void = {}
     ) {
         self.settings = settings
         self.historyStore = historyStore
         self.onOpenAbout = onOpenAbout
+        self.onOpenReportIssue = onOpenReportIssue
         self.onQuit = onQuit
         self.onHistoryCleared = onHistoryCleared
     }
@@ -737,6 +740,21 @@ struct SettingsView: View {
                         )
                     }
                     .frame(minHeight: 30)
+
+                    Divider().overlay(Theme.divider)
+
+                    SettingsValueRow(
+                        systemName: "exclamationmark.bubble",
+                        color: Theme.selection,
+                        title: "Feedback",
+                        detail: "Report a bug or request a feature on GitHub"
+                    ) {
+                        LynxActionPillButton(
+                            title: "Report Issue…",
+                            tint: Theme.selection,
+                            action: onOpenReportIssue
+                        )
+                    }
                 }
             }
             .padding(.horizontal, 10)
@@ -796,9 +814,9 @@ struct SettingsView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(Theme.dockSurface)
-                .clipShape(Capsule(style: .continuous))
+                .clipShape(Capsule(style: .circular))
                 .overlay {
-                    Capsule(style: .continuous)
+                    Capsule(style: .circular)
                         .strokeBorder(Theme.cardHairline, lineWidth: 0.5)
                 }
         }

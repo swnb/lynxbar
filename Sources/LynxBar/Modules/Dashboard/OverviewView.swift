@@ -113,7 +113,7 @@ enum OverviewNetworkSummaryFormatter {
 }
 
 /// Selectable metric series displayed in the Overview trend chart card.
-private enum OverviewTrend: String, CaseIterable {
+enum OverviewTrend: String, CaseIterable, Hashable, Sendable {
     case cpu = "CPU"
     case memory = "Memory"
     case network = "Network"
@@ -130,11 +130,12 @@ struct OverviewView: View {
     @ObservedObject var aiUsage: AIUsageViewModel
     @ObservedObject private var settings = Settings.shared
     var thermalState: SystemThermalState = .unknown
-    @State private var trend: OverviewTrend = .cpu
-    @State private var processMetric: ProcessListView.Metric = .cpu
+    var batterySnapshot: BatterySnapshot? = nil
+    var hasObservedBatteryPowerState: Bool = false
+    @StateObject private var sessionState: DashboardSessionState
     @State private var selectedIssueKind: HealthIssueKind?
 
-    /// Creates an `OverviewView` with explicit module view models and an optional AI quota view model.
+    /// Creates an `OverviewView` with explicit module view models and optional AI quota / battery / session state.
     init(
         selection: Binding<DashboardSection>,
         cpu: CPUViewModel,
@@ -143,7 +144,10 @@ struct OverviewView: View {
         network: NetworkViewModel,
         process: ProcessViewModel,
         aiUsage: AIUsageViewModel? = nil,
-        thermalState: SystemThermalState = .unknown
+        thermalState: SystemThermalState = .unknown,
+        batterySnapshot: BatterySnapshot? = nil,
+        hasObservedBatteryPowerState: Bool = false,
+        sessionState: DashboardSessionState? = nil
     ) {
         _selection = selection
         self.cpu = cpu
@@ -153,6 +157,17 @@ struct OverviewView: View {
         self.process = process
         self.aiUsage = aiUsage ?? AIUsageViewModel(settings: .shared)
         self.thermalState = thermalState
+        self.batterySnapshot = batterySnapshot
+        self.hasObservedBatteryPowerState = hasObservedBatteryPowerState
+        _sessionState = StateObject(wrappedValue: sessionState ?? DashboardSessionState())
+    }
+
+    private var trend: OverviewTrend {
+        sessionState.overviewTrend
+    }
+
+    private var processMetric: ProcessListView.Metric {
+        sessionState.overviewProcessMetric
     }
 
     /// Reflects whether opt-in AI quota monitoring is enabled and should allocate the 36pt compact row.
@@ -178,19 +193,20 @@ struct OverviewView: View {
         .padding(.vertical, OverviewLayoutMetrics.outerVerticalPadding)
     }
 
-    /// Evaluates current CPU, memory, disk, network, and thermal signals into an aggregate health summary.
+    /// Evaluates current CPU, memory, disk, network, thermal, battery, and opt-in AI signals into an aggregate health summary.
     private var healthSummary: SystemHealthSummary {
-        let primary = disk.snapshot.primaryVolume
-        return SystemHealthEvaluator.evaluate(SystemHealthInput(
+        SystemHealthEvaluator.evaluate(SystemHealthInput.live(
             cpuHistory: cpu.recentHistory.points,
             memoryPressure: memory.pressure,
-            diskFreeBytes: primary?.freeBytes,
-            diskTotalBytes: primary?.totalBytes,
-            hasPrimaryNetwork: network.snapshot.interfaces.isEmpty
-                ? nil
-                : network.snapshot.primaryInterface != nil,
-            now: Date(),
-            thermalState: thermalState
+            diskPrimaryVolume: disk.snapshot.primaryVolume,
+            networkSnapshot: network.snapshot,
+            thermalState: thermalState,
+            batterySnapshot: batterySnapshot,
+            hasObservedBatteryPowerState: hasObservedBatteryPowerState,
+            aiUsage: aiUsage,
+            enabledAIProviders: settings.enabledAIUsageProviders,
+            pinnedAIWindowIDs: settings.aiPinnedWindowIDs,
+            aiRefreshInterval: settings.aiUsageRefreshInterval
         ))
     }
 
@@ -326,7 +342,7 @@ struct OverviewView: View {
                         if trend == .network {
                             NetworkSeriesLegend()
                         }
-                        OverviewTrendPicker(selection: $trend)
+                        OverviewTrendPicker(selection: $sessionState.overviewTrend)
                     }
                 }
                 .padding(.horizontal, 10)
@@ -481,7 +497,7 @@ struct OverviewView: View {
                             title: { $0 == .cpu ? "CPU" : "Memory" },
                             minItemWidth: 44,
                             itemHeight: aiEnabled ? 18 : 20,
-                            onSelect: { processMetric = $0 }
+                            onSelect: { sessionState.overviewProcessMetric = $0 }
                         )
                     }
                 }
@@ -623,6 +639,10 @@ struct OverviewView: View {
         case .thermalFair: return "Thermal state is elevated"
         case .thermalSerious: return "Thermal state is serious"
         case .thermalCritical: return "Thermal state is critical"
+        case .lowBattery: return "Battery is low"
+        case .criticalBattery: return "Battery is critically low"
+        case .lowAIQuota: return "AI quota is running low"
+        case .aiAuthRequired: return "AI sign-in needs attention"
         }
     }
 
@@ -647,6 +667,18 @@ struct OverviewView: View {
             return NSLocalizedString("No active physical primary interface was found.", comment: "")
         case .thermalFair, .thermalSerious, .thermalCritical:
             return NSLocalizedString("macOS reports thermal pressure. Reduce sustained work; exact temperature is unavailable.", comment: "")
+        case .lowBattery, .criticalBattery:
+            return String(
+                format: NSLocalizedString("%@ remaining on battery power.", comment: ""),
+                Formatters.percent(issue.measuredValue ?? 0)
+            )
+        case .lowAIQuota:
+            return String(
+                format: NSLocalizedString("Only %@ remaining on an active AI quota window.", comment: ""),
+                Formatters.percent(issue.measuredValue ?? 0)
+            )
+        case .aiAuthRequired:
+            return NSLocalizedString("Refresh your local AI CLI credentials to resume quota checks.", comment: "")
         }
     }
 
@@ -658,6 +690,8 @@ struct OverviewView: View {
         case .lowDisk, .criticalDisk: return .disk
         case .networkUnavailable: return .network
         case .thermalFair, .thermalSerious, .thermalCritical: return .cpu
+        case .lowBattery, .criticalBattery: return .battery
+        case .lowAIQuota, .aiAuthRequired: return .aiUsage
         }
     }
 }

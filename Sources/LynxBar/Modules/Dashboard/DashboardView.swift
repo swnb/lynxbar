@@ -39,6 +39,20 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         default: return rawValue
         }
     }
+
+    /// 返回当前偏好设置下底部导航栏可见目的地有序列表，供 `DashboardView`、`AppDelegate` 快捷键与会话恢复共用。
+    @MainActor
+    static func visibleSections(for settings: Settings) -> [DashboardSection] {
+        var sections: [DashboardSection] = [.overview]
+        if settings.cpuEnabled { sections.append(.cpu) }
+        if settings.memoryEnabled { sections.append(.memory) }
+        if settings.diskEnabled { sections.append(.disk) }
+        if settings.networkEnabled { sections.append(.network) }
+        if settings.gpuEnabled { sections.append(.gpu) }
+        if settings.batteryEnabled { sections.append(.battery) }
+        if settings.aiUsageSectionVisible { sections.append(.aiUsage) }
+        return sections
+    }
 }
 
 /// V2 稳定根布局：品牌头和底部目的地固定，只有详情内容在需要时滚动。
@@ -55,13 +69,14 @@ struct DashboardView: View {
     @ObservedObject var aiUsage: AIUsageViewModel
     @ObservedObject private var settings = Settings.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var selection: DashboardSection = .overview
+    @StateObject private var sessionState: DashboardSessionState
     private let onSelectionChange: (DashboardSection) -> Void
     private let openDiskCleanup: () -> Void
     private let openAbout: () -> Void
+    private let openReportIssue: () -> Void
     private let quitApp: () -> Void
 
-    /// Creates the root `DashboardView` with module view models, initial tab selection, and app action callbacks.
+    /// Creates the root `DashboardView` with module view models, session state, initial tab selection, and app action callbacks.
     init(
         cpu: CPUViewModel,
         memory: MemoryViewModel,
@@ -73,10 +88,12 @@ struct DashboardView: View {
         thermal: ThermalViewModel? = nil,
         accessoryPower: AccessoryPowerViewModel? = nil,
         aiUsage: AIUsageViewModel? = nil,
+        sessionState: DashboardSessionState? = nil,
         initialSelection: DashboardSection = .overview,
         onSelectionChange: @escaping (DashboardSection) -> Void = { _ in },
         openDiskCleanup: @escaping () -> Void = {},
         openAbout: @escaping () -> Void = {},
+        openReportIssue: @escaping () -> Void = {},
         quitApp: @escaping () -> Void = {}
     ) {
         self.cpu = cpu
@@ -92,8 +109,22 @@ struct DashboardView: View {
         self.onSelectionChange = onSelectionChange
         self.openDiskCleanup = openDiskCleanup
         self.openAbout = openAbout
+        self.openReportIssue = openReportIssue
         self.quitApp = quitApp
-        _selection = State(initialValue: initialSelection)
+        _sessionState = StateObject(
+            wrappedValue: sessionState ?? DashboardSessionState(initialSelection: initialSelection)
+        )
+    }
+
+    private var selection: DashboardSection {
+        sessionState.selectedSection
+    }
+
+    private var selectionBinding: Binding<DashboardSection> {
+        Binding(
+            get: { sessionState.selectedSection },
+            set: { sessionState.select($0) }
+        )
     }
 
     var body: some View {
@@ -103,26 +134,29 @@ struct DashboardView: View {
                 healthSeverity: currentHealth.severity,
                 isSettingsSelected: selection == .settings,
                 onToggleSettings: {
-                    selection = (selection == .settings ? .overview : .settings)
+                    sessionState.toggleSettings(visibleSections: visibleSections)
                 }
             )
 
             if Self.isSectionHiddenFromDock(selection: selection, visibleSections: visibleSections) {
-                HiddenSectionReturnBar(onReturnOverview: { selection = .overview })
+                HiddenSectionReturnBar(onReturnOverview: { sessionState.select(.overview) })
             }
 
             Group {
                 switch selection {
                 case .overview:
                     OverviewView(
-                        selection: $selection,
+                        selection: selectionBinding,
                         cpu: cpu,
                         memory: memory,
                         disk: disk,
                         network: network,
                         process: process,
                         aiUsage: aiUsage,
-                        thermalState: thermal.snapshot.publicState
+                        thermalState: thermal.snapshot.publicState,
+                        batterySnapshot: battery.snapshot,
+                        hasObservedBatteryPowerState: battery.isSampling || battery.hasObservedPowerState,
+                        sessionState: sessionState
                     )
                 case .cpu:
                     CPUPanelView(
@@ -130,18 +164,21 @@ struct DashboardView: View {
                         processViewModel: process,
                         remediationContextProvider: processContext,
                         thermalSnapshot: thermal.snapshot,
-                        onOpenSettings: { selection = .settings }
+                        onOpenSettings: { sessionState.select(.settings) },
+                        sessionState: sessionState
                     )
                 case .memory:
                     MemoryPanelView(
                         viewModel: memory,
                         processViewModel: process,
-                        remediationContextProvider: processContext
+                        remediationContextProvider: processContext,
+                        sessionState: sessionState
                     )
                 case .disk:
                     DiskPanelView(
                         viewModel: disk,
-                        openCleanup: openDiskCleanup
+                        openCleanup: openDiskCleanup,
+                        sessionState: sessionState
                     )
                 case .network:
                     NetworkPanelView(
@@ -155,14 +192,15 @@ struct DashboardView: View {
                         viewModel: battery,
                         accessoryPower: accessoryPower,
                         processViewModel: process,
-                        onOpenCPU: { selection = .cpu },
-                        onOpenSettings: { selection = .settings }
+                        onOpenCPU: { sessionState.select(.cpu) },
+                        onOpenSettings: { sessionState.select(.settings) }
                     )
                 case .aiUsage:
-                    AIUsagePanelView(viewModel: aiUsage, selection: $selection)
+                    AIUsagePanelView(viewModel: aiUsage, selection: selectionBinding)
                 case .settings:
                     SettingsView(
                         onOpenAbout: openAbout,
+                        onOpenReportIssue: openReportIssue,
                         onQuit: quitApp,
                         onHistoryCleared: handleHistoryCleared
                     )
@@ -174,13 +212,13 @@ struct DashboardView: View {
             .transition(.opacity)
 
             BottomNavigation(
-                selection: $selection,
+                selection: selectionBinding,
                 sections: visibleSections,
                 isBatteryCharging: isBatteryChargingLive
             )
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selection)
-        .onChange(of: selection) { _, newValue in
+        .onChange(of: sessionState.selectedSection) { _, newValue in
             onSelectionChange(newValue)
         }
         .frame(width: 420, height: 600)
@@ -208,19 +246,17 @@ struct DashboardView: View {
         process.clearHistoryState()
     }
 
-    /// 基于与 Overview 同源的实时信号计算系统整体健康严重度，驱动顶部 Header 真实状态徽章。
+    /// 基于与 Overview、菜单栏完全同源的实时信号计算系统整体健康严重度，驱动顶部 Header 真实状态徽章。
     private var systemHealthSummary: SystemHealthSummary {
-        let primary = disk.snapshot.primaryVolume
-        return SystemHealthEvaluator.evaluate(SystemHealthInput(
-            cpuHistory: cpu.recentHistory.points,
-            memoryPressure: memory.pressure,
-            diskFreeBytes: primary?.freeBytes,
-            diskTotalBytes: primary?.totalBytes,
-            hasPrimaryNetwork: network.snapshot.interfaces.isEmpty
-                ? nil
-                : network.snapshot.primaryInterface != nil,
-            now: Date(),
-            thermalState: thermal.snapshot.publicState
+        SystemHealthEvaluator.evaluate(SystemHealthInput.live(
+            cpu: cpu,
+            memory: memory,
+            disk: disk,
+            network: network,
+            thermal: thermal,
+            battery: battery,
+            aiUsage: aiUsage,
+            settings: settings
         ))
     }
 
@@ -243,15 +279,7 @@ struct DashboardView: View {
 
     /// Returns the ordered list of destinations currently enabled for the bottom navigation bar.
     private var visibleSections: [DashboardSection] {
-        var sections: [DashboardSection] = [.overview]
-        if settings.cpuEnabled { sections.append(.cpu) }
-        if settings.memoryEnabled { sections.append(.memory) }
-        if settings.diskEnabled { sections.append(.disk) }
-        if settings.networkEnabled { sections.append(.network) }
-        if settings.gpuEnabled { sections.append(.gpu) }
-        if settings.batteryEnabled { sections.append(.battery) }
-        if settings.aiUsageSectionVisible { sections.append(.aiUsage) }
-        return sections
+        DashboardSection.visibleSections(for: settings)
     }
 }
 
@@ -393,9 +421,9 @@ struct DashboardHeader: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(badgeTint.opacity(0.11))
-            .clipShape(Capsule(style: .continuous))
+            .clipShape(Capsule(style: .circular))
             .overlay {
-                Capsule(style: .continuous)
+                Capsule(style: .circular)
                     .strokeBorder(badgeTint.opacity(0.22), lineWidth: 0.5)
             }
 

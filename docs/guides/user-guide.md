@@ -10,8 +10,9 @@ This guide walks through **LynxBar**'s menu bar modes, monitoring tabs, Trash-sa
 
 LynxBar runs as a menu bar agent (`LSUIElement`) with no Dock icon.
 
-- **Left-click** the menu bar item to open the `420×600` dashboard panel.
-- **Right-click** the menu bar item for quick actions (`About LynxBar` / `关于 LynxBar`, `Quit LynxBar` / `退出 LynxBar`).
+- **Left-click** the menu bar item to open the `420×600` dashboard panel (restoring your last visible tab and sub-view choices within the session).
+- **Keyboard shortcuts** (when the main panel is focused): press `Esc` to close the panel, `⌘,` to toggle **Settings**, or `⌘1`–`⌘8` to jump directly to visible bottom-bar tabs.
+- **Right-click** the menu bar item for quick actions (`Settings…` / `设置…`, `Report Issue…` / `报告问题…`, `About LynxBar` / `关于 LynxBar`, `Quit LynxBar` / `退出 LynxBar`).
 - **Header (`42pt`)**: Displays `LynxBar`, your Mac's name, live health badge (`Collecting` / `Live` / `Attention` / `Critical`), and the **Settings** gear button (`⚙`).
 - **Bottom Navigation (`62pt`)**: Switch between `Overview` (`概览`), enabled hardware tabs, and `AI` (`AI` / `AI 额度`).
 
@@ -38,7 +39,7 @@ Choose one of three **Display mode** (`显示模式`) options and inspect the li
 
 ## 2. System Monitoring Tabs
 
-- **Overview (`概览`)**: Shows system health (`Healthy` / `Attention` / `Critical` / `Collecting`), resource summary rows (including live compact Network throughput like `↓1.2M ↑84K` / `Idle` / `Unavailable` with full rates on hover), a 60-second primary trend (`CPU`, `Memory`, or `Network`), the top actionable `Attention` item, top 3 processes, and a compact **AI Quota** row with window tags (`5h` / `7d` / `CR` / `M`) and explicit stale/error indicators across 1–3 providers.
+- **Overview (`概览`)**: Shows system health (`Healthy` / `Attention` / `Critical` / `Collecting`) synced across the menu bar dot, header badge, and Overview—covering CPU, Memory pressure, Disk space, Network availability, Thermal state, discharging low Battery (`≤ 15%` / `≤ 5%`), and opt-in AI low quota (`≤ 10%`) or expired sign-in—alongside resource summary rows (including live compact Network throughput like `↓1.2M ↑84K` / `Idle` / `Unavailable` with full rates on hover), a 60-second primary trend (`CPU`, `Memory`, or `Network`), the top actionable `Attention` item, top 3 processes, and a compact **AI Quota** row with window tags (`5h` / `7d` / `CR` / `M`) and explicit stale/error indicators across 1–3 providers.
 - **CPU**: Linked `1m / 1h / 5h / 1d` range selector driving both the total CPU trend and the **Recent** (`近期大头`) top apps list (window average %, cumulative CPU time, honest coverage status, and click-to-inspect `CPUAppAttributionSheet`), paired with a **Live** (`实时`) toggle (`Apps` / `PIDs`), Apple Silicon `P-Cores` / `E-Cores` clustered core gauges (falling back to a unified grid when per-core mapping cannot be verified), compact load/uptime context, and an elevated thermal badge.
 - **Memory (`内存`)**: Event-driven macOS memory pressure (`Normal` / `Warning` / `Critical`) defaulting to the `1h` window, an always-visible 5-segment composition bar (`App / Wired / Compressed / Cached / Free`), a `Usage / Swap` (`用量 / Swap`) dual-mode trend chart backed by `.memorySwapUsed` history, `Swap used / total` and `Compressed (% of RAM)` context cards, and a pure memory-focused `Apps / PIDs` ranking (no CPU sort toggle) opening `MemoryAppDetailSheet` with app-level RAM share, active subprocesses, and guided remediation.
 - **Disk (`磁盘`)**: Split into **Storage** (`空间`) and **Activity** (`读写活动`) sub-views in the header. **Storage** shows root volume (`/`) usage with an APFS purgeable space hint (`Finder may show … available`), **Review Files…** (`检查文件…`) plus zero-TCC **Open Trash** (`打开废纸篓`), low-frequency capacity trends (`1h / 1d / 1w`), and all mounted volumes with **Reveal in Finder** and safe async **Eject** for removable external volumes. **Activity** shows live Read/Write rates and IOPS, throughput history with in-window peaks (`Peak R … · W …`) and range totals, an `All / Read / Write` sortable current-user process table opening `DiskProcessWriteTargetsSheet` (live rates, monotone session I/O totals, working directory, and open writable files), and physical disk activity.
@@ -58,7 +59,7 @@ To hide unused tabs from the bottom bar without stopping Overview health checks 
    - **Candidate rules**: Only non-hidden, downloaded regular local files with hard-link count `1` that are either **Large** (`≥ 1 GiB`) or **Old large** (`≥ 100 MiB` and unmodified for `≥ 90` days) appear.
 3. Review candidates using the **All / Large / Old** filters and **Show in Finder**. Zero files are preselected.
 4. Check only the files you want to remove, click **Move Selected to Trash** (`将所选项目移入废纸篓`), and confirm the dialog.
-   - Files are **moved to macOS Trash**, never permanently deleted. Disk space is reclaimed once you empty Trash in Finder.
+   - Files are **moved to macOS Trash**, never permanently deleted. On the results screen, click **Open Trash** (`打开废纸篓`) to review and empty Trash in Finder to reclaim disk space.
 
 ---
 
@@ -105,5 +106,6 @@ Open **Settings** (`⚙` in the top-right header) to configure:
 - **iPhone & iPad battery (USB / Wi-Fi) (`iPhone 与 iPad 电量（USB / Wi-Fi）`, under `Accessory battery` / `外设电量`)**: Off by default. Soft-loads macOS's built-in `MobileDevice.framework` to query `com.apple.mobile.battery` for previously USB-trusted devices (and over local Wi-Fi when Finder's "Show this iPhone when on Wi-Fi" is enabled).
 - **Launch at login (`开机启动`, under `General` / `通用`)**: Uses macOS `SMAppService`.
 - **Reset Defaults… (`恢复默认…`, under `General` → `Preferences` / `通用` → `偏好设置`)**: Restores menu bar slots, sampling intervals, privacy switches, pinned AI windows, and appearance to defaults after confirmation without deleting your saved local history.
-- **Application (`应用`)**: Displays the installed LynxBar version alongside direct **About LynxBar** (`关于 LynxBar`) and **Quit LynxBar** (`退出 LynxBar`) actions.
+- **Application (`应用`)**: Displays the installed LynxBar version alongside direct **About LynxBar** (`关于 LynxBar`), **Quit LynxBar** (`退出 LynxBar`), and **Feedback → Report Issue…** (`问题反馈` → `报告问题…`) actions.
+- **Report an Issue (`报告问题`)**: Accessible from **Settings → Application**, **About LynxBar**, or the menu bar right-click menu. Opens a standalone native form supporting **Bug Report** (`缺陷反馈`) and **Feature Request** (`功能建议`) that pre-fills LynxBar's official GitHub issue templates in your browser—with zero GitHub OAuth tokens required, an inspectable toggle for sanitized diagnostics (app version, macOS & architecture, slots, and cadence; zero usernames, host paths, IPs, or secrets), automatic clipboard fallback if the report exceeds safe URL length, offline **Copy Markdown** (`复制 Markdown`), and a direct link to private **Security Advisories**.
 - **Bounded Local History (`历史`)**: Stores up to 1 week of aggregate buckets (plus bounded 24-hour CPU app attribution buckets) locally in `~/Library/Application Support/LynxBar/history-v3.plist` with zero cloud sync. The `History` card shows current archive size and bucket count alongside **Reveal in Finder** (`在访达中显示`), privacy-sanitized **Export JSON…** (`导出 JSON…`, stripping host paths and never including credentials or public IPs), and confirmation-gated **Clear History…** (`清空历史…`).

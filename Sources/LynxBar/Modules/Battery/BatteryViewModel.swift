@@ -131,8 +131,12 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         scheduleLoop(initialWait: initialWait)
     }
 
-    /// 系统唤醒后若处于后台定时档且距上次采样已超时，则立即补采一次并重新按周期等待。
+    /// 系统唤醒后若处于后台定时档且距上次采样已超时，则立即补采一次并重新按周期等待；若仅启用了零轮询电源通知监听，也补读一次即时电源状态以防休眠期间遗漏低电事件。
     func refreshAfterSystemWakeIfDue() {
+        if samplingMode == .stopped, powerNotificationMonitor != nil {
+            refreshPowerStatusFromNotification()
+            return
+        }
         guard samplingMode == .scheduled,
               let scheduledSeconds = backgroundRefreshInterval.seconds else {
             return
