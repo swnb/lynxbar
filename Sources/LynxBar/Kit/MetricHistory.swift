@@ -31,6 +31,7 @@ enum MetricSeries: String, Codable, Sendable, CaseIterable {
     case networkDownload
     case networkUpload
     case gpuUsage
+    case batteryLevel
 }
 
 struct MetricPoint: Codable, Sendable, Equatable, Identifiable {

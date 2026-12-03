@@ -3,6 +3,8 @@ import Foundation
 
 @MainActor
 final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeRefreshable {
+    static let allowedRanges: [HistoryRange] = [.hour, .fiveHours, .day]
+
     @Published private(set) var snapshot = BatterySnapshot()
     /// 最近一次数值采样提交的来源时间（UTC Date）；nil 为尚未采样。
     /// 仅真实采样路径更新，未知快照也提交以隐藏旧值。历史、范围、压力或
@@ -12,10 +14,27 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
     @Published private(set) var isSampling = false
     /// 指示至少已通过轮询或系统电源变更事件观测到一次真实电源状态（用于零轮询驱动底部导航充电闪电图标）。
     @Published private(set) var hasObservedPowerState = false
+    @Published private(set) var selectedRange: HistoryRange = .fiveHours
+    @Published private(set) var historyResult = MetricHistoryResult.empty(.fiveHours)
     /// 当前生效的采样档位（`.stopped` / `.scheduled` / `.live`）。
     private(set) var samplingMode: SamplingMode = .stopped
 
+    /// 计算窗口内首尾有效电量点的净变化（如 `-0.14` 表示掉电 14%）；样本不足 2 点或跨度小于 60 秒时返回 `nil`。
+    nonisolated static func chargeDelta(in result: MetricHistoryResult) -> Double? {
+        let validPoints = result.points.filter {
+            $0.value.isFinite && (0...1).contains($0.value)
+        }
+        guard let first = validPoints.first,
+              let last = validPoints.last,
+              validPoints.count >= 2,
+              last.timestamp.timeIntervalSince(first.timestamp) >= 60 else {
+            return nil
+        }
+        return last.value - first.value
+    }
+
     private let settings: Settings
+    private let historyStore: MetricHistoryStore
     private let sampler: @Sendable () async -> BatterySnapshot
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
     private let now: @Sendable () -> Date
@@ -25,22 +44,28 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
     private var backgroundRefreshInterval: ScheduledRefreshInterval
     private var backgroundRefreshObservation: AnyCancellable?
     private var samplingGeneration: UInt64 = 0
+    /// 仅由选窗切换或状态清空递增的代次，防止并发历史查询乱序回写覆盖最新状态。
+    private var rangeSelectionGeneration: UInt64 = 0
+    /// 当前窗口已提交的最新查询时间戳，防止早发起的异步查询晚返回覆盖更新结果。
+    private var lastCommittedRangeQueryAt: Date?
 
-    /// 初始化内置电池视图模型，支持前台实时采样与可选低频后台定时更新。
+    /// 初始化内置电池视图模型，支持前台实时采样、可选低频后台定时更新与零额外轮询的 `.batteryLevel` 持久化历史。
     init(
         settings: Settings,
+        historyStore: MetricHistoryStore = .shared,
         sampler: (@Sendable () async -> BatterySnapshot)? = nil,
-        sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = {
-            try await Task.sleep(for: .seconds($0))
-        },
-        now: @escaping @Sendable () -> Date = { Date() }
+        sleeper: (@Sendable (TimeInterval) async throws -> Void)? = nil,
+        now: (@Sendable () -> Date)? = nil
     ) {
         self.settings = settings
+        self.historyStore = historyStore
         self.sampler = sampler ?? {
             await Task.detached { BatteryProvider.sample() }.value
         }
-        self.sleeper = sleeper
-        self.now = now
+        self.sleeper = sleeper ?? { interval in
+            try await Task.sleep(for: .seconds(interval))
+        }
+        self.now = now ?? { Date() }
         self.backgroundRefreshInterval = settings.batteryBackgroundRefreshInterval
         self.backgroundRefreshObservation = settings.$batteryBackgroundRefreshInterval
             .removeDuplicates()
@@ -107,11 +132,71 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         scheduleLoop(initialWait: nil)
     }
 
-    /// Installs a sampled `BatterySnapshot` and publishes its real observation timestamp.
+    /// 切换内置电池电量趋势时间窗口（`1h / 5h / 1d`），仅在选窗代次未过期时提交持久化历史查询结果。
+    func selectRange(_ range: HistoryRange) {
+        guard Self.allowedRanges.contains(range) else { return }
+        selectedRange = range
+        rangeSelectionGeneration &+= 1
+        lastCommittedRangeQueryAt = nil
+        let selectionGen = rangeSelectionGeneration
+        let queryNow = now()
+
+        Task { [weak self] in
+            guard let self else { return }
+            let queried = await self.historyStore.query(
+                .batteryLevel,
+                range: range,
+                now: queryNow
+            )
+            guard self.rangeSelectionGeneration == selectionGen,
+                  self.selectedRange == range else {
+                return
+            }
+            self.lastCommittedRangeQueryAt = queryNow
+            self.historyResult = queried
+        }
+    }
+
+    /// 安装最新 `BatterySnapshot` 并提交观测时间戳；若存在有效内置电池电量则异步写入 `.batteryLevel` 持久化历史并刷新趋势窗口。
     func apply(_ next: BatterySnapshot, at timestamp: Date) {
         snapshot = next
         lastNumericSampleAt = timestamp
         hasObservedPowerState = true
+
+        guard next.availability == .available else {
+            rangeSelectionGeneration &+= 1
+            lastCommittedRangeQueryAt = nil
+            historyResult = .empty(selectedRange)
+            return
+        }
+
+        let validLevel: Double? = next.level.flatMap { value in
+            value.isFinite ? min(max(value, 0), 1) : nil
+        }
+        let range = selectedRange
+        let selectionGen = rangeSelectionGeneration
+
+        Task { [weak self] in
+            guard let self else { return }
+            if let validLevel {
+                await self.historyStore.record(.batteryLevel, value: validLevel, at: timestamp)
+            }
+            let queried = await self.historyStore.query(
+                .batteryLevel,
+                range: range,
+                now: timestamp
+            )
+            guard self.snapshot.availability == .available,
+                  self.rangeSelectionGeneration == selectionGen,
+                  self.selectedRange == range else {
+                return
+            }
+            if let committedAt = self.lastCommittedRangeQueryAt, timestamp < committedAt {
+                return
+            }
+            self.lastCommittedRangeQueryAt = timestamp
+            self.historyResult = queried
+        }
     }
 
     /// 注册零轮询 `IOPSNotificationCreateRunLoopSource` 系统电源变化监听，并读取一次初始电源态。
