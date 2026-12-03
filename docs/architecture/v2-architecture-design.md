@@ -43,7 +43,7 @@
 
 ### 2.1 固定面板框架
 
-下拉面板由 `PanelHost` 管理的无边框 `NSPanel`（圆角 `14pt`，`Theme.Radius.panel`）承载，尺寸固定为 `420 × 600` points，由三层组成：
+下拉面板由 `PanelHost` 管理的无边框 `NSPanel`（圆角 `14pt`，`Theme.Radius.panel`）承载，尺寸固定为 `420 × 600` points，配合 `DashboardSessionState` 在会话期保留用户最近查看的业务页签与各页签子视角（`Overview` 趋势/进程排序、`CPU` 近期/实时、`Memory` 用量/Swap、`Disk` 空间/读写），并支持 `Esc` 关闭主面板（不拦截内层 Sheet/Alert）、`⌘,` 切换设置及 `⌘1–⌘8` 直达可见页签；由三层组成：
 
 1. **顶部品牌与设备状态（`DashboardHeader`，高 `42pt`）**：展示应用名称、当前设备名、与 `SystemHealthEvaluator` 同源的动态健康状态徽章（`Collecting` / `Live` / `Attention` / `Critical`）与 `Settings` 齿轮按钮。
 2. **中间工作区（自适应剩余高度）**：承载当前选中的页面（`Overview`、各已启用资源详情、`AI` 或 `Settings`）；内容超出可视高度时仅此区域纵向滚动。当用户从 `Overview` 或异常横幅进入已在底栏隐藏的详情页时，顶部自动呈现 `26pt` 返回条（`< Overview · Hidden in bottom bar`）。
@@ -124,8 +124,10 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **主磁盘剩余** | `≤ 15%` 或 `≤ 30 GB` | `≤ 5%` 或 `≤ 10 GB` | 进入 Disk，确认主卷剩余空间或启动 Trash-safe `DiskCleanup` |
 | **主网络** | 已完成接口枚举但无主物理接口 | 无自动 Critical | 进入 Network，检查主接口与高级接口列表 |
 | **系统热状态（Thermal）** | `ProcessInfo.thermalState` 为 `fair` 或 `serious` | `ProcessInfo.thermalState` 为 `critical` | 检查 CPU / GPU 负载与散热状态上下文 |
+| **内置电池（Battery）** | 电池放电且电量 `≤ 15%`（复用零轮询系统电源通知，插电或无电池台式机不触发） | 电池放电且电量 `≤ 5%` | 进入 Battery，检查实时功耗与高耗能应用 |
+| **AI 订阅额度（Opt-in）** | 已启用且新鲜代表窗口剩余 `≤ 10%`，或已启用服务商凭据缺失/过期/未授权（排除瞬态 `429`） | 无自动 Critical | 进入 AI，查看消耗节奏或按引导刷新本机 CLI 登录态 |
 
-说明：阈值触发文案包含实际测量值或系统压力/热状态级别，并通过 `Review` 导航至对应详情页；Network 吞吐量没有“越高越坏”的通用方向，因此不参与健康 severity 判定。
+说明：菜单栏健康点、顶部 Header 徽章与 `Overview` 统一经由 `SystemHealthInput.live(...)` 计算，保证三端完全同源；阈值触发文案包含实际测量值或系统压力/热状态级别，并通过 `Review` 导航至对应详情页；`isReady` 就绪判定不依赖电池或 AI；Network 吞吐量没有“越高越坏”的通用方向，因此不参与健康 severity 判定。
 
 ---
 
@@ -195,7 +197,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **双外观 Token 与 V2 基础组件** | `Kit/Theme.swift`、`Kit/V2Components.swift`、`Kit/Charts/`、`Kit/ContinuousChart.swift` |
 | **有界历史、窗口、CPU 归因与设置** | `Kit/MetricHistory.swift`、`Kit/CPUAttribution.swift`、`Kit/RecentSampleWindow.swift`、`Kit/Settings.swift`、`Kit/Formatters.swift` |
 | **精确剪贴板与修复上下文** | `Kit/ClipboardAction.swift`、`Kit/Remediation/`、`Providers/ProcessAction/` |
-| **各资源详情与视图模型** | `Modules/CPU/`、`Modules/Memory/`、`Modules/Disk/`、`Modules/Network/`、`Modules/GPU/`、`Modules/Battery/`、`Modules/Process/`、`Modules/Thermal/`、`Modules/Settings/`、`Modules/About/` |
+| **各资源详情与视图模型** | `Modules/CPU/`、`Modules/Memory/`、`Modules/Disk/`、`Modules/Network/`、`Modules/GPU/`、`Modules/Battery/`、`Modules/Process/`、`Modules/Thermal/`、`Modules/Settings/`、`Modules/About/`、`Modules/ReportIssue/` |
 | **Trash-safe 磁盘安全清理** | `Modules/DiskCleanup/`、`Providers/DiskCleanup/` |
 | **AI 订阅额度监控（Opt-in）** | `Providers/AIUsage/`、`Modules/AIUsage/` |
 | **系统指标 Providers** | `Providers/CPUProvider.swift`、`Providers/MemoryProvider.swift`、`Providers/DiskProvider.swift`、`Providers/DiskActivityProvider.swift`、`Providers/DiskProcessProvider.swift`、`Providers/NetworkProvider.swift`、`Providers/NetworkProcessProvider.swift`、`Providers/GPUProvider.swift`、`Providers/BatteryProvider.swift`、`Providers/ProcessProvider.swift`、`Providers/Thermal/`、`Providers/AccessoryPower/` |
