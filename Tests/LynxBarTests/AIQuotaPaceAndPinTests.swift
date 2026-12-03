@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import LynxBar
 
@@ -273,6 +275,67 @@ final class AIQuotaPaceAndPinTests: XCTestCase {
         // Disabling clears in-memory window sample trajectory
         viewModel.setEnabled(false, for: .claude)
         XCTAssertNil(viewModel.paceAssessment(for: secondWindow, providerID: .claude))
+    }
+
+    func testAIUsagePanelViewFormatsHourlyRatesOver100PercentAndHostsCleanlyAt420Width() async {
+        XCTAssertEqual(AIUsagePanelView.formattedHourlyRate(0.045), "4.5%/h")
+        XCTAssertEqual(AIUsagePanelView.formattedHourlyRate(0.224), "22%/h")
+        XCTAssertEqual(AIUsagePanelView.formattedHourlyRate(1.50), "150%/h")
+        XCTAssertEqual(AIUsagePanelView.formattedHourlyRate(.nan), "0%/h")
+
+        let runsOutBadge = AIUsagePanelView.paceBadge(
+            for: .runsOutBeforeReset(estimatedRemaining: 2_700, ratePerHour: 0.40)
+        )
+        XCTAssertEqual(runsOutBadge.symbolName, "flame.fill")
+        XCTAssertTrue(runsOutBadge.text.contains("40%/h"))
+
+        let exhaustedBadge = AIUsagePanelView.paceBadge(for: .exhausted)
+        XCTAssertEqual(exhaustedBadge.symbolName, "exclamationmark.octagon.fill")
+
+        let defaults = makeIsolatedDefaults()
+        let settings = Settings(defaults: defaults)
+        settings.claudeUsageEnabled = true
+        let now = Date(timeIntervalSince1970: 1_760_840_000)
+        let provider = ScriptedAIQuotaProvider(id: .claude) { fetchNow in
+            .success(AIProviderQuotaSnapshot(
+                providerID: .claude,
+                primaryWindow: AIQuotaWindow(
+                    id: "session5h",
+                    kind: .session5h,
+                    title: "5-hour session",
+                    usedRatio: 0.42,
+                    resetsAt: fetchNow.addingTimeInterval(7_200)
+                ),
+                secondaryWindow: AIQuotaWindow(
+                    id: "weekly7d",
+                    kind: .weekly7d,
+                    title: "7-day weekly",
+                    usedRatio: 0.70,
+                    resetsAt: fetchNow.addingTimeInterval(3 * 86_400)
+                ),
+                planLabel: "Max",
+                fetchedAt: fetchNow
+            ))
+        }
+        let viewModel = AIUsageViewModel(
+            settings: settings,
+            providers: [.claude: provider],
+            now: { now }
+        )
+        _ = await viewModel.performManualRefresh(for: .claude)
+        viewModel.togglePinnedWindow("weekly7d", for: .claude)
+
+        let hosting = NSHostingView(
+            rootView: AIUsagePanelView(
+                viewModel: viewModel,
+                selection: .constant(.aiUsage)
+            )
+            .frame(width: 420, height: 496)
+        )
+        hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 496)
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertEqual(hosting.frame.width, 420)
+        XCTAssertEqual(hosting.frame.height, 496)
     }
 }
 

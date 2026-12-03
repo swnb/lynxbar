@@ -169,13 +169,20 @@ struct AIUsagePanelView: View {
                             staleBanner(for: providerID, snapshot: snapshot, error: lastError)
                         }
 
-                        let windows = orderedWindows(from: snapshot)
+                        let windows = snapshot.allWindows
                         if !windows.isEmpty {
+                            let pinnedID = viewModel.pinnedWindowID(for: providerID)
+                            let representativeID = snapshot.representativeWindow(pinnedWindowID: pinnedID)?.id
                             VStack(alignment: .leading, spacing: 8) {
-                                ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
+                                ForEach(windows, id: \.id) { window in
                                     windowRow(
                                         window: window,
-                                        isPrimary: index == 0 && window.id == snapshot.primaryWindow?.id
+                                        providerID: providerID,
+                                        accent: accent,
+                                        isPrimary: window.id == representativeID,
+                                        showPinControl: windows.count > 1,
+                                        isPinned: pinnedID == window.id,
+                                        pace: viewModel.paceAssessment(for: window, providerID: providerID)
                                     )
                                 }
                             }
@@ -341,13 +348,30 @@ struct AIUsagePanelView: View {
         }
     }
 
-    /// Renders a single rolling or model quota window with percentage, reset countdown, and `LynxProgressBar`.
-    private func windowRow(window: AIQuotaWindow, isPrimary: Bool) -> some View {
+    /// Renders a single rolling or model quota window with optional pin toggle, percentage, reset countdown, `LynxProgressBar`, and burn-rate pace hint.
+    private func windowRow(
+        window: AIQuotaWindow,
+        providerID: AIUsageProviderID,
+        accent: Color,
+        isPrimary: Bool,
+        showPinControl: Bool,
+        isPinned: Bool,
+        pace: AIQuotaPaceAssessment?
+    ) -> some View {
         let style = viewModel.displayStyle
         let displayed = window.displayedRatio(style: style)
         let tint = quotaColor(for: window)
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                if showPinControl {
+                    WindowPinButton(
+                        isPinned: isPinned,
+                        tint: accent,
+                        windowTitle: NSLocalizedString(window.title, comment: ""),
+                        action: { viewModel.togglePinnedWindow(window.id, for: providerID) }
+                    )
+                }
+
                 Text(LocalizedStringKey(window.title))
                     .font(isPrimary ? Theme.Font.subheadline.weight(.semibold) : Theme.Font.caption.weight(.medium))
                     .foregroundStyle(Theme.ink)
@@ -383,6 +407,21 @@ struct AIUsagePanelView: View {
             }
 
             LynxProgressBar(value: displayed, tint: tint, height: isPrimary ? 6 : 5)
+
+            if let pace {
+                let badge = Self.paceBadge(for: pace)
+                HStack(spacing: 4) {
+                    Image(systemName: badge.symbolName)
+                        .font(Theme.Font.micro.weight(.semibold))
+                        .foregroundStyle(badge.color)
+                        .accessibilityHidden(true)
+                    Text(badge.text)
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(badge.color)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+            }
         }
     }
 
@@ -487,12 +526,17 @@ struct AIUsagePanelView: View {
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
-                        Button("Settings") {
+                        Button {
                             selection = .settings
+                        } label: {
+                            Text("Settings")
+                                .font(Theme.Font.micro.weight(.semibold))
+                                .foregroundStyle(Theme.selection)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 2)
+                                .v2InteractiveSurface()
                         }
                         .buttonStyle(.plain)
-                        .font(Theme.Font.micro.weight(.semibold))
-                        .foregroundStyle(Theme.selection)
                         .lineLimit(1)
                         .layoutPriority(1)
                     }
@@ -507,19 +551,6 @@ struct AIUsagePanelView: View {
             get: { viewModel.isEnabled(for: providerID) },
             set: { viewModel.setEnabled($0, for: providerID) }
         )
-    }
-
-    /// Collects primary, secondary, and additional windows in canonical display order.
-    private func orderedWindows(from snapshot: AIProviderQuotaSnapshot) -> [AIQuotaWindow] {
-        var windows: [AIQuotaWindow] = []
-        if let primary = snapshot.primaryWindow {
-            windows.append(primary)
-        }
-        if let secondary = snapshot.secondaryWindow {
-            windows.append(secondary)
-        }
-        windows.append(contentsOf: snapshot.additionalWindows)
-        return windows
     }
 
     /// Tooltip text describing refresh status and active background schedule for one provider or all enabled providers.
@@ -582,6 +613,49 @@ struct AIUsagePanelView: View {
             Formatters.duration(remaining),
             validDate.formatted(date: .omitted, time: .shortened)
         )
+    }
+
+    /// 将每小时配额消耗斜率（`0...9.99`，支持高于 `100%/h` 的高强度消耗）格式化为紧凑文本，如 `8.5%/h` 或 `150%/h`。
+    nonisolated static func formattedHourlyRate(_ ratePerHour: Double) -> String {
+        guard ratePerHour.isFinite, ratePerHour > 0 else { return "0%/h" }
+        let percent = min(999.0, ratePerHour * 100.0)
+        if percent < 10.0 {
+            return String(format: "%.1f%%/h", percent)
+        }
+        return String(format: "%.0f%%/h", percent.rounded())
+    }
+
+    /// 生成配额消耗节奏微标的图标、语义色与本地化文案，供视图与单元测试共用。
+    static func paceBadge(
+        for assessment: AIQuotaPaceAssessment
+    ) -> (text: String, symbolName: String, color: Color) {
+        switch assessment {
+        case .exhausted:
+            return (
+                NSLocalizedString("Quota exhausted until reset", comment: ""),
+                "exclamationmark.octagon.fill",
+                Theme.critical
+            )
+        case let .runsOutBeforeReset(estimatedRemaining, ratePerHour):
+            let text = String(
+                format: NSLocalizedString("~%@ left at %@", comment: ""),
+                Formatters.duration(estimatedRemaining),
+                formattedHourlyRate(ratePerHour)
+            )
+            return (text, "flame.fill", Theme.warning)
+        case let .lastsUntilReset(ratePerHour):
+            let text = String(
+                format: NSLocalizedString("On track until reset · %@", comment: ""),
+                formattedHourlyRate(ratePerHour)
+            )
+            return (text, "checkmark.circle", Theme.secondaryInk)
+        case let .burning(ratePerHour):
+            let text = String(
+                format: NSLocalizedString("%@ pace", comment: ""),
+                formattedHourlyRate(ratePerHour)
+            )
+            return (text, "gauge.with.needle", Theme.secondaryInk)
+        }
     }
 
     /// Formats optional extra-usage spend and monthly limit using `FloatingPointFormatStyle.Currency`.
@@ -782,5 +856,57 @@ private struct ProviderToggleChip: View {
         )
         .accessibilityValue(NSLocalizedString(isEnabled ? "On" : "Off", comment: ""))
         .accessibilityAddTraits(isEnabled ? .isSelected : [])
+    }
+}
+
+/// 多窗口 AI 配额行左侧紧凑图钉按钮：允许固定任意窗口作为 Overview 与菜单栏的代表窗口。
+private struct WindowPinButton: View {
+    let isPinned: Bool
+    let tint: Color
+    let windowTitle: String
+    let action: () -> Void
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: isPinned ? "pin.fill" : "pin")
+                .font(Theme.Font.micro.weight(.semibold))
+                .foregroundStyle(isPinned ? tint : (isHovered ? Theme.ink : Theme.mutedInk))
+                .frame(width: 18, height: 18)
+                .v2InteractiveSurface()
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(isPinned ? tint.opacity(0.14) : (isHovered ? Theme.hoverFill : Color.clear))
+                )
+                .overlay {
+                    if isFocused {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .stroke(Theme.focusRingColor(isSelected: isPinned), lineWidth: 2)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .focused($isFocused)
+        .onHover { isHovered = $0 }
+        .help(
+            NSLocalizedString(
+                isPinned
+                    ? "Pinned to Overview & Menu Bar (click to unpin)"
+                    : "Pin to Overview & Menu Bar",
+                comment: ""
+            )
+        )
+        .accessibilityLabel(
+            String(
+                format: NSLocalizedString(
+                    isPinned ? "Unpin %@ from Overview and Menu Bar" : "Pin %@ to Overview and Menu Bar",
+                    comment: ""
+                ),
+                windowTitle
+            )
+        )
+        .accessibilityAddTraits(isPinned ? .isSelected : [])
     }
 }
