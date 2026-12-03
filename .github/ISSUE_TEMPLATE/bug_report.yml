@@ -50,7 +50,7 @@ body:
         - Network / Public IP
         - GPU / Battery / Accessories
         - Processes & Remediation
-        - AI Quota (Claude)
+        - AI Quota (Claude / Codex / Antigravity)
         - Settings & Appearance
         - Build / Packaging / Localization
 
