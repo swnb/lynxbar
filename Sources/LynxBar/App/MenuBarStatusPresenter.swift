@@ -91,7 +91,8 @@ final class MenuBarStatusPresenter {
             codexEnabled: settings.codexUsageEnabled,
             antigravityEnabled: settings.antigravityUsageEnabled,
             displayStyle: settings.aiQuotaDisplayStyle,
-            refreshInterval: settings.aiUsageRefreshInterval
+            refreshInterval: settings.aiUsageRefreshInterval,
+            pinnedWindowIDs: settings.aiPinnedWindowIDs
         )
         self.init(
             settings: settings,
@@ -132,9 +133,9 @@ final class MenuBarStatusPresenter {
                 if aiSettingsMirror.anyEnabled, let aiUsage {
                     let entries: [MenuBarAIQuotaEntry] = aiSettingsMirror.enabledProviderIDs.compactMap { providerID in
                         guard let snapshot = aiUsage.snapshot(for: providerID),
-                              let window = snapshot.primaryWindow
-                                  ?? snapshot.secondaryWindow
-                                  ?? snapshot.additionalWindows.first else {
+                              let window = snapshot.representativeWindow(
+                                pinnedWindowID: aiSettingsMirror.pinnedWindowIDs[providerID]
+                              ) else {
                             return nil
                         }
                         return MenuBarAIQuotaEntry(
@@ -220,6 +221,9 @@ final class MenuBarStatusPresenter {
         }
         observe(settings.$aiUsageRefreshInterval.removeDuplicates()) { interval in
             aiSettingsMirror.refreshInterval = interval
+        }
+        observe(settings.$aiPinnedWindowIDs.removeDuplicates()) { pinned in
+            aiSettingsMirror.pinnedWindowIDs = pinned
         }
         observeAfterPublication(disk.$lastSuccessfulSampleAt)
         observeAfterPublication(disk.$lastSampleFailed)
@@ -381,6 +385,7 @@ private final class AIUsageMenuBarSettingsMirror {
     var antigravityEnabled: Bool
     var displayStyle: AIQuotaDisplayStyle
     var refreshInterval: ScheduledRefreshInterval
+    var pinnedWindowIDs: [AIUsageProviderID: String]
 
     /// Creates a synchronous snapshot of AI quota settings for the menu bar presenter.
     init(
@@ -388,13 +393,15 @@ private final class AIUsageMenuBarSettingsMirror {
         codexEnabled: Bool,
         antigravityEnabled: Bool,
         displayStyle: AIQuotaDisplayStyle,
-        refreshInterval: ScheduledRefreshInterval
+        refreshInterval: ScheduledRefreshInterval,
+        pinnedWindowIDs: [AIUsageProviderID: String]
     ) {
         self.claudeEnabled = claudeEnabled
         self.codexEnabled = codexEnabled
         self.antigravityEnabled = antigravityEnabled
         self.displayStyle = displayStyle
         self.refreshInterval = refreshInterval
+        self.pinnedWindowIDs = pinnedWindowIDs
     }
 
     /// Returns `true` when at least one AI subscription provider is enabled.
