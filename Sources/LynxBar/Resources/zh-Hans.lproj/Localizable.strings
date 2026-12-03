@@ -22,7 +22,7 @@
 "Load (5m)" = "负载 (5 分)";
 "Load (15m)" = "负载 (15 分)";
 "Uptime" = "运行时间";
-"Cores" = "核心数";
+"Cores" = "核心负载";
 "Logical cores" = "逻辑核心";
 "%lld cores" = "%lld 个核心";
 "Top processes" = "进程排行";

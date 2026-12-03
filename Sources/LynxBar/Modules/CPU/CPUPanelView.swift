@@ -147,19 +147,23 @@ struct CPUPanelView: View {
                     }
                     if let thermalBadge = elevatedThermalBadge {
                         HStack(spacing: 4) {
-                            Image(systemName: "flame.fill")
-                                .font(Theme.Font.micro.weight(.semibold))
-                                .accessibilityHidden(true)
-                            Text(thermalBadge.text)
-                                .font(Theme.Font.micro.weight(.semibold))
-                                .lineLimit(1)
+                            HStack(spacing: 4) {
+                                Image(systemName: "flame.fill")
+                                    .font(Theme.Font.micro.weight(.semibold))
+                                    .accessibilityHidden(true)
+                                Text(thermalBadge.text)
+                                    .font(Theme.Font.micro.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(thermalBadge.color)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(thermalBadge.color.opacity(0.14))
+                            .clipShape(Capsule(style: .continuous))
+                            .help(NSLocalizedString("macOS may reduce performance to manage heat.", comment: ""))
+
+                            MetricHelpBadge(topic: .thermalState, tint: thermalBadge.color)
                         }
-                        .foregroundStyle(thermalBadge.color)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(thermalBadge.color.opacity(0.14))
-                        .clipShape(Capsule(style: .continuous))
-                        .help(NSLocalizedString("macOS may reduce performance to manage heat.", comment: ""))
                     }
                 }
 
@@ -170,17 +174,20 @@ struct CPUPanelView: View {
                         .font(Theme.Font.caption.weight(.semibold))
                         .foregroundStyle(Theme.ink)
                         .monospacedDigit()
-                    Text(
-                        String(
-                            format: NSLocalizedString("Load %.2f · Up %@", comment: ""),
-                            viewModel.snapshot.loadAverage.one,
-                            Formatters.duration(viewModel.snapshot.uptime)
+                    HStack(spacing: 3) {
+                        Text(
+                            String(
+                                format: NSLocalizedString("Load %.2f · Up %@", comment: ""),
+                                viewModel.snapshot.loadAverage.one,
+                                Formatters.duration(viewModel.snapshot.uptime)
+                            )
                         )
-                    )
-                    .font(Theme.Font.micro)
-                    .foregroundStyle(Theme.secondaryInk)
-                    .monospacedDigit()
-                    .lineLimit(1)
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        MetricHelpBadge(topic: .cpuLoadAverage, tint: Theme.cpu)
+                    }
                 }
                 .help(systemContextTooltip)
             }
@@ -317,14 +324,17 @@ struct CPUPanelView: View {
                     rowCount: liveGrouping == .apps ? liveApps.count : liveProcesses.count,
                     visibleRowCount: 4
                 )
-                LynxSegmentedPill(
-                    options: CPULiveGrouping.allCases,
-                    selection: liveGrouping,
-                    title: { $0.rawValue },
-                    minItemWidth: 38,
-                    itemHeight: 18,
-                    onSelect: { sessionState.cpuLiveGrouping = $0 }
-                )
+                HStack(spacing: 4) {
+                    LynxSegmentedPill(
+                        options: CPULiveGrouping.allCases,
+                        selection: liveGrouping,
+                        title: { $0.rawValue },
+                        minItemWidth: 38,
+                        itemHeight: 18,
+                        onSelect: { sessionState.cpuLiveGrouping = $0 }
+                    )
+                    MetricHelpBadge(topic: .processPIDs, tint: Theme.cpu)
+                }
             }
             .padding(.horizontal, 10)
             .frame(height: 24)
@@ -645,6 +655,7 @@ private struct LiveAppCPURow: View {
 }
 
 /// Apple Silicon P-Core / E-Core 分组瞬时核心分布视图。
+/// 12 核及以下且双集群头宽安全时采用单行并排（Plan A）消除右侧留白并压缩高度，其余场景自动切为多行折行网格。
 private struct ClusteredCoreDistribution: View {
     let usages: [Double]
     let coreKinds: [CPUCoreKind]
@@ -666,37 +677,150 @@ private struct ClusteredCoreDistribution: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            clusterRow(titleKey: "P-Cores", cores: performanceCores)
-            clusterRow(titleKey: "E-Cores", cores: efficiencyCores)
+        let pCores = performanceCores
+        let eCores = efficiencyCores
+        let layout = ClusteredCoreLayout.resolve(
+            performanceCount: pCores.count,
+            efficiencyCount: eCores.count
+        )
+
+        Group {
+            switch layout.arrangement {
+            case let .sideBySide(itemSpacing, dividerSlotWidth):
+                HStack(alignment: .top, spacing: 0) {
+                    sideBySideCluster(
+                        titleKey: "P-Cores",
+                        helpTopic: .cpuPerformanceCores,
+                        prefix: "P",
+                        cores: pCores,
+                        itemSpacing: itemSpacing
+                    )
+                    Rectangle()
+                        .fill(Theme.divider)
+                        .frame(width: 0.5)
+                        .padding(.vertical, 2)
+                        .frame(width: dividerSlotWidth)
+                        .accessibilityHidden(true)
+                    sideBySideCluster(
+                        titleKey: "E-Cores",
+                        helpTopic: .cpuEfficiencyCores,
+                        prefix: "E",
+                        cores: eCores,
+                        itemSpacing: itemSpacing
+                    )
+                    Spacer(minLength: 0)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            case let .stackedGrid(_, itemSpacing):
+                VStack(alignment: .leading, spacing: 6) {
+                    if !pCores.isEmpty {
+                        stackedCluster(
+                            titleKey: "P-Cores",
+                            helpTopic: .cpuPerformanceCores,
+                            prefix: "P",
+                            cores: pCores,
+                            columns: layout.performanceColumns,
+                            itemSpacing: itemSpacing
+                        )
+                    }
+                    if !eCores.isEmpty {
+                        stackedCluster(
+                            titleKey: "E-Cores",
+                            helpTopic: .cpuEfficiencyCores,
+                            prefix: "E",
+                            cores: eCores,
+                            columns: layout.efficiencyColumns,
+                            itemSpacing: itemSpacing
+                        )
+                    }
+                }
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Logical cores")
     }
 
-    /// 渲染单个核心集群（名称、集群均值 % 与横向 28pt 核心圆环）。
-    private func clusterRow(titleKey: String, cores: [(index: Int, usage: Double)]) -> some View {
+    /// 渲染并排模式下的单个集群（标题、`?` 解释与集群均值 + 单行 28pt 核心圆环）。
+    private func sideBySideCluster(
+        titleKey: String,
+        helpTopic: MetricHelpTopic,
+        prefix: String,
+        cores: [(index: Int, usage: Double)],
+        itemSpacing: CGFloat
+    ) -> some View {
+        let clusterSpan = max(
+            CoreGaugeLayout.rowWidth(itemCount: cores.count, spacing: itemSpacing),
+            CoreGaugeLayout.minimumClusterHeaderWidth
+        )
+        return VStack(alignment: .leading, spacing: 3) {
+            clusterHeader(titleKey: titleKey, helpTopic: helpTopic, cores: cores)
+            HStack(alignment: .bottom, spacing: itemSpacing) {
+                ForEach(Array(cores.enumerated()), id: \.element.index) { offset, item in
+                    CoreUtilizationGauge(
+                        coreIndex: item.index,
+                        usage: item.usage,
+                        displayLabel: "\(prefix)\(offset + 1)"
+                    )
+                }
+            }
+        }
+        .frame(minWidth: clusterSpan, alignment: .leading)
+    }
+
+    /// 渲染多行折行网格模式下的单个集群（每行最多 12 核，避免隐藏横向滚动裁切）。
+    private func stackedCluster(
+        titleKey: String,
+        helpTopic: MetricHelpTopic,
+        prefix: String,
+        cores: [(index: Int, usage: Double)],
+        columns: Int,
+        itemSpacing: CGFloat
+    ) -> some View {
+        let gridColumns = Array(
+            repeating: GridItem(
+                .fixed(CoreGaugeLayout.itemWidth),
+                spacing: itemSpacing,
+                alignment: .bottom
+            ),
+            count: max(1, columns)
+        )
+        return VStack(alignment: .leading, spacing: 3) {
+            clusterHeader(titleKey: titleKey, helpTopic: helpTopic, cores: cores)
+            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 5) {
+                ForEach(Array(cores.enumerated()), id: \.element.index) { offset, item in
+                    CoreUtilizationGauge(
+                        coreIndex: item.index,
+                        usage: item.usage,
+                        displayLabel: "\(prefix)\(offset + 1)"
+                    )
+                }
+            }
+        }
+    }
+
+    /// 渲染核心集群标题行（集群名 + `?` 解释徽标 + 集群平均负载 %）。
+    private func clusterHeader(
+        titleKey: String,
+        helpTopic: MetricHelpTopic,
+        cores: [(index: Int, usage: Double)]
+    ) -> some View {
         let average = cores.isEmpty
             ? 0
             : cores.reduce(0) { $0 + CoreUtilizationBand.normalized($1.usage) } / Double(cores.count)
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
+        return HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Text(LocalizedStringKey(titleKey))
                     .font(Theme.Font.micro.weight(.semibold))
                     .foregroundStyle(Theme.secondaryInk)
-                Text(Formatters.percent(average))
-                    .font(Theme.Font.microMono)
-                    .foregroundStyle(Theme.mutedInk)
-                    .monospacedDigit()
+                    .lineLimit(1)
+                MetricHelpBadge(topic: helpTopic, tint: Theme.cpu)
             }
-            ScrollView(.horizontal) {
-                HStack(alignment: .bottom, spacing: CoreGaugeLayout.itemSpacing) {
-                    ForEach(cores, id: \.index) { item in
-                        CoreUtilizationGauge(coreIndex: item.index, usage: item.usage)
-                    }
-                }
-            }
-            .scrollIndicators(.hidden)
+            Text(Formatters.percent(average))
+                .font(Theme.Font.microMono)
+                .foregroundStyle(Theme.mutedInk)
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 }
@@ -796,6 +920,11 @@ enum CoreUtilizationBand: Equatable {
 enum CoreGaugeLayout {
     static let itemWidth: CGFloat = 28
     static let itemSpacing: CGFloat = 4
+    static let compactSideBySideSpacing: CGFloat = 3
+    static let minimumDividerSlotWidth: CGFloat = 12
+    static let maximumDividerSlotWidth: CGFloat = 24
+    static let minimumClusterHeaderWidth: CGFloat = 108
+    static let maxGridColumns = 12
     static let gaugeDiameter: CGFloat = 28
     static let ringLineWidth: CGFloat = 3
     static let baselineContentWidth: CGFloat = 384
@@ -805,10 +934,107 @@ enum CoreGaugeLayout {
     /// 见 `CPUCoreGaugeTests` 里的宽度实测。
     static var ringInnerDiameter: CGFloat { gaugeDiameter - 2 * ringLineWidth }
 
-    static func rowWidth(itemCount: Int) -> CGFloat {
+    /// 计算单行 `itemCount` 个核心圆环在给定间距下的总宽度（单位 pt）。
+    static func rowWidth(itemCount: Int, spacing: CGFloat = itemSpacing) -> CGFloat {
         guard itemCount > 0 else { return 0 }
         return CGFloat(itemCount) * itemWidth
-            + CGFloat(itemCount - 1) * itemSpacing
+            + CGFloat(itemCount - 1) * spacing
+    }
+}
+
+/// 异构 P-Core / E-Core 集群的布局模式：单行并排（12 核及以下且安全容纳头宽）或纵向堆叠多行网格。
+enum CoreClusterArrangement: Equatable, Sendable {
+    case sideBySide(itemSpacing: CGFloat, dividerSlotWidth: CGFloat)
+    case stackedGrid(columns: Int, itemSpacing: CGFloat)
+}
+
+/// 根据 P/E 核数量与卡片可用宽度计算确定的 Plan A 布局决策（纯值类型，便于离线单元测试）。
+struct ClusteredCoreLayout: Equatable, Sendable {
+    let arrangement: CoreClusterArrangement
+    let performanceColumns: Int
+    let efficiencyColumns: Int
+
+    /// 解析 P/E 核集群的最优布局：双非空且总核数 `<= 12` 时依次尝试 `4pt` / `3pt` 间距并排，否则降级为每行最多 12 列的堆叠网格。
+    static func resolve(
+        performanceCount: Int,
+        efficiencyCount: Int,
+        availableWidth: CGFloat = CoreGaugeLayout.baselineContentWidth
+    ) -> ClusteredCoreLayout {
+        let pCount = max(0, performanceCount)
+        let eCount = max(0, efficiencyCount)
+        let performanceColumns = min(max(pCount, 1), CoreGaugeLayout.maxGridColumns)
+        let efficiencyColumns = min(max(eCount, 1), CoreGaugeLayout.maxGridColumns)
+
+        if pCount > 0, eCount > 0, pCount + eCount <= CoreGaugeLayout.maxGridColumns {
+            for spacing in [CoreGaugeLayout.itemSpacing, CoreGaugeLayout.compactSideBySideSpacing] {
+                let pSpan = max(
+                    CoreGaugeLayout.rowWidth(itemCount: pCount, spacing: spacing),
+                    CoreGaugeLayout.minimumClusterHeaderWidth
+                )
+                let eSpan = max(
+                    CoreGaugeLayout.rowWidth(itemCount: eCount, spacing: spacing),
+                    CoreGaugeLayout.minimumClusterHeaderWidth
+                )
+                if pSpan + CoreGaugeLayout.minimumDividerSlotWidth + eSpan <= availableWidth {
+                    let dividerSlotWidth = min(
+                        CoreGaugeLayout.maximumDividerSlotWidth,
+                        availableWidth - pSpan - eSpan
+                    )
+                    return ClusteredCoreLayout(
+                        arrangement: .sideBySide(
+                            itemSpacing: spacing,
+                            dividerSlotWidth: dividerSlotWidth
+                        ),
+                        performanceColumns: pCount,
+                        efficiencyColumns: eCount
+                    )
+                }
+            }
+
+            return ClusteredCoreLayout(
+                arrangement: .stackedGrid(
+                    columns: CoreGaugeLayout.maxGridColumns,
+                    itemSpacing: CoreGaugeLayout.itemSpacing
+                ),
+                performanceColumns: performanceColumns,
+                efficiencyColumns: efficiencyColumns
+            )
+        }
+
+        return ClusteredCoreLayout(
+            arrangement: .stackedGrid(
+                columns: min(max(pCount, eCount, 1), CoreGaugeLayout.maxGridColumns),
+                itemSpacing: CoreGaugeLayout.itemSpacing
+            ),
+            performanceColumns: performanceColumns,
+            efficiencyColumns: efficiencyColumns
+        )
+    }
+
+    /// 返回当前布局实际占用的最大行宽，用于单测锁住 420pt 面板基线内永不溢出。
+    func totalWidth(performanceCount: Int, efficiencyCount: Int) -> CGFloat {
+        let pCount = max(0, performanceCount)
+        let eCount = max(0, efficiencyCount)
+        switch arrangement {
+        case let .sideBySide(itemSpacing, dividerSlotWidth):
+            let pSpan = max(
+                CoreGaugeLayout.rowWidth(itemCount: pCount, spacing: itemSpacing),
+                CoreGaugeLayout.minimumClusterHeaderWidth
+            )
+            let eSpan = max(
+                CoreGaugeLayout.rowWidth(itemCount: eCount, spacing: itemSpacing),
+                CoreGaugeLayout.minimumClusterHeaderWidth
+            )
+            return pSpan + dividerSlotWidth + eSpan
+        case let .stackedGrid(_, itemSpacing):
+            let pWidth = pCount > 0
+                ? CoreGaugeLayout.rowWidth(itemCount: performanceColumns, spacing: itemSpacing)
+                : 0
+            let eWidth = eCount > 0
+                ? CoreGaugeLayout.rowWidth(itemCount: efficiencyColumns, spacing: itemSpacing)
+                : 0
+            return max(pWidth, eWidth)
+        }
     }
 }
 
@@ -845,19 +1071,25 @@ private struct CompactCoreGaugeStyle: GaugeStyle {
     }
 }
 
+/// 单个逻辑核心利用率环形仪表，支持可选集群相对标签（如 `P1` / `E1`）并在 tooltip 与 VoiceOver 中保留真实系统核心编号。
 struct CoreUtilizationGauge: View {
     let coreIndex: Int
     let usage: Double
+    var displayLabel: String? = nil
 
     var normalizedUsage: Double {
         CoreUtilizationBand.normalized(usage)
     }
 
     var accessibilityLabelText: String {
-        String(
+        let coreText = String(
             format: NSLocalizedString("Core %lld", comment: ""),
             Int64(coreIndex + 1)
         )
+        if let displayLabel, !displayLabel.isEmpty {
+            return "\(displayLabel) · \(coreText)"
+        }
+        return coreText
     }
 
     var accessibilityValueText: String {
@@ -883,9 +1115,11 @@ struct CoreUtilizationGauge: View {
                 height: CoreGaugeLayout.gaugeDiameter
             )
 
-            Text("\(coreIndex + 1)")
+            Text(displayLabel ?? "\(coreIndex + 1)")
                 .font(Theme.Font.micro)
                 .foregroundStyle(Theme.mutedInk)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
         .frame(width: CoreGaugeLayout.itemWidth)
         // 环内放不下读数，精确数值改由悬停 tooltip 补齐，鼠标用户不必只靠色阶估读。
@@ -896,18 +1130,28 @@ struct CoreUtilizationGauge: View {
     }
 }
 
+/// 统一核心网格回退视图（Intel / 拓扑未通过交叉验证时使用），每行最多 12 核自动折行，避免隐藏横向滚动。
 private struct CoreDistribution: View {
     let usages: [Double]
 
+    private var columnCount: Int {
+        min(max(usages.count, 1), CoreGaugeLayout.maxGridColumns)
+    }
+
     var body: some View {
-        ScrollView(.horizontal) {
-            HStack(alignment: .bottom, spacing: CoreGaugeLayout.itemSpacing) {
-                ForEach(Array(usages.enumerated()), id: \.offset) { index, usage in
-                    CoreUtilizationGauge(coreIndex: index, usage: usage)
-                }
+        let gridColumns = Array(
+            repeating: GridItem(
+                .fixed(CoreGaugeLayout.itemWidth),
+                spacing: CoreGaugeLayout.itemSpacing,
+                alignment: .bottom
+            ),
+            count: columnCount
+        )
+        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 5) {
+            ForEach(Array(usages.enumerated()), id: \.offset) { index, usage in
+                CoreUtilizationGauge(coreIndex: index, usage: usage)
             }
         }
-        .scrollIndicators(.hidden)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Logical cores")
     }

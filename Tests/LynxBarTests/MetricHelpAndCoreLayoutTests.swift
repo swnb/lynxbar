@@ -93,6 +93,100 @@ final class MetricHelpAndCoreLayoutTests: XCTestCase {
         XCTAssertEqual(host.bounds.height, 20)
     }
 
+    /// Verifies Chinese localization uses "核心负载" (core load) instead of the ambiguous "核心数" (core count).
+    func testChineseCoresSectionTitleReflectsCoreLoad() throws {
+        let zhURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/LynxBar/Resources/zh-Hans.lproj/Localizable.strings")
+        let zhDict = try loadStringsDictionary(from: zhURL)
+        XCTAssertEqual(zhDict["Cores"], "核心负载")
+    }
+
+    /// Verifies Plan A `ClusteredCoreLayout.resolve` across Apple Silicon topologies (side-by-side <=12 cores,
+    /// compact 3pt side-by-side for 6+6 / 8+4, header safety fallback for 10+2, and stacked grids for >12 or single-cluster).
+    func testClusteredCoreLayoutResolvesSideBySideAndStackedTopologiesWithinBaselineWidth() {
+        // 4P + 4E: fits side-by-side at default 4pt spacing with max 24pt divider slot
+        let layout4x4 = ClusteredCoreLayout.resolve(performanceCount: 4, efficiencyCount: 4)
+        XCTAssertEqual(layout4x4.arrangement, .sideBySide(itemSpacing: 4, dividerSlotWidth: 24))
+        XCTAssertEqual(layout4x4.performanceColumns, 4)
+        XCTAssertEqual(layout4x4.efficiencyColumns, 4)
+        XCTAssertLessThanOrEqual(layout4x4.totalWidth(performanceCount: 4, efficiencyCount: 4), CoreGaugeLayout.baselineContentWidth)
+
+        // 6P + 4E: fits side-by-side at default 4pt spacing
+        let layout6x4 = ClusteredCoreLayout.resolve(performanceCount: 6, efficiencyCount: 4)
+        XCTAssertEqual(layout6x4.arrangement, .sideBySide(itemSpacing: 4, dividerSlotWidth: 24))
+        XCTAssertLessThanOrEqual(layout6x4.totalWidth(performanceCount: 6, efficiencyCount: 4), CoreGaugeLayout.baselineContentWidth)
+
+        // 5P + 6E: fits side-by-side at default 4pt spacing
+        let layout5x6 = ClusteredCoreLayout.resolve(performanceCount: 5, efficiencyCount: 6)
+        XCTAssertEqual(layout5x6.arrangement, .sideBySide(itemSpacing: 4, dividerSlotWidth: 24))
+        XCTAssertLessThanOrEqual(layout5x6.totalWidth(performanceCount: 5, efficiencyCount: 6), CoreGaugeLayout.baselineContentWidth)
+
+        // 6P + 6E: tightens to 3pt spacing with 18pt divider slot, exact 384pt flush fit
+        let layout6x6 = ClusteredCoreLayout.resolve(performanceCount: 6, efficiencyCount: 6)
+        XCTAssertEqual(layout6x6.arrangement, .sideBySide(itemSpacing: 3, dividerSlotWidth: 18))
+        XCTAssertEqual(layout6x6.totalWidth(performanceCount: 6, efficiencyCount: 6), 384)
+
+        // 8P + 4E: tightens to 3pt spacing with 18pt divider slot, exact 384pt flush fit
+        let layout8x4 = ClusteredCoreLayout.resolve(performanceCount: 8, efficiencyCount: 4)
+        XCTAssertEqual(layout8x4.arrangement, .sideBySide(itemSpacing: 3, dividerSlotWidth: 18))
+        XCTAssertEqual(layout8x4.totalWidth(performanceCount: 8, efficiencyCount: 4), 384)
+
+        // 10P + 2E: E-core header minimum width (108pt) makes side-by-side exceed 384pt -> falls back safely to stacked grid
+        let layout10x2 = ClusteredCoreLayout.resolve(performanceCount: 10, efficiencyCount: 2)
+        XCTAssertEqual(layout10x2.arrangement, .stackedGrid(columns: 12, itemSpacing: 4))
+        XCTAssertEqual(layout10x2.performanceColumns, 10)
+        XCTAssertEqual(layout10x2.efficiencyColumns, 2)
+        XCTAssertLessThanOrEqual(layout10x2.totalWidth(performanceCount: 10, efficiencyCount: 2), CoreGaugeLayout.baselineContentWidth)
+
+        // >12 core configurations: stacked grids capped at 12 columns per row
+        let stackedCases: [(p: Int, e: Int, expectedCols: Int, expectedPCols: Int, expectedECols: Int)] = [
+            (10, 4, 10, 10, 4),
+            (12, 4, 12, 12, 4),
+            (16, 8, 12, 12, 8),
+            (24, 8, 12, 12, 8),
+            (0, 8, 8, 1, 8),
+            (8, 0, 8, 8, 1),
+            (0, 0, 1, 1, 1),
+        ]
+        for testCase in stackedCases {
+            let resolved = ClusteredCoreLayout.resolve(
+                performanceCount: testCase.p,
+                efficiencyCount: testCase.e
+            )
+            XCTAssertEqual(
+                resolved.arrangement,
+                .stackedGrid(columns: testCase.expectedCols, itemSpacing: 4),
+                "Unexpected arrangement for \(testCase.p)P+\(testCase.e)E"
+            )
+            XCTAssertEqual(resolved.performanceColumns, testCase.expectedPCols)
+            XCTAssertEqual(resolved.efficiencyColumns, testCase.expectedECols)
+            XCTAssertLessThanOrEqual(
+                resolved.totalWidth(performanceCount: testCase.p, efficiencyCount: testCase.e),
+                CoreGaugeLayout.baselineContentWidth,
+                "Width exceeded 384pt for \(testCase.p)P+\(testCase.e)E"
+            )
+        }
+    }
+
+    /// Verifies cluster-labeled `CoreUtilizationGauge` retains both cluster identity (`P1`) and logical core index (`7`)
+    /// in accessibility labels and hover tooltips.
+    func testClusterLabeledCoreGaugePreservesLogicalCoreIdentityInAccessibilityAndTooltip() {
+        let gauge = CoreUtilizationGauge(coreIndex: 6, usage: 0.704, displayLabel: "P1")
+
+        XCTAssertTrue(gauge.accessibilityLabelText.hasPrefix("P1 · "))
+        XCTAssertTrue(gauge.accessibilityLabelText.hasSuffix("7"))
+        XCTAssertEqual(gauge.accessibilityValueText, "70.4%")
+        XCTAssertEqual(gauge.tooltipText, "\(gauge.accessibilityLabelText) · 70.4%")
+
+        let host = NSHostingView(rootView: gauge)
+        host.frame = NSRect(x: 0, y: 0, width: CoreGaugeLayout.itemWidth, height: 44)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.bounds.width, CoreGaugeLayout.itemWidth)
+    }
+
     /// Loads a `.strings` plist file into a `[String: String]` dictionary for deterministic localization checks.
     private func loadStringsDictionary(from url: URL) throws -> [String: String] {
         let data = try Data(contentsOf: url)
