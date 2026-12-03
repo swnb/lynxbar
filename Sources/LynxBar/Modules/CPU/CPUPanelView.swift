@@ -701,12 +701,14 @@ private struct ClusteredCoreDistribution: View {
     }
 }
 
+/// Shared compact metric summary column with icon, label, optional `?` help badge, primary value, and secondary detail line.
 struct ContextColumn: View {
     let systemName: String
     let label: String
     let value: String
     let detail: String?
     var color: Color = Theme.secondaryInk
+    var helpTopic: MetricHelpTopic? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 7) {
@@ -717,9 +719,15 @@ struct ContextColumn: View {
                 .padding(.top, 1)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                Text(LocalizedStringKey(label))
-                    .font(Theme.Font.micro)
-                    .foregroundStyle(Theme.secondaryInk)
+                HStack(spacing: 3) {
+                    Text(LocalizedStringKey(label))
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
+                    if let helpTopic {
+                        MetricHelpBadge(topic: helpTopic, tint: color)
+                    }
+                }
                 Text(value)
                     .font(Theme.Font.bodyRounded.weight(.semibold))
                     .monospacedDigit()
@@ -732,7 +740,7 @@ struct ContextColumn: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: helpTopic == nil ? .combine : .contain)
     }
 }
 

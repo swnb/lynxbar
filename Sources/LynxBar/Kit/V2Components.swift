@@ -306,6 +306,7 @@ struct IconSectionHeader<Trailing: View>: View {
     let title: String
     let tint: Color
     let accessibilityLabel: String
+    let helpTopic: MetricHelpTopic?
     let trailing: Trailing
 
     init(
@@ -313,12 +314,14 @@ struct IconSectionHeader<Trailing: View>: View {
         title: String,
         tint: Color,
         accessibilityLabel: String? = nil,
+        helpTopic: MetricHelpTopic? = nil,
         @ViewBuilder trailing: () -> Trailing
     ) {
         self.systemName = systemName
         self.title = title
         self.tint = tint
         self.accessibilityLabel = accessibilityLabel ?? title
+        self.helpTopic = helpTopic
         self.trailing = trailing()
     }
 
@@ -329,10 +332,15 @@ struct IconSectionHeader<Trailing: View>: View {
                 .foregroundStyle(tint)
                 .frame(width: 14)
                 .accessibilityHidden(true)
-            Text(LocalizedStringKey(title))
-                .font(Theme.Font.callout.weight(.semibold))
-                .lineLimit(1)
-                .accessibilityLabel(Text(LocalizedStringKey(accessibilityLabel)))
+            HStack(spacing: 3) {
+                Text(LocalizedStringKey(title))
+                    .font(Theme.Font.callout.weight(.semibold))
+                    .lineLimit(1)
+                    .accessibilityLabel(Text(LocalizedStringKey(accessibilityLabel)))
+                if let helpTopic {
+                    MetricHelpBadge(topic: helpTopic, tint: tint)
+                }
+            }
             Spacer(minLength: 6)
             trailing
         }
@@ -345,13 +353,15 @@ extension IconSectionHeader where Trailing == EmptyView {
         systemName: String,
         title: String,
         tint: Color,
-        accessibilityLabel: String? = nil
+        accessibilityLabel: String? = nil,
+        helpTopic: MetricHelpTopic? = nil
     ) {
         self.init(
             systemName: systemName,
             title: title,
             tint: tint,
-            accessibilityLabel: accessibilityLabel
+            accessibilityLabel: accessibilityLabel,
+            helpTopic: helpTopic
         ) {
             EmptyView()
         }
@@ -517,6 +527,7 @@ struct CopyableValueRow: View {
     let value: String?
     var detail: String?
     var minHeight: CGFloat = 31
+    var helpTopic: MetricHelpTopic? = nil
     @State private var copied = false
     @FocusState private var isFocused: Bool
     @State private var isHovered = false
@@ -524,9 +535,16 @@ struct CopyableValueRow: View {
     var body: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(LocalizedStringKey(label))
-                    .font(Theme.Font.subheadline)
-                    .foregroundStyle(Theme.mutedInk)
+                HStack(spacing: 3) {
+                    Text(LocalizedStringKey(label))
+                        .font(Theme.Font.subheadline)
+                        .foregroundStyle(Theme.mutedInk)
+                        .lineLimit(1)
+                    if let helpTopic {
+                        MetricHelpBadge(topic: helpTopic)
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
                 if let detail {
                     Text(LocalizedStringKey(detail))
                         .font(Theme.Font.micro)
@@ -538,6 +556,7 @@ struct CopyableValueRow: View {
                 .font(Theme.Font.calloutMono)
                 .foregroundStyle(value == nil ? Theme.mutedInk : Theme.ink)
                 .lineLimit(1)
+                .truncationMode(.middle)
             if let value {
                 Button {
                     guard ClipboardAction.copyToPasteboard(value) else { return }

@@ -1118,3 +1118,128 @@
 "Only %@ remaining on an active AI quota window." = "活跃 AI 配额窗口仅剩 %@。";
 "AI sign-in needs attention" = "AI 登录态需要刷新";
 "Refresh your local AI CLI credentials to resume quota checks." = "请刷新本机 AI CLI 凭据以恢复配额查询。";
+
+/* Metric Help Popovers */
+"What it is" = "含义";
+"Why it matters" = "有什么用";
+"About %@" = "关于 %@";
+
+"metricHelp.cpuLoadAverage.title" = "系统负载均值（Load）";
+"metricHelp.cpuLoadAverage.what" = "系统在最近 1、5、15 分钟内平均等待 CPU 或不可中断 I/O 的任务数（源自 getloadavg），并非 CPU 百分比。";
+"metricHelp.cpuLoadAverage.why" = "若持续明显高于逻辑核心数，说明任务出现排队等待，即使瞬时 CPU 占比波动也可能感到卡顿。";
+
+"metricHelp.cpuPerformanceCores.title" = "性能核（P-Cores）";
+"metricHelp.cpuPerformanceCores.what" = "Apple Silicon 中负责高算力、低延迟与前台爆发任务的高性能 CPU 核心。";
+"metricHelp.cpuPerformanceCores.why" = "性能核持续高负载通常意味着正在进行编译、渲染、视频导出或重度交互任务。";
+
+"metricHelp.cpuEfficiencyCores.title" = "能效核（E-Cores）";
+"metricHelp.cpuEfficiencyCores.what" = "Apple Silicon 中主打低功耗的 CPU 核心，专门处理后台服务、索引与轻量任务。";
+"metricHelp.cpuEfficiencyCores.why" = "能效核忙碌多来自 Spotlight 索引、同步或备份等后台任务，对续航的影响小于性能核满载。";
+
+"metricHelp.processPIDs.title" = "应用聚合与进程 PID";
+"metricHelp.processPIDs.what" = "“应用”将同一软件的主程序与后台子进程合并统计；“PID”按操作系统进程编号逐条列出单个进程。";
+"metricHelp.processPIDs.why" = "看整体开销优先用“应用”，需要精准定位或单独处理某个异常 Helper 子进程时再切到“PID”。";
+
+"metricHelp.thermalState.title" = "系统热状态";
+"metricHelp.thermalState.what" = "由 macOS 公开接口（ProcessInfo.thermalState）报告的整机热状态等级（正常、偏暖、过热、严重过热）。";
+"metricHelp.thermalState.why" = "进入偏暖及以上等级时，系统可能提高风扇转速或主动降低 CPU/GPU 频率以控制发热。";
+
+"metricHelp.memoryPressure.title" = "内存压力";
+"metricHelp.memoryPressure.what" = "macOS 内核实时发布的压力信号（正常、警告、严重），反映系统当前调度内存的紧张程度。";
+"metricHelp.memoryPressure.why" = "比单纯看内存占用百分比更准确：只要压力正常，高占用并不代表卡顿；出现警告或严重时才需要关注。";
+
+"metricHelp.memorySwap.title" = "交换内存（Swap）";
+"metricHelp.memorySwap.what" = "物理内存吃紧时，macOS 临时借用固态硬盘空间存放非活跃内存页的容量（源自 vm.swapusage）。";
+"metricHelp.memorySwap.why" = "少量 Swap 属正常现象，但若持续飙升或达数 GB，会导致应用切换变慢并增加 SSD 写入磨损。";
+
+"metricHelp.memoryCompressed.title" = "压缩内存";
+"metricHelp.memoryCompressed.what" = "macOS 将近期不活跃的内存页在物理内存中实时压缩后占用的空间，用于延缓写入磁盘 Swap。";
+"metricHelp.memoryCompressed.why" = "适度压缩有助于保持流畅；若压缩内存很高且伴随 Swap 增长，说明物理内存已经偏紧。";
+
+"metricHelp.memoryApp.title" = "应用内存";
+"metricHelp.memoryApp.what" = "当前运行中的各类应用程序与进程主动占用的物理内存（源自 host_statistics64）。";
+"metricHelp.memoryApp.why" = "通常是内存消耗的主要来源，关闭闲置标签页或重度应用可以最直接地释放这部分空间。";
+
+"metricHelp.memoryWired.title" = "联动内存（Wired）";
+"metricHelp.memoryWired.what" = "被 macOS 内核与驱动锁定、不可被压缩也不能换出到磁盘的物理内存。";
+"metricHelp.memoryWired.why" = "这部分内存无法被系统按需回收，若长期异常偏高，会直接挤压普通应用的可用余量。";
+
+"metricHelp.memoryCached.title" = "已缓存文件";
+"metricHelp.memoryCached.what" = "系统利用空闲内存暂存的近期读取文件，以便再次访问时无需重新读盘。";
+"metricHelp.memoryCached.why" = "当应用需要内存时系统会立即回收这部分缓存，因此缓存偏高属于充分利用硬件，并非内存不足。";
+
+"metricHelp.diskPurgeable.title" = "可清除空间（APFS）";
+"metricHelp.diskPurgeable.what" = "macOS 在磁盘空间不足时可自动清理的本地缓存、时间机器快照与云端占位文件。";
+"metricHelp.diskPurgeable.why" = "解释了为何访达显示的可用空间常大于严格剩余空间；LynxBar 以严格剩余空间为准以避免误判。";
+
+"metricHelp.diskIOPS.title" = "每秒读写次数（IOPS）";
+"metricHelp.diskIOPS.what" = "所有物理块设备每秒完成的独立读取或写入操作次数。";
+"metricHelp.diskIOPS.why" = "大量零碎小文件读写会让 IOPS 飙高并拖慢响应，即使面板上的 MB/s 吞吐速率看起来并不大。";
+
+"metricHelp.diskPhysicalDisks.title" = "物理磁盘";
+"metricHelp.diskPhysicalDisks.what" = "真实的硬件存储驱动器（内置 SSD 与外接硬盘），已排除虚拟镜像（.dmg）和内存盘。";
+"metricHelp.diskPhysicalDisks.why" = "多个 APFS 逻辑卷共享同一块物理硬盘，按物理盘统计可避免吞吐重复计数并定位具体哪块盘繁忙。";
+
+"metricHelp.diskStorageThresholds.title" = "磁盘空间健康阈值";
+"metricHelp.diskStorageThresholds.what" = "根卷（/）剩余空间低于 15% 或 30 GB 时进入“需关注”，低于 5% 或 10 GB 时进入“严重不足”。";
+"metricHelp.diskStorageThresholds.why" = "macOS 需要保留足够剩余空间以维持 Swap 交换文件、系统更新和 SSD 写入性能正常。";
+
+"metricHelp.diskCapacityVsIO.title" = "容量趋势与磁盘读写区别";
+"metricHelp.diskCapacityVsIO.what" = "按低频周期记录根卷（/）已用空间占比在数小时至数天内的变化，并非实时读写速度。";
+"metricHelp.diskCapacityVsIO.why" = "适合发现日志、缓存或构建产物导致的容量持续上涨；排查实时读写速率请切换到“读写活动”。";
+
+"metricHelp.networkThroughput.title" = "网络吞吐量";
+"metricHelp.networkThroughput.what" = "系统默认路由对应的主物理网卡当前的实时下载与上传速率。";
+"metricHelp.networkThroughput.why" = "反映此刻真实传输的数据流量，而非宽带签约带宽上限或网络延迟。";
+
+"metricHelp.networkExternalTraffic.title" = "进程外部网络流量";
+"metricHelp.networkExternalTraffic.what" = "通过 nettop 按需采集的各进程外部网卡流量（已排除本机回环流量）。";
+"metricHelp.networkExternalTraffic.why" = "当存在多网卡或隧道时，合计值可能与主网卡略有差异，但能快速找出正在占用带宽的具体进程。";
+
+"metricHelp.networkVPN.title" = "活跃 VPN 隧道";
+"metricHelp.networkVPN.what" = "当前正在此 Mac 上运行、用于加密转发流量的虚拟隧道接口（如 utun）。";
+"metricHelp.networkVPN.why" = "VPN 隧道的流量统计口径可能与物理主网卡不同，同时也会改变对外可见的公网 IP。";
+
+"metricHelp.networkPublicIP.title" = "公网 IP 地址";
+"metricHelp.networkPublicIP.what" = "外部网站与远程服务器看到的本机出口地址（默认关闭，仅在手动开启后通过 HTTPS 查询）。";
+"metricHelp.networkPublicIP.why" = "便于确认 VPN 是否生效、配置防火墙白名单或排查运营商线路变化；无需时可在设置中关闭。";
+
+"metricHelp.networkPrivateIP.title" = "内网 IP 地址";
+"metricHelp.networkPrivateIP.what" = "路由器或局域网分配给当前主网卡的本地 IPv4 地址。";
+"metricHelp.networkPrivateIP.why" = "用于同一局域网内访问本地开发服务、SSH 或文件共享，不能从公网直接访问。";
+
+"metricHelp.networkIPv6.title" = "IPv6 地址";
+"metricHelp.networkIPv6.what" = "分配给主网络接口的新一代 128 位网络协议地址。";
+"metricHelp.networkIPv6.why" = "在排查双栈网络连通性、DNS 解析或运营商 IPv6 路由问题时很有参考价值。";
+
+"metricHelp.networkMAC.title" = "MAC 地址";
+"metricHelp.networkMAC.what" = "网络适配器的链路层硬件标识（若开启私有 Wi-Fi 地址，则为当前网络专用标识）。";
+"metricHelp.networkMAC.why" = "常用于路由器固定 IP 绑定、局域网设备白名单或区分物理网卡。";
+
+"metricHelp.gpuRenderer.title" = "渲染器（Renderer）";
+"metricHelp.gpuRenderer.what" = "由 IOAccelerator 报告的 GPU 着色与像素渲染管线阶段占用率。";
+"metricHelp.gpuRenderer.why" = "运行 3D 游戏、视频特效、Metal 计算或本地 AI 推理时，渲染器负载会明显升高。";
+
+"metricHelp.gpuTiler.title" = "分块器（Tiler）";
+"metricHelp.gpuTiler.what" = "Apple Silicon GPU 中将几何顶点切分并排序到屏幕图块的几何预处理阶段占用率。";
+"metricHelp.gpuTiler.why" = "复杂 3D 几何体或高频界面合成会推高分块器负载，常与渲染器瓶颈互相印证。";
+
+"metricHelp.gpuMemoryWorkingSet.title" = "GPU 显存与推荐工作集";
+"metricHelp.gpuMemoryWorkingSet.what" = "GPU 当前实际在用显存与 Metal 建议的设备最大工作集上限之间的对比。";
+"metricHelp.gpuMemoryWorkingSet.why" = "Apple Silicon 与 CPU 共享统一内存；接近工作集上限时容易引发内存换页或图形卡顿。";
+
+"metricHelp.batteryHealthAndCycles.title" = "电池健康度与循环次数";
+"metricHelp.batteryHealthAndCycles.what" = "当前满电容量相对出厂设计容量的比例，以及累计完成 100% 放电当量的充电循环次数。";
+"metricHelp.batteryHealthAndCycles.why" = "锂电池会随循环自然衰减；最大容量低于 80% 或出现维修提示时，续航会明显缩短。";
+
+"metricHelp.batteryLowPowerMode.title" = "低电量模式";
+"metricHelp.batteryLowPowerMode.what" = "macOS 节能模式，通过降低处理器峰值频率、屏幕亮度与后台活动来减少耗电。";
+"metricHelp.batteryLowPowerMode.why" = "外出使用可显著延长续航，但开启期间编译、导出等重计算任务会变慢。";
+
+"metricHelp.batteryPowerAndSystemLoad.title" = "充放电功率与整机功耗";
+"metricHelp.batteryPowerAndSystemLoad.what" = "流入（+）或流出（−）电池的实时功率，以及源自 AppleSmartBattery 的整机功耗瓦数。";
+"metricHelp.batteryPowerAndSystemLoad.why" = "可直观判断当前充放电快慢，以及外接电源适配器瓦数是否足以支撑高负载运行。";
+
+"metricHelp.aiQuotaPace.title" = "配额消耗节奏估算";
+"metricHelp.aiQuotaPace.what" = "基于纯内存观测（满 2 分钟且变化 ≥ 1%）推算的每小时配额消耗速率与预计耗尽时间。";
+"metricHelp.aiQuotaPace.why" = "可在配额于重置前耗尽时提前预警；进入新周期后会自动重置基线，不代表官方预测。";

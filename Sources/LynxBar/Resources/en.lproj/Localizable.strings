@@ -1118,3 +1118,128 @@
 "Only %@ remaining on an active AI quota window." = "Only %@ remaining on an active AI quota window.";
 "AI sign-in needs attention" = "AI sign-in needs attention";
 "Refresh your local AI CLI credentials to resume quota checks." = "Refresh your local AI CLI credentials to resume quota checks.";
+
+/* Metric Help Popovers */
+"What it is" = "What it is";
+"Why it matters" = "Why it matters";
+"About %@" = "About %@";
+
+"metricHelp.cpuLoadAverage.title" = "Load average";
+"metricHelp.cpuLoadAverage.what" = "Average number of runnable or uninterruptible tasks over 1, 5, and 15 minutes (from getloadavg), not a CPU percentage.";
+"metricHelp.cpuLoadAverage.why" = "Sustained values well above your logical core count indicate CPU or I/O queueing even between usage spikes.";
+
+"metricHelp.cpuPerformanceCores.title" = "Performance cores (P-Cores)";
+"metricHelp.cpuPerformanceCores.what" = "High-speed Apple Silicon CPU cores built for demanding foreground and burst workloads.";
+"metricHelp.cpuPerformanceCores.why" = "Sustained high usage across P-Cores shows heavy compute work like builds, video exports, or active apps.";
+
+"metricHelp.cpuEfficiencyCores.title" = "Efficiency cores (E-Cores)";
+"metricHelp.cpuEfficiencyCores.what" = "Low-power Apple Silicon CPU cores that handle background services, indexing, and lighter tasks.";
+"metricHelp.cpuEfficiencyCores.why" = "Heavy E-Core usage usually comes from background tasks like Spotlight, backups, or syncing with lower battery impact than P-Cores.";
+
+"metricHelp.processPIDs.title" = "Apps vs. PIDs";
+"metricHelp.processPIDs.what" = "Apps groups helper processes by application bundle, while PIDs lists each individual OS process ID separately.";
+"metricHelp.processPIDs.why" = "Use Apps to see total impact at a glance, or switch to PIDs to pinpoint and manage a specific runaway helper process.";
+
+"metricHelp.thermalState.title" = "Thermal state";
+"metricHelp.thermalState.what" = "macOS system thermal level (Normal, Fair, Serious, Critical) reported via ProcessInfo.thermalState.";
+"metricHelp.thermalState.why" = "At Fair or higher, macOS may spin up fans or throttle CPU and GPU clocks to keep temperatures safe.";
+
+"metricHelp.memoryPressure.title" = "Memory pressure";
+"metricHelp.memoryPressure.what" = "macOS kernel signal (Normal, Warning, Critical) showing how easily the system can satisfy memory demands.";
+"metricHelp.memoryPressure.why" = "More reliable than raw RAM percentage: high RAM usage is fine when pressure is Normal, while Warning or Critical means active contention.";
+
+"metricHelp.memorySwap.title" = "Swap memory";
+"metricHelp.memorySwap.what" = "Disk space macOS temporarily uses as overflow when physical RAM is tight (from vm.swapusage).";
+"metricHelp.memorySwap.why" = "Small swap amounts are normal, but rapidly growing or multi-gigabyte swap slows apps down and adds SSD writes.";
+
+"metricHelp.memoryCompressed.title" = "Compressed memory";
+"metricHelp.memoryCompressed.what" = "Inactive RAM pages shrunk in place by macOS so more data fits in physical memory before resorting to disk swap.";
+"metricHelp.memoryCompressed.why" = "Moderate compression keeps the Mac responsive; very high compressed memory alongside rising Swap signals tight RAM.";
+
+"metricHelp.memoryApp.title" = "App Memory";
+"metricHelp.memoryApp.what" = "RAM actively allocated by running applications and their processes (from host_statistics64).";
+"metricHelp.memoryApp.why" = "Usually the primary driver of memory usage; closing unused tabs or heavy apps frees this memory first.";
+
+"metricHelp.memoryWired.title" = "Wired memory";
+"metricHelp.memoryWired.what" = "RAM locked by the macOS kernel and drivers that cannot be compressed or paged out to disk.";
+"metricHelp.memoryWired.why" = "Because it cannot be reclaimed on demand, unusually high wired memory leaves less headroom for apps.";
+
+"metricHelp.memoryCached.title" = "Cached files";
+"metricHelp.memoryCached.what" = "Recently read files kept in unused RAM so macOS can reopen them without hitting the disk.";
+"metricHelp.memoryCached.why" = "Cached memory is reclaimable instantly when apps need RAM, so it does not count as memory shortage.";
+
+"metricHelp.diskPurgeable.title" = "Purgeable space (APFS)";
+"metricHelp.diskPurgeable.what" = "Local caches, Time Machine snapshots, and cloud placeholders that macOS can automatically evict when space runs low.";
+"metricHelp.diskPurgeable.why" = "Explains why Finder often shows more available space than strict free space; LynxBar shows strict free capacity to avoid surprises.";
+
+"metricHelp.diskIOPS.title" = "IOPS (I/O Operations per Second)";
+"metricHelp.diskIOPS.what" = "Number of discrete read or write operations completed per second across physical block drives.";
+"metricHelp.diskIOPS.why" = "Many tiny random files can saturate IOPS and make the system feel sluggish even when MB/s throughput looks modest.";
+
+"metricHelp.diskPhysicalDisks.title" = "Physical disks";
+"metricHelp.diskPhysicalDisks.what" = "Real hardware storage drives (internal SSD and external drives), excluding virtual disk images and RAM disks.";
+"metricHelp.diskPhysicalDisks.why" = "Multiple APFS volumes share one physical SSD, so hardware-level counters avoid double-counting throughput.";
+
+"metricHelp.diskStorageThresholds.title" = "Storage health thresholds";
+"metricHelp.diskStorageThresholds.what" = "Root volume (/) enters Attention at 15% or 30 GB free, and Critical at 5% or 10 GB free.";
+"metricHelp.diskStorageThresholds.why" = "macOS needs free SSD headroom for swap files, system updates, and APFS performance.";
+
+"metricHelp.diskCapacityVsIO.title" = "Capacity trend vs. Disk I/O";
+"metricHelp.diskCapacityVsIO.what" = "Tracks how full your root volume (/) is over hours or days, sampled on a low-frequency schedule rather than live read/write speeds.";
+"metricHelp.diskCapacityVsIO.why" = "Helps spot steadily growing logs, caches, or builds; switch to Activity for live MB/s and IOPS.";
+
+"metricHelp.networkThroughput.title" = "Network throughput";
+"metricHelp.networkThroughput.what" = "Live download and upload byte rates on your system's default-route primary physical interface.";
+"metricHelp.networkThroughput.why" = "Measures actual bytes transferred right now, not your ISP plan's maximum speed or link latency.";
+
+"metricHelp.networkExternalTraffic.title" = "External process traffic";
+"metricHelp.networkExternalTraffic.what" = "Per-process traffic across external network interfaces (excluding local loopback), sampled on demand via nettop.";
+"metricHelp.networkExternalTraffic.why" = "May differ slightly from primary-interface totals when multiple interfaces or tunnels are active, while revealing which app uses bandwidth.";
+
+"metricHelp.networkVPN.title" = "Active VPN tunnel";
+"metricHelp.networkVPN.what" = "An active virtual tunnel interface (such as utun) routing encrypted traffic on this Mac.";
+"metricHelp.networkVPN.why" = "Tunnel traffic can be accounted separately from the physical primary interface, which may affect totals and public IP.";
+
+"metricHelp.networkPublicIP.title" = "Public IP address";
+"metricHelp.networkPublicIP.what" = "The external IP address seen by websites and remote servers on the internet (opt-in HTTPS lookup, off by default).";
+"metricHelp.networkPublicIP.why" = "Useful for confirming VPN routing, firewall allowlists, or ISP changes; disable in Settings to avoid external lookups.";
+
+"metricHelp.networkPrivateIP.title" = "Private IP address";
+"metricHelp.networkPrivateIP.what" = "The local IPv4 address assigned to your primary interface inside your Wi-Fi router or office LAN.";
+"metricHelp.networkPrivateIP.why" = "Needed for connecting to local dev servers, SSH, or file sharing on the same network, and not reachable directly from the internet.";
+
+"metricHelp.networkIPv6.title" = "IPv6 address";
+"metricHelp.networkIPv6.what" = "Next-generation 128-bit internet protocol address assigned to your primary network interface.";
+"metricHelp.networkIPv6.why" = "Helpful when debugging dual-stack connectivity, DNS resolution, or ISP IPv6 routing.";
+
+"metricHelp.networkMAC.title" = "MAC address";
+"metricHelp.networkMAC.what" = "Hardware link-layer identifier assigned to your network adapter (or per-network private Wi-Fi address).";
+"metricHelp.networkMAC.why" = "Used for router DHCP reservations, LAN allowlists, and identifying the physical adapter.";
+
+"metricHelp.gpuRenderer.title" = "GPU Renderer";
+"metricHelp.gpuRenderer.what" = "Utilization of the GPU shading and pixel-rendering pipeline stages reported by IOAccelerator.";
+"metricHelp.gpuRenderer.why" = "Spikes during 3D games, video effects, Metal compute, or ML workloads that heavily shade pixels or run kernels.";
+
+"metricHelp.gpuTiler.title" = "GPU Tiler";
+"metricHelp.gpuTiler.what" = "Utilization of the geometry-tiling pipeline stage that sorts vertices into screen tiles on Apple Silicon GPUs.";
+"metricHelp.gpuTiler.why" = "Rises with complex 3D scenes, heavy UI compositing, or high-polygon geometry before pixel shading runs.";
+
+"metricHelp.gpuMemoryWorkingSet.title" = "GPU memory & working set";
+"metricHelp.gpuMemoryWorkingSet.what" = "Memory currently in use by the GPU versus Metal's recommended maximum working set on this device.";
+"metricHelp.gpuMemoryWorkingSet.why" = "On Apple Silicon, GPU and CPU share unified memory; approaching the working-set limit can trigger paging or slow rendering.";
+
+"metricHelp.batteryHealthAndCycles.title" = "Battery health & cycle count";
+"metricHelp.batteryHealthAndCycles.what" = "Current full-charge capacity relative to factory design, paired with total cumulative 100% discharge cycles.";
+"metricHelp.batteryHealthAndCycles.why" = "Lithium-ion batteries wear gradually over cycles; capacity below 80% or a Service alert indicates noticeable runtime loss.";
+
+"metricHelp.batteryLowPowerMode.title" = "Low Power Mode";
+"metricHelp.batteryLowPowerMode.what" = "macOS energy-saving mode that lowers peak CPU/GPU clock speeds and trims display brightness and background activity.";
+"metricHelp.batteryLowPowerMode.why" = "Extends battery life on the go, though heavy tasks like builds or exports will finish more slowly while enabled.";
+
+"metricHelp.batteryPowerAndSystemLoad.title" = "Charge power & system load";
+"metricHelp.batteryPowerAndSystemLoad.what" = "Signed power flowing into (+) or out of (−) the battery, alongside total Mac system power draw in watts (from AppleSmartBattery).";
+"metricHelp.batteryPowerAndSystemLoad.why" = "Shows how fast you are charging or draining, and whether an AC adapter has enough wattage to power heavy workloads.";
+
+"metricHelp.aiQuotaPace.title" = "Quota burn-rate pace";
+"metricHelp.aiQuotaPace.what" = "In-memory estimate of your hourly quota consumption rate and projected depletion time once at least 2 minutes and 1% change are observed.";
+"metricHelp.aiQuotaPace.why" = "Warns early if your current pace will exhaust the window before reset; resets automatically when a new cycle starts.";
