@@ -3,18 +3,27 @@ import Foundation
 
 @MainActor
 final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeRefreshable {
+    static let allowedRanges: [HistoryRange] = [.minute, .hour, .fiveHours, .day]
+
     @Published private(set) var snapshot = GPUSnapshot()
     /// 最近一次数值采样提交的来源时间（UTC Date）；nil 为尚未采样。
     /// 仅真实采样路径更新，未知快照也提交以隐藏旧值。历史、范围、压力或
     /// 展示元数据的发布不能延长 freshness；写入前必须先安装对应 snapshot。
     @Published private(set) var lastNumericSampleAt: Date?
+    @Published private(set) var selectedRange: HistoryRange = .minute
     @Published private(set) var historyResult = MetricHistoryResult.empty(.minute)
     /// 当前生效的采样档位（`.stopped` / `.scheduled` / `.live`）。
     private(set) var samplingMode: SamplingMode = .stopped
 
     var history: [Double] { historyResult.points.map(\.value) }
 
+    /// 计算选定时间窗内 GPU 利用率的有效峰值（`0...1`）；无有效有限非负样本时返回 `nil`。
+    nonisolated static func peakUsage(in result: MetricHistoryResult) -> Double? {
+        result.points.lazy.map(\.value).filter { $0.isFinite && $0 >= 0 }.max()
+    }
+
     private let settings: Settings
+    private let historyStore: MetricHistoryStore
     private let sampler: @Sendable () async -> GPUSnapshot
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
     private let now: @Sendable () -> Date
@@ -23,22 +32,32 @@ final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeR
     private var backgroundRefreshInterval: ScheduledRefreshInterval
     private var backgroundRefreshObservation: AnyCancellable?
     private var samplingGeneration: UInt64 = 0
+    /// 仅由 `selectRange(_:)` 递增的选窗代次，防止并发历史查询乱序回写覆盖用户最新选择。
+    private var rangeSelectionGeneration: UInt64 = 0
+    /// 单调递增查询序号（独立于系统墙钟，抵御 NTP 回拨与 `selectRange`/`apply` 乱序互踩）。
+    private var latestQuerySequence: UInt64 = 0
+    /// 当前窗口最近一次已提交的查询序号。
+    private var lastCommittedQuerySequence: UInt64 = 0
+    /// 串行链接异步历史写入/查询任务，保证持久化归档严格按采样提交顺序写入。
+    private var pendingHistoryTask: Task<Void, Never>?
 
-    /// 初始化 GPU 视图模型，支持前台实时采样与可选低频后台定时更新。
+    /// 初始化 GPU 视图模型，支持前台实时采样、可选低频后台定时更新与多时间窗有界持久化历史。
     init(
         settings: Settings,
+        historyStore: MetricHistoryStore = .shared,
         sampler: (@Sendable () async -> GPUSnapshot)? = nil,
-        sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = {
-            try await Task.sleep(for: .seconds($0))
-        },
-        now: @escaping @Sendable () -> Date = { Date() }
+        sleeper: (@Sendable (TimeInterval) async throws -> Void)? = nil,
+        now: (@Sendable () -> Date)? = nil
     ) {
         self.settings = settings
+        self.historyStore = historyStore
         self.sampler = sampler ?? {
             await Task.detached { GPUProvider.sample() }.value
         }
-        self.sleeper = sleeper
-        self.now = now
+        self.sleeper = sleeper ?? { interval in
+            try await Task.sleep(for: .seconds(interval))
+        }
+        self.now = now ?? { Date() }
         self.backgroundRefreshInterval = settings.gpuBackgroundRefreshInterval
         self.backgroundRefreshObservation = settings.$gpuBackgroundRefreshInterval
             .removeDuplicates()
@@ -104,21 +123,100 @@ final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeR
         scheduleLoop(initialWait: nil)
     }
 
-    /// Installs a sampled `GPUSnapshot`, updates its observation timestamp, and refreshes the recent 1m history window.
+    /// 切换 GPU 趋势图时间窗口（`1m / 1h / 5h / 1d`）：`1m` 立即回显内存实时滑窗，长窗口按单调序号串行查询有界持久化历史。
+    func selectRange(_ range: HistoryRange) {
+        guard Self.allowedRanges.contains(range) else { return }
+        selectedRange = range
+        rangeSelectionGeneration &+= 1
+        latestQuerySequence &+= 1
+        let selectionGen = rangeSelectionGeneration
+        let querySeq = latestQuerySequence
+        lastCommittedQuerySequence = 0
+        let queryNow = now()
+
+        if range == .minute {
+            let points = recentSamples.points(at: queryNow)
+            historyResult = Self.makeMinuteHistoryResult(points: points, at: queryNow)
+            lastCommittedQuerySequence = querySeq
+            return
+        }
+
+        let previousTask = pendingHistoryTask
+        pendingHistoryTask = Task { [weak self] in
+            await previousTask?.value
+            guard let self else { return }
+            let queried = await self.historyStore.query(
+                .gpuUsage,
+                range: range,
+                now: queryNow
+            )
+            guard self.rangeSelectionGeneration == selectionGen,
+                  self.selectedRange == range,
+                  querySeq >= self.lastCommittedQuerySequence else {
+                return
+            }
+            self.lastCommittedQuerySequence = querySeq
+            self.historyResult = queried
+        }
+    }
+
+    /// 安装最新 `GPUSnapshot` 并同步更新 1m 内存滑窗，同时串行异步将有效利用率写入有界持久化 `.gpuUsage` 历史。
     func apply(_ next: GPUSnapshot, at timestamp: Date) {
         snapshot = next
         lastNumericSampleAt = timestamp
-        let points: [MetricPoint]
-        if let usage = next.usage {
-            points = recentSamples.appendPoints(usage, at: timestamp)
-        } else {
-            points = recentSamples.points(at: timestamp)
+
+        let validUsage: Double? = next.usage.flatMap { value in
+            value.isFinite ? min(max(value, 0), 1) : nil
         }
+        let recentPoints: [MetricPoint]
+        if let validUsage {
+            recentPoints = recentSamples.appendPoints(validUsage, at: timestamp)
+        } else {
+            recentPoints = recentSamples.points(at: timestamp)
+        }
+
+        let range = selectedRange
+        if range == .minute {
+            historyResult = Self.makeMinuteHistoryResult(points: recentPoints, at: timestamp)
+        }
+
+        let selectionGen = rangeSelectionGeneration
+        guard validUsage != nil || range != .minute else { return }
+        latestQuerySequence &+= 1
+        let querySeq = latestQuerySequence
+        let previousTask = pendingHistoryTask
+        pendingHistoryTask = Task { [weak self] in
+            await previousTask?.value
+            guard let self else { return }
+            if let validUsage {
+                await self.historyStore.record(.gpuUsage, value: validUsage, at: timestamp)
+            }
+            guard range != .minute else { return }
+            let queried = await self.historyStore.query(
+                .gpuUsage,
+                range: range,
+                now: timestamp
+            )
+            guard self.rangeSelectionGeneration == selectionGen,
+                  self.selectedRange == range,
+                  querySeq >= self.lastCommittedQuerySequence else {
+                return
+            }
+            self.lastCommittedQuerySequence = querySeq
+            self.historyResult = queried
+        }
+    }
+
+    /// 按 60 秒滑窗点列构造标准 `MetricHistoryResult`，保留同步确定性行为。
+    private static func makeMinuteHistoryResult(
+        points: [MetricPoint],
+        at timestamp: Date
+    ) -> MetricHistoryResult {
         let availableDuration = min(
             HistoryRange.minute.duration,
             max(0, timestamp.timeIntervalSince(points.first?.timestamp ?? timestamp))
         )
-        historyResult = MetricHistoryResult(
+        return MetricHistoryResult(
             range: .minute,
             points: points,
             availableDuration: availableDuration,

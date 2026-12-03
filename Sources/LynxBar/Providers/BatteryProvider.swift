@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 import IOKit.ps
 
 enum BatteryChargeState: Sendable, Equatable {
@@ -27,6 +28,24 @@ enum BatteryHealthState: Sendable, Equatable {
     case unknown
 }
 
+/// 只读可降级的 `AppleSmartBattery` 硬件诊断快照；任一字段缺失或越界均为 `nil`，不影响公开电源状态主链路。
+struct BatteryHardwareTelemetry: Sendable, Equatable {
+    /// 电池充放电循环次数（`AppleSmartBattery.CycleCount`）。
+    var cycleCount: Int?
+    /// 设计循环寿命参考值（`DesignCycleCount9C`，常见为 1000）。
+    var designCycleCount: Int?
+    /// 最大容量占设计容量比例（优先 `NominalChargeCapacity / DesignCapacity`，回退 `AppleRawMaxCapacity / DesignCapacity`）。
+    var maximumCapacityRatio: Double?
+    /// 电池实时充放电功率（瓦）：正值表示充入电池，负值表示电池放电。
+    var batteryPowerWatts: Double?
+    /// Apple Silicon 整机实时功耗（瓦，`PowerTelemetryData.SystemLoad / 1000`）。
+    var systemLoadWatts: Double?
+    /// 当前接入电源适配器额定功率（瓦，`AdapterDetails.Watts`）。
+    var adapterWatts: Int?
+    /// 电池温度（摄氏度，仅在系统暴露合法 `Temperature` 且位于 `1...80°C` 物理区间时填充）。
+    var temperatureCelsius: Double?
+}
+
 struct BatterySnapshot: Sendable, Equatable {
     var availability: BatteryAvailability = .noInternalBattery
     var name: String?
@@ -37,13 +56,13 @@ struct BatterySnapshot: Sendable, Equatable {
     var health: BatteryHealthState = .unknown
     var healthCondition: String?
     var isLowPowerModeEnabled = false
+    /// 可选硬件诊断详情（功率、循环次数、最大容量比、适配器瓦数与温度）；硬件节点不可用时自动降级为 `nil`。
+    var hardware: BatteryHardwareTelemetry? = nil
 }
 
-/// 使用公开 IOKit Power Sources 描述字典读取内置电池状态。
-///
-/// 循环次数、温度和 raw capacity 等 AppleSmartBattery 注册表字段不属于本模块
-/// 的兼容承诺，避免为了更多字段把公开电源状态与未公开实现细节绑在一起。
+/// 使用公开 IOKit Power Sources 描述字典作为内置电池状态权威来源，并按需附加可降级的 `AppleSmartBattery` 硬件诊断。
 enum BatteryProvider {
+    /// 采样内置电池公开电源状态，并在检测到内置电池时附加只读 `AppleSmartBattery` 硬件遥测。
     static func sample() -> BatterySnapshot {
         let powerSourcesInfo = IOPSCopyPowerSourcesInfo().takeRetainedValue()
         let sources = IOPSCopyPowerSourcesList(powerSourcesInfo)
@@ -55,16 +74,134 @@ enum BatteryProvider {
                 powerSourcesInfo,
                 source as CFTypeRef
             )?.takeUnretainedValue() as? [String: Any],
-                  let snapshot = snapshot(
+                  var snapshot = snapshot(
                     from: description,
                     lowPowerModeEnabled: lowPowerMode
                   ) else {
                 continue
             }
+            snapshot.hardware = readSmartBatteryTelemetry()
             return snapshot
         }
 
         return BatterySnapshot(isLowPowerModeEnabled: lowPowerMode)
+    }
+
+    /// 纯函数解析 `AppleSmartBattery` 注册表字典为硬件诊断快照，兼容 Apple Silicon 嵌套字典与 Intel 顶层键，严格防越界与无符号补码溢出。
+    static func hardwareTelemetry(from properties: [String: Any]) -> BatteryHardwareTelemetry? {
+        let batteryData = properties["BatteryData"] as? [String: Any]
+        let powerTelemetry = properties["PowerTelemetryData"] as? [String: Any]
+        let adapterDetails = properties["AdapterDetails"] as? [String: Any]
+
+        let cycleCount = signedInt64(properties["CycleCount"]).flatMap { value in
+            (0...20_000).contains(value) ? Int(value) : nil
+        }
+        let designCycleCount = validDesignCycleCount(properties["DesignCycleCount9C"])
+            ?? validDesignCycleCount(batteryData?["DesignCycleCount9C"])
+
+        let designCapacity = positiveInt64(batteryData?["DesignCapacity"])
+            ?? positiveInt64(properties["DesignCapacity"])
+        let maxCapacity = positiveInt64(batteryData?["NominalChargeCapacity"])
+            ?? positiveInt64(properties["NominalChargeCapacity"])
+            ?? positiveInt64(batteryData?["AppleRawMaxCapacity"])
+            ?? positiveInt64(properties["AppleRawMaxCapacity"])
+        let maximumCapacityRatio: Double?
+        if let designCapacity, let maxCapacity, designCapacity > 0 {
+            let ratio = Double(maxCapacity) / Double(designCapacity)
+            maximumCapacityRatio = ratio.isFinite && (0.01...1.15).contains(ratio) ? ratio : nil
+        } else {
+            maximumCapacityRatio = nil
+        }
+
+        let batteryPowerWatts = resolvedBatteryPowerWatts(
+            properties: properties,
+            powerTelemetry: powerTelemetry
+        )
+
+        let systemLoadWatts = signedInt64(powerTelemetry?["SystemLoad"]).flatMap { milliwatts -> Double? in
+            guard (0...400_000).contains(milliwatts) else { return nil }
+            let watts = Double(milliwatts) / 1_000.0
+            return watts.isFinite ? watts : nil
+        }
+
+        let adapterWatts = signedInt64(adapterDetails?["Watts"]).flatMap { value in
+            (1...500).contains(value) ? Int(value) : nil
+        }
+
+        let temperatureCelsius = resolvedTemperatureCelsius(from: properties)
+
+        let telemetry = BatteryHardwareTelemetry(
+            cycleCount: cycleCount,
+            designCycleCount: designCycleCount,
+            maximumCapacityRatio: maximumCapacityRatio,
+            batteryPowerWatts: batteryPowerWatts,
+            systemLoadWatts: systemLoadWatts,
+            adapterWatts: adapterWatts,
+            temperatureCelsius: temperatureCelsius
+        )
+        guard telemetry.cycleCount != nil
+                || telemetry.designCycleCount != nil
+                || telemetry.maximumCapacityRatio != nil
+                || telemetry.batteryPowerWatts != nil
+                || telemetry.systemLoadWatts != nil
+                || telemetry.adapterWatts != nil
+                || telemetry.temperatureCelsius != nil else {
+            return nil
+        }
+        return telemetry
+    }
+
+    /// 优先由 `Voltage(mV) × InstantAmperage(mA)` 计算电池实时功率（瓦），缺省时回退 `PowerTelemetryData.BatteryPower(mW)`。
+    private static func resolvedBatteryPowerWatts(
+        properties: [String: Any],
+        powerTelemetry: [String: Any]?
+    ) -> Double? {
+        if let voltageMilliVolts = signedInt64(properties["Voltage"]),
+           (5_000...30_000).contains(voltageMilliVolts),
+           let amperageMilliAmps = signedInt64(properties["InstantAmperage"])
+            ?? signedInt64(properties["Amperage"]) {
+            let watts = (Double(voltageMilliVolts) * Double(amperageMilliAmps)) / 1_000_000.0
+            if watts.isFinite, abs(watts) <= 300.0 {
+                return watts
+            }
+        }
+        if let batteryPowerMilliWatts = signedInt64(powerTelemetry?["BatteryPower"]) {
+            let watts = Double(batteryPowerMilliWatts) / 1_000.0
+            if watts.isFinite, abs(watts) <= 300.0 {
+                return watts
+            }
+        }
+        return nil
+    }
+
+    /// 枚举 IOKit `AppleSmartBattery` 节点并安全解析首条有效硬件诊断字典，不可用时返回 `nil`。
+    private static func readSmartBatteryTelemetry() -> BatteryHardwareTelemetry? {
+        var iterator: io_iterator_t = 0
+        let status = IOServiceGetMatchingServices(
+            kIOMainPortDefault,
+            IOServiceMatching("AppleSmartBattery"),
+            &iterator
+        )
+        guard status == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            var unmanagedProperties: Unmanaged<CFMutableDictionary>?
+            let result = IORegistryEntryCreateCFProperties(
+                service,
+                &unmanagedProperties,
+                kCFAllocatorDefault,
+                0
+            )
+            guard result == KERN_SUCCESS,
+                  let properties = unmanagedProperties?.takeRetainedValue() as? [String: Any],
+                  let telemetry = hardwareTelemetry(from: properties) else {
+                continue
+            }
+            return telemetry
+        }
+        return nil
     }
 
     /// 纯映射入口让无电池、UPS、无效容量与充电时间可以脱离当前硬件测试。
@@ -157,6 +294,55 @@ enum BatteryProvider {
             return nil
         }
         return number.doubleValue
+    }
+
+    /// 将 IOKit 整数属性解码为有符号 64 位整数（保留 64 位寄存器二补码符号位），拒绝布尔值与非有限浮点数。
+    private static func signedInt64(_ value: Any?) -> Int64? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            return nil
+        }
+        if CFNumberIsFloatType(number) {
+            let doubleValue = number.doubleValue
+            guard doubleValue.isFinite,
+                  doubleValue >= Double(Int64.min),
+                  doubleValue < Double(Int64.max) else {
+                return nil
+            }
+            return Int64(doubleValue.rounded())
+        }
+        return Int64(bitPattern: number.uint64Value)
+    }
+
+    /// 仅在值为严格正 64 位整数时返回，用于过滤容量类字段中的零值与负数。
+    private static func positiveInt64(_ value: Any?) -> Int64? {
+        guard let signed = signedInt64(value), signed > 0 else { return nil }
+        return signed
+    }
+
+    /// 校验设计循环次数是否位于合法正整数区间（`1...20_000`），避免顶层无效 `0` 短路嵌套 `BatteryData` 回退。
+    private static func validDesignCycleCount(_ value: Any?) -> Int? {
+        guard let signed = signedInt64(value), (1...20_000).contains(signed) else { return nil }
+        return Int(signed)
+    }
+
+    /// 优先解析 Apple Silicon 百分之一摄氏度字段 `VirtualTemperature`（`0.01 °C`），缺省时按标准 SBS 十分之一开尔文（`0.1 K`）解析 `Temperature`。
+    private static func resolvedTemperatureCelsius(from properties: [String: Any]) -> Double? {
+        if let virtualCentiCelsius = signedInt64(properties["VirtualTemperature"]),
+           (100...8_000).contains(virtualCentiCelsius) {
+            let celsius = Double(virtualCentiCelsius) / 100.0
+            if celsius.isFinite {
+                return celsius
+            }
+        }
+        if let decikelvin = signedInt64(properties["Temperature"]),
+           (2_742...3_532).contains(decikelvin) {
+            let celsius = (Double(decikelvin) / 10.0) - 273.15
+            if celsius.isFinite, (1.0...80.0).contains(celsius) {
+                return celsius
+            }
+        }
+        return nil
     }
 }
 

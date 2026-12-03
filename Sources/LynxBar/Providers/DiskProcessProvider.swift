@@ -1,6 +1,13 @@
 import Darwin
 import Foundation
 
+/// 进程级磁盘 I/O 榜单排序维度：支持综合总速率、仅读取优先与仅写入优先切换。
+enum DiskProcessSortMode: String, CaseIterable, Hashable, Sendable {
+    case all = "All"
+    case read = "Read"
+    case write = "Write"
+}
+
 /// 进程级磁盘读写归因的可用性状态。
 enum DiskProcessAttributionAvailability: Sendable, Equatable {
     /// 正在等待建立首次进程差值基线。
@@ -65,12 +72,33 @@ enum DiskProcessProvider {
         var pid: Int32 { identity.pid }
     }
 
-    /// 单个进程在采样窗口内的磁盘读写速率，供读写进程排行展示。
+    /// 单个进程在采样窗口内的磁盘读写速率及本次观测会话累计读写字节数，供读写进程排行与详情弹窗展示。
     struct Usage: Sendable, Equatable, Identifiable {
         let identity: ProcessProvider.ProcessIdentity
         let name: String
         let readBytesPerSecond: Double
         let writeBytesPerSecond: Double
+        /// 本次磁盘归因会话内该进程身份累计读取字节数。
+        let sessionReadBytes: UInt64
+        /// 本次磁盘归因会话内该进程身份累计写入字节数。
+        let sessionWriteBytes: UInt64
+
+        /// 构造进程磁盘速率与会话累计记录；会话累计字节默认为 `0` 以兼容存量测试。
+        init(
+            identity: ProcessProvider.ProcessIdentity,
+            name: String,
+            readBytesPerSecond: Double,
+            writeBytesPerSecond: Double,
+            sessionReadBytes: UInt64 = 0,
+            sessionWriteBytes: UInt64 = 0
+        ) {
+            self.identity = identity
+            self.name = name
+            self.readBytesPerSecond = readBytesPerSecond
+            self.writeBytesPerSecond = writeBytesPerSecond
+            self.sessionReadBytes = sessionReadBytes
+            self.sessionWriteBytes = sessionWriteBytes
+        }
 
         var pid: Int32 { identity.pid }
         var id: ProcessProvider.ProcessIdentity { identity }
@@ -78,13 +106,21 @@ enum DiskProcessProvider {
             readBytesPerSecond + writeBytesPerSecond
         }
 
-        /// 用缓存解析出的应用本地化显示名替换底层进程名。
+        /// 本次观测会话内的读取与写入累计总字节数（溢出饱和保护）。
+        var sessionTotalBytes: UInt64 {
+            let (sum, overflow) = sessionReadBytes.addingReportingOverflow(sessionWriteBytes)
+            return overflow ? .max : sum
+        }
+
+        /// 用缓存解析出的应用本地化显示名替换底层进程名，并完整保留实时速率与会话累计字节。
         func replacingName(with displayName: String) -> Self {
             Self(
                 identity: identity,
                 name: displayName,
                 readBytesPerSecond: readBytesPerSecond,
-                writeBytesPerSecond: writeBytesPerSecond
+                writeBytesPerSecond: writeBytesPerSecond,
+                sessionReadBytes: sessionReadBytes,
+                sessionWriteBytes: sessionWriteBytes
             )
         }
     }
@@ -158,14 +194,15 @@ enum DiskProcessProvider {
         return .success(counters)
     }
 
-    /// 纯函数：根据相邻两次进程累计读写字节与真实时间间隔，计算活跃读写进程排行。
+    /// 纯函数：根据相邻两次进程累计读写字节与真实时间间隔，计算活跃读写进程排行并附带会话累计总量。
     ///
     /// 使用 `ProcessIdentity (pid + startTime)` 作为唯一键，防止 PID 被新进程复用时产出错误差值；
     /// 首次出现的进程或计数回退的进程不产出虚假速率。
     static func rates(
         current: [Counter],
         previous: [ProcessProvider.ProcessIdentity: Counter],
-        elapsed: TimeInterval
+        elapsed: TimeInterval,
+        sessionTotals: [ProcessProvider.ProcessIdentity: (read: UInt64, write: UInt64)] = [:]
     ) -> [Usage] {
         guard elapsed.isFinite, elapsed > 0 else { return [] }
 
@@ -179,24 +216,59 @@ enum DiskProcessProvider {
                 ? counter.writeBytes - prior.writeBytes
                 : 0
             guard readDelta > 0 || writeDelta > 0 else { continue }
+            let totals = sessionTotals[counter.identity] ?? (0, 0)
 
             active.append(Usage(
                 identity: counter.identity,
                 name: counter.processName,
                 readBytesPerSecond: Double(readDelta) / elapsed,
-                writeBytesPerSecond: Double(writeDelta) / elapsed
+                writeBytesPerSecond: Double(writeDelta) / elapsed,
+                sessionReadBytes: totals.read,
+                sessionWriteBytes: totals.write
             ))
         }
 
-        return active.sorted { lhs, rhs in
-            if lhs.totalBytesPerSecond != rhs.totalBytesPerSecond {
-                return lhs.totalBytesPerSecond > rhs.totalBytesPerSecond
-            }
-            if lhs.writeBytesPerSecond != rhs.writeBytesPerSecond {
-                return lhs.writeBytesPerSecond > rhs.writeBytesPerSecond
+        return sorted(active, by: .all)
+    }
+
+    /// 按指定排序维度（`All / Read / Write`）对进程磁盘活跃列表做严格弱序排序（NaN 安全，具备稳定次级排序与 PID 兜底）。
+    static func sorted(_ usages: [Usage], by mode: DiskProcessSortMode) -> [Usage] {
+        usages.sorted { lhs, rhs in
+            let lhsTotal = sortableRate(lhs.totalBytesPerSecond)
+            let rhsTotal = sortableRate(rhs.totalBytesPerSecond)
+            let lhsRead = sortableRate(lhs.readBytesPerSecond)
+            let rhsRead = sortableRate(rhs.readBytesPerSecond)
+            let lhsWrite = sortableRate(lhs.writeBytesPerSecond)
+            let rhsWrite = sortableRate(rhs.writeBytesPerSecond)
+
+            switch mode {
+            case .all:
+                if lhsTotal != rhsTotal { return lhsTotal > rhsTotal }
+                if lhsWrite != rhsWrite { return lhsWrite > rhsWrite }
+                if lhsRead != rhsRead { return lhsRead > rhsRead }
+                if lhs.sessionTotalBytes != rhs.sessionTotalBytes {
+                    return lhs.sessionTotalBytes > rhs.sessionTotalBytes
+                }
+            case .read:
+                if lhsRead != rhsRead { return lhsRead > rhsRead }
+                if lhsTotal != rhsTotal { return lhsTotal > rhsTotal }
+                if lhs.sessionReadBytes != rhs.sessionReadBytes {
+                    return lhs.sessionReadBytes > rhs.sessionReadBytes
+                }
+            case .write:
+                if lhsWrite != rhsWrite { return lhsWrite > rhsWrite }
+                if lhsTotal != rhsTotal { return lhsTotal > rhsTotal }
+                if lhs.sessionWriteBytes != rhs.sessionWriteBytes {
+                    return lhs.sessionWriteBytes > rhs.sessionWriteBytes
+                }
             }
             return lhs.pid < rhs.pid
         }
+    }
+
+    /// 将非有限速率映射为负无穷，保证 `Array.sorted` 严格弱序在极端浮点输入下永不崩溃。
+    private static func sortableRate(_ value: Double) -> Double {
+        value.isFinite ? value : -Double.infinity
     }
 
     /// 按需检查单个进程当前持有的可写普通文件句柄与工作目录（`PROC_PIDLISTFDS` + `PROC_PIDFDVNODEPATHINFO`）。
@@ -440,25 +512,35 @@ enum DiskProcessProvider {
     }
 }
 
-/// 进程级磁盘读写归因状态机，隔离冷启动基线、最小采样节流与失败降级。
+/// 进程级磁盘读写归因状态机，隔离冷启动基线、最小采样节流、按身份会话累计与失败降级。
 struct DiskProcessAttributionTracker: Sendable {
+    private struct SessionAccumulator: Sendable {
+        var processName: String
+        var readBytes: UInt64
+        var writeBytes: UInt64
+    }
+
     private(set) var availability: DiskProcessAttributionAvailability = .collecting
     private(set) var usages: [DiskProcessProvider.Usage] = []
+    private(set) var sessionStartedAt: Date?
 
     private var previousCounters: [ProcessProvider.ProcessIdentity: DiskProcessProvider.Counter] = [:]
+    private var sessionTotalsByIdentity: [ProcessProvider.ProcessIdentity: SessionAccumulator] = [:]
     private var lastSuccessAt: Date?
     private var lastAttemptAt: Date?
     private var inFlight = false
 
-    /// 判断是否允许发起新一轮进程磁盘采样，并在允许时标记 `inFlight`。
+    /// 判断是否允许发起新一轮进程磁盘采样，并在允许时标记 `inFlight`（时钟回拨时不阻塞采样）。
     mutating func beginAttempt(
         at now: Date,
         minimumInterval: TimeInterval
     ) -> Bool {
         guard !inFlight else { return false }
-        if let lastAttemptAt,
-           now.timeIntervalSince(lastAttemptAt) < minimumInterval {
-            return false
+        if let lastAttemptAt {
+            let elapsed = now.timeIntervalSince(lastAttemptAt)
+            if elapsed >= 0, elapsed < minimumInterval {
+                return false
+            }
         }
         inFlight = true
         lastAttemptAt = now
@@ -470,7 +552,8 @@ struct DiskProcessAttributionTracker: Sendable {
         inFlight = false
     }
 
-    /// 提交一次 `proc_pid_rusage` 快照结果，更新差值基线与当前活跃读写排行。
+    /// 提交一次 `proc_pid_rusage` 快照结果，更新差值基线、活跃读写排行与本次会话累计读写字节数。
+    /// 即使系统时钟短暂回拨（`elapsed <= 0`），仍按 `ProcessIdentity` 单调累加字节并清理已退出进程，仅跳过瞬时速率除法。
     mutating func finish(
         _ snapshot: DiskProcessProvider.Snapshot,
         at now: Date
@@ -479,15 +562,23 @@ struct DiskProcessAttributionTracker: Sendable {
         switch snapshot {
         case let .success(counters):
             let byIdentity = Dictionary(uniqueKeysWithValues: counters.map { ($0.identity, $0) })
-            if let lastSuccessAt,
-               now > lastSuccessAt {
-                usages = DiskProcessProvider.rates(
-                    current: counters,
-                    previous: previousCounters,
-                    elapsed: now.timeIntervalSince(lastSuccessAt)
-                )
+            if let lastSuccessAt {
+                let currentTotals = accumulateSessionTotals(current: counters)
+                let elapsed = now.timeIntervalSince(lastSuccessAt)
+                if elapsed.isFinite, elapsed > 0 {
+                    usages = DiskProcessProvider.rates(
+                        current: counters,
+                        previous: previousCounters,
+                        elapsed: elapsed,
+                        sessionTotals: currentTotals
+                    )
+                } else {
+                    usages = []
+                }
                 availability = .ready
             } else {
+                sessionStartedAt = now
+                sessionTotalsByIdentity = [:]
                 usages = []
                 availability = .collecting
             }
@@ -495,9 +586,63 @@ struct DiskProcessAttributionTracker: Sendable {
             lastSuccessAt = now
         case .unavailable:
             previousCounters = [:]
+            sessionTotalsByIdentity = [:]
+            sessionStartedAt = nil
             lastSuccessAt = nil
             usages = []
             availability = .unavailable
         }
+    }
+
+    /// 按进程身份查询当前归因会话中的最新读写状态：活跃返回实时速率与累计值，转空闲仍存活返回 `0 B/s` 与累计值，已退出返回 `nil`。
+    func sessionUsage(identity: ProcessProvider.ProcessIdentity) -> DiskProcessProvider.Usage? {
+        if let active = usages.first(where: { $0.identity == identity }) {
+            return active
+        }
+        guard let accumulated = sessionTotalsByIdentity[identity] else { return nil }
+        return DiskProcessProvider.Usage(
+            identity: identity,
+            name: accumulated.processName,
+            readBytesPerSecond: 0,
+            writeBytesPerSecond: 0,
+            sessionReadBytes: accumulated.readBytes,
+            sessionWriteBytes: accumulated.writeBytes
+        )
+    }
+
+    /// 按 `ProcessIdentity (pid + startTime)` 累加存活进程会话读写字节数，自动清理已退出或被复用的进程条目。
+    private mutating func accumulateSessionTotals(
+        current: [DiskProcessProvider.Counter]
+    ) -> [ProcessProvider.ProcessIdentity: (read: UInt64, write: UInt64)] {
+        var nextTotals: [ProcessProvider.ProcessIdentity: SessionAccumulator] = [:]
+        nextTotals.reserveCapacity(current.count)
+        var projected: [ProcessProvider.ProcessIdentity: (read: UInt64, write: UInt64)] = [:]
+        projected.reserveCapacity(current.count)
+
+        for counter in current {
+            var accumulated = sessionTotalsByIdentity[counter.identity] ?? SessionAccumulator(
+                processName: counter.processName,
+                readBytes: 0,
+                writeBytes: 0
+            )
+            accumulated.processName = counter.processName
+            if let baseline = previousCounters[counter.identity] {
+                let readDelta = counter.readBytes >= baseline.readBytes
+                    ? counter.readBytes - baseline.readBytes
+                    : 0
+                let writeDelta = counter.writeBytes >= baseline.writeBytes
+                    ? counter.writeBytes - baseline.writeBytes
+                    : 0
+                let (nextRead, readOverflow) = accumulated.readBytes.addingReportingOverflow(readDelta)
+                let (nextWrite, writeOverflow) = accumulated.writeBytes.addingReportingOverflow(writeDelta)
+                accumulated.readBytes = readOverflow ? .max : nextRead
+                accumulated.writeBytes = writeOverflow ? .max : nextWrite
+            }
+            nextTotals[counter.identity] = accumulated
+            projected[counter.identity] = (accumulated.readBytes, accumulated.writeBytes)
+        }
+
+        sessionTotalsByIdentity = nextTotals
+        return projected
     }
 }

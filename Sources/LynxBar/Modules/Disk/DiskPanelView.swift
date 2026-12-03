@@ -1,23 +1,36 @@
 import SwiftUI
 
+/// 磁盘面板双子视角：将低频空间管理（`Storage`）与按需实时读写排查（`Activity`）清晰分流，避免单屏卡片与双时间轴互相干扰。
+enum DiskPanelMode: String, CaseIterable, Hashable {
+    case storage = "Storage"
+    case activity = "Activity"
+}
+
+/// 磁盘详情页：支持 `Storage`（主卷容量、APFS 可清除空间说明、清理与废纸篓、容量趋势、卷 Finder 与安全弹出）与 `Activity`（实时读写、趋势峰值与总量、全量 `All/Read/Write` 进程榜与物理盘）双视角切换。
 struct DiskPanelView: View {
     @ObservedObject var viewModel: DiskViewModel
     @ObservedObject private var settings = Settings.shared
-    @State private var volumesExpanded = false
+    @State private var panelMode: DiskPanelMode
     @State private var selectedProcess: DiskProcessProvider.Usage?
+    @State private var ejectingMountPoint: String?
+    @State private var volumeActionError: String?
     private let openCleanup: () -> Void
 
+    /// 构造磁盘面板，默认展示 `Storage` 空间管理视角，兼容既有调用方并支持按指定视角初始化预览或测试。
     init(
         viewModel: DiskViewModel,
-        openCleanup: @escaping () -> Void = {}
+        openCleanup: @escaping () -> Void = {},
+        initialMode: DiskPanelMode = .storage
     ) {
         self.viewModel = viewModel
         self.openCleanup = openCleanup
+        _panelMode = State(initialValue: initialMode)
     }
 
     private var primary: DiskVolume? { viewModel.snapshot.primaryVolume }
-    private var otherVolumes: [DiskVolume] {
-        viewModel.snapshot.volumes.filter { $0.id != primary?.id }
+    private var visibleVolumes: [DiskVolume] {
+        let browsable = viewModel.snapshot.volumes.filter(\.isBrowsable)
+        return browsable.isEmpty ? viewModel.snapshot.volumes : browsable
     }
     private var physicalDisks: [PhysicalDiskActivity] {
         viewModel.activitySnapshot.disks
@@ -27,37 +40,77 @@ struct DiskPanelView: View {
         ScrollView {
             VStack(spacing: 6) {
                 headerRow
-                primaryCapacityCard
-                if isStorageConstrained {
-                    // 存储处于 Attention/Critical 时，将安全清理行动卡片置顶至主卷容量卡正下方，一步直达清理。
-                    safeCleanupCard
+                if panelMode == .storage {
+                    storageContent
+                } else {
+                    activityContent
                 }
-                activityHeroRow
-                activityTrendCard
-                processActivityCard
-                if !isStorageConstrained {
-                    safeCleanupCard
-                }
-                capacityTrendCard
-                disksAndVolumesCard
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
         .scrollIndicators(.hidden)
         .sheet(item: $selectedProcess) { process in
-            DiskProcessWriteTargetsSheet(process: process)
+            DiskProcessWriteTargetsSheet(
+                process: resolvedSheetUsage(for: process),
+                sessionStartedAt: viewModel.processAttributionSessionStartedAt
+            )
+            .id(process.identity)
         }
     }
 
-    // MARK: - 顶部标题行
+    /// 空间与卷子视角内容：主卷容量（含 APFS 可清除空间提示）、安全清理与废纸篓、容量趋势、全卷 Finder/Eject 列表。
+    @ViewBuilder
+    private var storageContent: some View {
+        primaryCapacityCard
+        safeCleanupCard
+        capacityTrendCard
+        mountedVolumesCard
+    }
+
+    /// 实时读写活动子视角内容：读写双 Hero、趋势峰值与累计总量、`All/Read/Write` 进程榜、物理磁盘明细。
+    @ViewBuilder
+    private var activityContent: some View {
+        activityHeroRow
+        activityTrendCard
+        processActivityCard
+        physicalDisksCard
+    }
+
+    /// 为已打开的写入目标 Sheet 解析实时进程速率与单调会话累计字节；进程已退出或重启时将瞬时速率归零，不回退到旧快照速率。
+    private func resolvedSheetUsage(
+        for process: DiskProcessProvider.Usage
+    ) -> DiskProcessProvider.Usage {
+        if let live = viewModel.liveSessionUsage(for: process) {
+            return live
+        }
+        return DiskProcessProvider.Usage(
+            identity: process.identity,
+            name: process.name,
+            readBytesPerSecond: 0,
+            writeBytesPerSecond: 0,
+            sessionReadBytes: process.sessionReadBytes,
+            sessionWriteBytes: process.sessionWriteBytes
+        )
+    }
+
+    // MARK: - 顶部标题与子视角切换栏
 
     private var headerRow: some View {
-        HStack {
+        HStack(spacing: 8) {
             Label("Disk", systemImage: "externaldrive")
                 .font(Theme.Font.title2.weight(.bold))
                 .foregroundStyle(Theme.disk)
-            Spacer()
+            Spacer(minLength: 4)
+            LynxSegmentedPill(
+                options: DiskPanelMode.allCases,
+                selection: panelMode,
+                title: \.rawValue,
+                minItemWidth: 56,
+                itemHeight: 21,
+                onSelect: { panelMode = $0 }
+            )
+            .accessibilityLabel("Disk view mode")
             CompactRefreshButton(
                 isRefreshing: viewModel.isRefreshing,
                 hasError: viewModel.lastSampleFailed,
@@ -146,6 +199,29 @@ struct DiskPanelView: View {
                     .font(Theme.Font.captionMono)
                     .foregroundStyle(Theme.secondaryInk)
                     .lynxNumericTransition()
+
+                    if let purgeable = primary.purgeableHintBytes,
+                       let importantAvailable = primary.importantUsageAvailableBytes {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Image(systemName: "info.circle")
+                                .font(Theme.Font.micro)
+                                .foregroundStyle(Theme.mutedInk)
+                                .accessibilityHidden(true)
+                            Text(
+                                String(
+                                    format: NSLocalizedString(
+                                        "Finder may show %@ available (incl. %@ purgeable)",
+                                        comment: ""
+                                    ),
+                                    Formatters.bytes(importantAvailable),
+                                    Formatters.bytes(purgeable)
+                                )
+                            )
+                            .font(Theme.Font.micro)
+                            .foregroundStyle(Theme.mutedInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 9)
@@ -159,119 +235,47 @@ struct DiskPanelView: View {
         }
     }
 
-    // MARK: - 实时读写活动双 Hero 卡
-
-    private var activityHeroRow: some View {
-        HStack(spacing: 8) {
-            V2Card {
-                DiskRateHero(
-                    label: "Read",
-                    rateText: formattedActivityRate(viewModel.activitySnapshot.readBytesPerSecond),
-                    iopsText: formattedActivityIOPS(viewModel.activitySnapshot.readOpsPerSecond),
-                    systemName: "arrow.down.circle",
-                    color: Theme.diskRead
-                )
-            }
-            V2Card {
-                DiskRateHero(
-                    label: "Write",
-                    rateText: formattedActivityRate(viewModel.activitySnapshot.writeBytesPerSecond),
-                    iopsText: formattedActivityIOPS(viewModel.activitySnapshot.writeOpsPerSecond),
-                    systemName: "arrow.up.circle",
-                    color: Theme.diskWrite
-                )
-            }
-        }
-    }
-
-    // MARK: - 读写活动趋势卡（含区间累计读写摘要）
-
-    private var activityTrendCard: some View {
-        V2Card {
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(
-                    alignment: .leading,
-                    spacing: V2LayoutPolicy.chartHeaderToPlot
-                ) {
-                    IconSectionHeader(
-                        systemName: "waveform.path.ecg",
-                        title: "Activity",
-                        tint: Theme.disk,
-                        accessibilityLabel: "Disk activity throughput"
-                    ) {
-                        HStack(spacing: 6) {
-                            DiskActivitySeriesLegend()
-                            LynxSegmentedPill(
-                                options: DiskViewModel.allowedActivityRanges,
-                                selection: viewModel.selectedActivityRange,
-                                title: \.rawValue,
-                                minItemWidth: 25,
-                                itemHeight: 19,
-                                onSelect: viewModel.selectActivityRange
-                            )
-                            .accessibilityLabel("Disk activity range")
-                        }
-                    }
-
-                    DiskActivityThroughputChart(
-                        read: viewModel.readHistoryResult,
-                        write: viewModel.writeHistoryResult
-                    )
-                }
-                .padding(.horizontal, 10)
-                .padding(.top, 9)
-                .padding(.bottom, 6)
-                .frame(height: 136)
-
-                Divider().overlay(Theme.divider)
-
-                DiskActivityRangeTotalsStrip(totals: viewModel.selectedActivityTotals)
-            }
-        }
-    }
-
-    // MARK: - 读写进程排行卡（点击查看具体写入路径）
-
-    private var processActivityCard: some View {
-        V2Card {
-            DiskProcessActivityCard(
-                usages: viewModel.processActivity,
-                availability: viewModel.processAttributionAvailability,
-                onSelect: { selectedProcess = $0 }
-            )
-        }
-    }
-
-    // MARK: - 安全释放空间卡片
+    // MARK: - 安全释放空间与废纸篓卡片
 
     private var safeCleanupCard: some View {
         V2Card(accentTint: isStorageConstrained ? storageColor : nil) {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill((isStorageConstrained ? storageColor : Theme.disk).opacity(0.14))
-                    Image(systemName: "trash.slash")
-                        .font(Theme.Font.callout.weight(.semibold))
-                        .foregroundStyle(isStorageConstrained ? storageColor : Theme.disk)
-                }
-                .frame(width: 30, height: 30)
-                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill((isStorageConstrained ? storageColor : Theme.disk).opacity(0.14))
+                        Image(systemName: "trash.slash")
+                            .font(Theme.Font.callout.weight(.semibold))
+                            .foregroundStyle(isStorageConstrained ? storageColor : Theme.disk)
+                    }
+                    .frame(width: 30, height: 30)
+                    .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Free up space safely")
-                        .font(Theme.Font.subheadline.weight(.semibold))
-                    Text("Review exact files before moving them to Trash")
-                        .font(Theme.Font.micro)
-                        .foregroundStyle(Theme.secondaryInk)
-                        .lineLimit(2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Free up space safely")
+                            .font(Theme.Font.subheadline.weight(.semibold))
+                        Text("Review exact files before moving them to Trash")
+                            .font(Theme.Font.micro)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 4)
-                LynxActionPillButton(
-                    title: "Review Files…",
-                    tint: isStorageConstrained ? storageColor : Theme.disk,
-                    isProminent: isStorageConstrained,
-                    action: openCleanup
-                )
+
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    LynxActionPillButton(
+                        title: "Open Trash",
+                        tint: Theme.secondaryInk,
+                        action: { DiskVolumeActions.openTrash() }
+                    )
+                    LynxActionPillButton(
+                        title: "Review Files…",
+                        tint: isStorageConstrained ? storageColor : Theme.disk,
+                        isProminent: isStorageConstrained,
+                        action: openCleanup
+                    )
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 9)
@@ -331,92 +335,287 @@ struct DiskPanelView: View {
                 )
             }
             .padding(10)
-            .frame(height: 164)
+            .frame(height: 156)
         }
     }
 
-    // MARK: - 物理磁盘与已挂载卷折叠卡
+    // MARK: - 已挂载卷列表（自动隐藏内核 `MNT_DONTBROWSE` 系统分区，支持 Finder 显示与外接卷安全弹出）
 
-    private var disksAndVolumesCard: some View {
-        V2Card {
-            DisclosureRow(
-                title: "Disks & volumes",
-                subtitle: disksAndVolumesSubtitle,
-                systemName: "externaldrive",
-                tint: Theme.disk,
-                accessibilityLabel: "Physical disks and mounted volumes",
-                isExpanded: $volumesExpanded
-            ) {
-                VStack(alignment: .leading, spacing: 10) {
-                    if !physicalDisks.isEmpty {
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text("Physical disks")
+    private var mountedVolumesCard: some View {
+        let volumes = visibleVolumes
+        return V2Card {
+            VStack(alignment: .leading, spacing: 0) {
+                IconSectionHeader(
+                    systemName: "externaldrive.connected.to.line.below",
+                    title: "Mounted volumes",
+                    tint: Theme.disk,
+                    accessibilityLabel: "Mounted volumes"
+                ) {
+                    Text(volumeCountLabel(volumes.count))
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.mutedInk)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+
+                if let volumeActionError {
+                    Divider().overlay(Theme.divider)
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(Theme.Font.micro)
+                            .foregroundStyle(Theme.warning)
+                            .accessibilityHidden(true)
+                        Text(volumeActionError)
+                            .font(Theme.Font.micro)
+                            .foregroundStyle(Theme.warning)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button {
+                            self.volumeActionError = nil
+                        } label: {
+                            Image(systemName: "xmark")
                                 .font(Theme.Font.micro.weight(.semibold))
                                 .foregroundStyle(Theme.mutedInk)
-                            ForEach(physicalDisks) { disk in
-                                PhysicalDiskActivityRow(
-                                    disk: disk,
-                                    isReady: viewModel.activitySnapshot.availability == .ready
-                                )
-                            }
+                                .frame(width: 20, height: 20)
+                                .v2InteractiveSurface()
                         }
-                        if !otherVolumes.isEmpty {
-                            Divider().overlay(Theme.divider)
-                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss error")
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                }
 
-                    if otherVolumes.isEmpty {
-                        if physicalDisks.isEmpty {
-                            Text("No additional volumes")
-                                .font(Theme.Font.caption)
-                                .foregroundStyle(Theme.mutedInk)
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Mounted volumes")
-                                .font(Theme.Font.micro.weight(.semibold))
-                                .foregroundStyle(Theme.mutedInk)
-                            ForEach(otherVolumes) { volume in
-                                VStack(spacing: 4) {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(volume.name)
-                                                .font(Theme.Font.subheadline.weight(.medium))
-                                            Text("\(volume.fileSystem) · \(volume.mountPoint)")
-                                                .font(Theme.Font.micro)
-                                                .foregroundStyle(Theme.mutedInk)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                        Text(Formatters.percent(volume.usage))
-                                            .font(Theme.Font.caption.weight(.medium))
-                                            .monospacedDigit()
-                                    }
-                                    LynxProgressBar(value: volume.usage, tint: Theme.disk, height: 4)
-                                }
+                Divider().overlay(Theme.divider)
+
+                if volumes.isEmpty {
+                    Text("No mounted volumes detected")
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(Theme.mutedInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(volumes.enumerated()), id: \.element.id) { index, volume in
+                            if index > 0 {
+                                Divider().overlay(Theme.divider)
                             }
+                            DiskVolumeRow(
+                                volume: volume,
+                                isEjecting: ejectingMountPoint == volume.mountPoint,
+                                anyEjectInFlight: ejectingMountPoint != nil,
+                                onReveal: {
+                                    DiskVolumeActions.revealInFinder(mountPoint: volume.mountPoint)
+                                },
+                                onEject: { ejectVolume(volume) }
+                            )
                         }
                     }
                 }
             }
         }
-        .frame(minHeight: 42, alignment: .top)
+    }
+
+    /// 异步执行外接可弹出卷的安全弹出，并更新内联状态反馈与容量列表。
+    private func ejectVolume(_ volume: DiskVolume) {
+        guard ejectingMountPoint == nil,
+              DiskVolumeActions.canEject(
+                mountPoint: volume.mountPoint,
+                isEjectable: volume.isEjectable
+              ) else {
+            return
+        }
+        ejectingMountPoint = volume.mountPoint
+        volumeActionError = nil
+        let mountPoint = volume.mountPoint
+        let isEjectable = volume.isEjectable
+
+        Task { @MainActor in
+            let result = await DiskVolumeActions.eject(
+                mountPoint: mountPoint,
+                isEjectable: isEjectable
+            )
+            ejectingMountPoint = nil
+            switch result {
+            case .success:
+                volumeActionError = nil
+                viewModel.requestRefreshAfterVolumeChange()
+            case .failure(.notEjectable):
+                volumeActionError = NSLocalizedString("This volume cannot be ejected.", comment: "")
+            case let .failure(.ejectFailed(message)):
+                volumeActionError = message
+            }
+        }
+    }
+
+    // MARK: - 实时读写活动双 Hero 卡
+
+    private var activityHeroRow: some View {
+        HStack(spacing: 8) {
+            V2Card {
+                DiskRateHero(
+                    label: "Read",
+                    rateText: formattedActivityRate(viewModel.activitySnapshot.readBytesPerSecond),
+                    iopsText: formattedActivityIOPS(viewModel.activitySnapshot.readOpsPerSecond),
+                    systemName: "arrow.down.circle",
+                    color: Theme.diskRead
+                )
+            }
+            V2Card {
+                DiskRateHero(
+                    label: "Write",
+                    rateText: formattedActivityRate(viewModel.activitySnapshot.writeBytesPerSecond),
+                    iopsText: formattedActivityIOPS(viewModel.activitySnapshot.writeOpsPerSecond),
+                    systemName: "arrow.up.circle",
+                    color: Theme.diskWrite
+                )
+            }
+        }
+    }
+
+    // MARK: - 读写活动趋势卡（含单行峰值与区间累计读写摘要）
+
+    private var activityTrendCard: some View {
+        let peaks = DiskViewModel.peakActivityRates(
+            read: viewModel.readHistoryResult,
+            write: viewModel.writeHistoryResult
+        )
+        return V2Card {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(
+                    alignment: .leading,
+                    spacing: V2LayoutPolicy.chartHeaderToPlot
+                ) {
+                    IconSectionHeader(
+                        systemName: "waveform.path.ecg",
+                        title: "Activity",
+                        tint: Theme.disk,
+                        accessibilityLabel: "Disk activity throughput"
+                    ) {
+                        HStack(spacing: 6) {
+                            DiskActivitySeriesLegend()
+                            LynxSegmentedPill(
+                                options: DiskViewModel.allowedActivityRanges,
+                                selection: viewModel.selectedActivityRange,
+                                title: \.rawValue,
+                                minItemWidth: 25,
+                                itemHeight: 19,
+                                onSelect: viewModel.selectActivityRange
+                            )
+                            .accessibilityLabel("Disk activity range")
+                        }
+                    }
+
+                    if peaks.read != nil || peaks.write != nil {
+                        HStack(spacing: 6) {
+                            Spacer(minLength: 0)
+                            Text(
+                                String(
+                                    format: NSLocalizedString("Peak R %@ · W %@", comment: ""),
+                                    peaks.read.map(Formatters.rate) ?? "—",
+                                    peaks.write.map(Formatters.rate) ?? "—"
+                                )
+                            )
+                            .font(Theme.Font.microMono)
+                            .foregroundStyle(Theme.mutedInk)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                        }
+                    }
+
+                    DiskActivityThroughputChart(
+                        read: viewModel.readHistoryResult,
+                        write: viewModel.writeHistoryResult
+                    )
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 9)
+                .padding(.bottom, 6)
+                .frame(height: peaks.read != nil || peaks.write != nil ? 148 : 136)
+
+                Divider().overlay(Theme.divider)
+
+                DiskActivityRangeTotalsStrip(totals: viewModel.selectedActivityTotals)
+            }
+        }
+    }
+
+    // MARK: - 读写进程排行卡（全量 All / Read / Write 排序，点击查看写入目标与会话累计）
+
+    private var processActivityCard: some View {
+        V2Card {
+            DiskProcessActivityCard(
+                usages: viewModel.processActivity,
+                availability: viewModel.processAttributionAvailability,
+                sortMode: viewModel.processSortMode,
+                onSelectSort: viewModel.selectProcessSortMode,
+                onSelect: { selectedProcess = $0 }
+            )
+        }
+    }
+
+    // MARK: - 物理磁盘实时吞吐卡
+
+    private var physicalDisksCard: some View {
+        V2Card {
+            VStack(alignment: .leading, spacing: 0) {
+                IconSectionHeader(
+                    systemName: "internaldrive",
+                    title: "Physical disks",
+                    tint: Theme.disk,
+                    accessibilityLabel: "Physical disks"
+                ) {
+                    Text(physicalDiskCountLabel(physicalDisks.count))
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.mutedInk)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+
+                Divider().overlay(Theme.divider)
+
+                if physicalDisks.isEmpty {
+                    Text(
+                        viewModel.activitySnapshot.availability == .unavailable
+                            ? "Physical disk telemetry unavailable"
+                            : "Collecting physical disk activity…"
+                    )
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Theme.mutedInk)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 10)
+                } else {
+                    VStack(spacing: 7) {
+                        ForEach(physicalDisks) { disk in
+                            PhysicalDiskActivityRow(
+                                disk: disk,
+                                isReady: viewModel.activitySnapshot.availability == .ready
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+            }
+        }
     }
 
     // MARK: - 展示辅助属性
 
-    private var disksAndVolumesSubtitle: String {
-        if physicalDisks.isEmpty {
-            return String(
-                format: NSLocalizedString("%lld mounted volumes", comment: ""),
-                viewModel.snapshot.volumes.count
-            )
+    /// 返回区分单复数的挂载卷数量文案（英文 `1 volume` / `N volumes`）。
+    private func volumeCountLabel(_ count: Int) -> String {
+        if count == 1 {
+            return NSLocalizedString("1 volume", comment: "")
         }
-        return String(
-            format: NSLocalizedString("%lld physical disks · %lld volumes", comment: ""),
-            physicalDisks.count,
-            viewModel.snapshot.volumes.count
-        )
+        return String(format: NSLocalizedString("%lld volumes", comment: ""), Int64(count))
+    }
+
+    /// 返回区分单复数的物理磁盘数量文案（英文 `1 disk` / `N disks`）。
+    private func physicalDiskCountLabel(_ count: Int) -> String {
+        if count == 1 {
+            return NSLocalizedString("1 disk", comment: "")
+        }
+        return String(format: NSLocalizedString("%lld disks", comment: ""), Int64(count))
     }
 
     private func formattedActivityRate(_ bytesPerSecond: Double) -> String {
@@ -496,6 +695,139 @@ struct DiskPanelView: View {
             )
         }
         return NSLocalizedString("Refresh disk capacity", comment: "")
+    }
+}
+
+// MARK: - 已挂载卷单行（Finder 打开与外接可弹出卷安全 Eject）
+
+private struct DiskVolumeRow: View {
+    let volume: DiskVolume
+    let isEjecting: Bool
+    let anyEjectInFlight: Bool
+    let onReveal: () -> Void
+    let onEject: () -> Void
+
+    @FocusState private var isRevealFocused: Bool
+    @FocusState private var isEjectFocused: Bool
+    @State private var isRevealHovered = false
+    @State private var isEjectHovered = false
+
+    private var canEject: Bool {
+        DiskVolumeActions.canEject(
+            mountPoint: volume.mountPoint,
+            isEjectable: volume.isEjectable
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(volume.name)
+                            .font(Theme.Font.caption.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        if let isInternal = volume.isInternal {
+                            Text(LocalizedStringKey(isInternal ? "Internal" : "External"))
+                                .font(Theme.Font.micro)
+                                .foregroundStyle(Theme.mutedInk)
+                        }
+                    }
+                    Text("\(volume.fileSystem) · \(volume.mountPoint)")
+                        .font(Theme.Font.microMono)
+                        .foregroundStyle(Theme.mutedInk)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 4)
+
+                Text(Formatters.percent(volume.usage))
+                    .font(Theme.Font.captionMono.weight(.semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .monospacedDigit()
+
+                Button(action: onReveal) {
+                    Image(systemName: "folder")
+                        .font(Theme.Font.micro.weight(.semibold))
+                        .foregroundStyle(isRevealHovered ? Theme.ink : Theme.secondaryInk)
+                        .frame(width: 22, height: 22)
+                        .v2InteractiveSurface()
+                        .background(isRevealHovered ? Theme.hoverFill : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                        .overlay {
+                            if isRevealFocused {
+                                RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                                    .stroke(Theme.selection, lineWidth: 2)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .focused($isRevealFocused)
+                .onHover { isRevealHovered = $0 }
+                .help(NSLocalizedString("Reveal in Finder", comment: ""))
+                .accessibilityLabel(
+                    String(
+                        format: NSLocalizedString("Reveal %@ in Finder", comment: ""),
+                        volume.name
+                    )
+                )
+
+                if canEject {
+                    Button(action: onEject) {
+                        Image(systemName: isEjecting ? "hourglass" : "eject")
+                            .font(Theme.Font.micro.weight(.semibold))
+                            .foregroundStyle(isEjectHovered ? Theme.disk : Theme.secondaryInk)
+                            .frame(width: 22, height: 22)
+                            .v2InteractiveSurface()
+                            .background(isEjectHovered ? Theme.hoverFill : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                            .overlay {
+                                if isEjectFocused {
+                                    RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                                        .stroke(Theme.selection, lineWidth: 2)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(anyEjectInFlight)
+                    .focused($isEjectFocused)
+                    .onHover { isEjectHovered = $0 }
+                    .help(NSLocalizedString("Eject volume", comment: ""))
+                    .accessibilityLabel(
+                        String(
+                            format: NSLocalizedString("Eject %@", comment: ""),
+                            volume.name
+                        )
+                    )
+                }
+            }
+
+            LynxProgressBar(value: volume.usage, tint: Theme.disk, height: 4)
+
+            HStack {
+                Text(
+                    String(
+                        format: NSLocalizedString("%@ of %@", comment: ""),
+                        Formatters.bytes(volume.usedBytes),
+                        Formatters.bytes(volume.totalBytes)
+                    )
+                )
+                Spacer()
+                Text(
+                    String(
+                        format: NSLocalizedString("%@ free", comment: ""),
+                        Formatters.bytes(volume.freeBytes)
+                    )
+                )
+            }
+            .font(Theme.Font.microMono)
+            .foregroundStyle(Theme.mutedInk)
+            .monospacedDigit()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 }
 
@@ -629,6 +961,8 @@ private struct DiskActivityRangeTotalsStrip: View {
 private struct DiskProcessActivityCard: View {
     let usages: [DiskProcessProvider.Usage]
     let availability: DiskProcessAttributionAvailability
+    let sortMode: DiskProcessSortMode
+    let onSelectSort: (DiskProcessSortMode) -> Void
     let onSelect: (DiskProcessProvider.Usage) -> Void
 
     var body: some View {
@@ -642,10 +976,27 @@ private struct DiskProcessActivityCard: View {
                 HStack(spacing: 6) {
                     RankingOverflowHint(
                         rowCount: usages.count,
-                        visibleRowCount: 3
+                        visibleRowCount: 4
                     )
+                    LynxSegmentedPill(
+                        options: DiskProcessSortMode.allCases,
+                        selection: sortMode,
+                        title: \.rawValue,
+                        minItemWidth: 34,
+                        itemHeight: 19,
+                        onSelect: onSelectSort
+                    )
+                    .accessibilityLabel("Sort disk processes")
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Text("Process")
                     Label("Current user", systemImage: "person")
-                        .font(Theme.Font.micro.weight(.medium))
+                        .font(Theme.Font.micro)
                         .foregroundStyle(Theme.mutedInk)
                         .help(
                             NSLocalizedString(
@@ -654,29 +1005,27 @@ private struct DiskProcessActivityCard: View {
                             )
                         )
                 }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 27)
-
-            HStack(spacing: 6) {
-                Text("Process")
                 Spacer()
                 Text("Read")
+                    .foregroundStyle(sortMode == .read ? Theme.diskRead : Theme.mutedInk)
+                    .fontWeight(sortMode == .read ? .semibold : .regular)
                     .frame(width: 65, alignment: .trailing)
                 Text("Write")
+                    .foregroundStyle(sortMode == .write ? Theme.diskWrite : Theme.mutedInk)
+                    .fontWeight(sortMode == .write ? .semibold : .regular)
                     .frame(width: 65, alignment: .trailing)
             }
             .font(Theme.Font.micro)
             .foregroundStyle(Theme.mutedInk)
             .padding(.horizontal, 10)
-            .frame(height: 17)
+            .frame(height: 18)
 
             Divider().overlay(Theme.divider)
 
             if availability == .ready, !usages.isEmpty {
                 ScrollableProcessRanking(
                     rowCount: usages.count,
-                    visibleRowCount: 3,
+                    visibleRowCount: 4,
                     rowHeight: 25
                 ) {
                     ForEach(usages) { usage in
@@ -694,7 +1043,7 @@ private struct DiskProcessActivityCard: View {
                     .accessibilityLabel(emptyStateText)
             }
         }
-        .frame(height: 119, alignment: .top)
+        .frame(height: 148, alignment: .top)
     }
 
     private var emptyStateText: LocalizedStringKey {

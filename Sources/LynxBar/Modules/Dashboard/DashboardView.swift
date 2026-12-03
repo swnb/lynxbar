@@ -151,7 +151,13 @@ struct DashboardView: View {
                 case .gpu:
                     GPUPanelView(viewModel: gpu, thermalSnapshot: thermal.snapshot)
                 case .battery:
-                    BatteryPanelView(viewModel: battery, accessoryPower: accessoryPower)
+                    BatteryPanelView(
+                        viewModel: battery,
+                        accessoryPower: accessoryPower,
+                        processViewModel: process,
+                        onOpenCPU: { selection = .cpu },
+                        onOpenSettings: { selection = .settings }
+                    )
                 case .aiUsage:
                     AIUsagePanelView(viewModel: aiUsage, selection: $selection)
                 case .settings:

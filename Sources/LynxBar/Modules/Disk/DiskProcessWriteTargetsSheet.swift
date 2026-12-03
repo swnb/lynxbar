@@ -7,13 +7,14 @@ final class DiskProcessWriteTargetsViewModel: ObservableObject {
     @Published private(set) var snapshot: ProcessWriteTargetSnapshot?
     @Published private(set) var copiedPath: String?
 
-    let process: DiskProcessProvider.Usage
+    private(set) var process: DiskProcessProvider.Usage
 
     private let inspector: @Sendable (Int32, [String: ProcessWriteTarget]) async -> ProcessWriteTargetSnapshot
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
     private var previousTargetsByPath: [String: ProcessWriteTarget] = [:]
     private var task: Task<Void, Never>?
     private var copyResetTask: Task<Void, Never>?
+    private var inspectionGeneration: UInt64 = 0
 
     /// 创建指定进程的写入目标检查视图模型。
     init(
@@ -38,13 +39,15 @@ final class DiskProcessWriteTargetsViewModel: ObservableObject {
     /// 启动按需轮询：立即抓取首帧并每隔 2 秒更新可写文件与增长状态。
     func start() {
         guard task == nil else { return }
+        inspectionGeneration &+= 1
+        let generation = inspectionGeneration
         let pid = process.pid
         task = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
+                guard let self, self.inspectionGeneration == generation else { return }
                 let prior = self.previousTargetsByPath
                 let next = await self.inspector(pid, prior)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.inspectionGeneration == generation else { return }
                 self.snapshot = next
                 self.previousTargetsByPath = Dictionary(
                     uniqueKeysWithValues: next.targets.map { ($0.path, $0) }
@@ -62,8 +65,20 @@ final class DiskProcessWriteTargetsViewModel: ObservableObject {
         }
     }
 
+    /// 当弹窗复用并切换到另一进程身份时，终止旧 PID 轮询、清空旧快照并立即切换目标进程重启抓取。
+    func retarget(to nextProcess: DiskProcessProvider.Usage) {
+        guard nextProcess.identity != process.identity else { return }
+        stop()
+        process = nextProcess
+        snapshot = nil
+        copiedPath = nil
+        previousTargetsByPath = [:]
+        start()
+    }
+
     /// 关闭检查面板时立即终止轮询任务与复制反馈计时器。
     func stop() {
+        inspectionGeneration &+= 1
         task?.cancel()
         task = nil
         copyResetTask?.cancel()
@@ -99,17 +114,37 @@ final class DiskProcessWriteTargetsViewModel: ObservableObject {
     }
 }
 
-/// 进程磁盘写入目标检查弹窗，展示工作目录与当前打开的可写常规文件句柄。
+/// 进程磁盘写入目标检查弹窗，展示实时速率、本次会话单调累计读写总量、工作目录与当前打开的可写常规文件句柄。
 struct DiskProcessWriteTargetsSheet: View {
+    let process: DiskProcessProvider.Usage
+    let sessionStartedAt: Date?
+
     @StateObject private var viewModel: DiskProcessWriteTargetsViewModel
+    @State private var highWaterReadBytes: UInt64
+    @State private var highWaterWriteBytes: UInt64
     @Environment(\.dismiss) private var dismiss
 
-    /// 为选中的磁盘读写进程构造写入目标检查弹窗。
+    /// 为选中的磁盘读写进程构造写入目标检查弹窗，并同步支持传入实时会话累计字节与起始时间。
     @MainActor
-    init(process: DiskProcessProvider.Usage) {
+    init(
+        process: DiskProcessProvider.Usage,
+        sessionStartedAt: Date? = nil
+    ) {
+        self.process = process
+        self.sessionStartedAt = sessionStartedAt
         _viewModel = StateObject(
             wrappedValue: DiskProcessWriteTargetsViewModel(process: process)
         )
+        _highWaterReadBytes = State(initialValue: process.sessionReadBytes)
+        _highWaterWriteBytes = State(initialValue: process.sessionWriteBytes)
+    }
+
+    private var displayedSessionReadBytes: UInt64 {
+        max(highWaterReadBytes, process.sessionReadBytes)
+    }
+
+    private var displayedSessionWriteBytes: UInt64 {
+        max(highWaterWriteBytes, process.sessionWriteBytes)
     }
 
     var body: some View {
@@ -118,6 +153,9 @@ struct DiskProcessWriteTargetsSheet: View {
             Divider().overlay(Theme.divider)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    if displayedSessionReadBytes > 0 || displayedSessionWriteBytes > 0 || sessionStartedAt != nil {
+                        sessionTotalsCard
+                    }
                     if let cwd = viewModel.snapshot?.currentWorkingDirectory {
                         workingDirectoryCard(cwd: cwd)
                     }
@@ -129,33 +167,44 @@ struct DiskProcessWriteTargetsSheet: View {
             Divider().overlay(Theme.divider)
             footer
         }
-        .frame(width: 460, height: 440)
+        .frame(width: 460, height: 460)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
         .onAppear { viewModel.start() }
         .onDisappear { viewModel.stop() }
+        .onChange(of: process.identity) { _, _ in
+            highWaterReadBytes = process.sessionReadBytes
+            highWaterWriteBytes = process.sessionWriteBytes
+            viewModel.retarget(to: process)
+        }
+        .onChange(of: process.sessionReadBytes) { _, next in
+            highWaterReadBytes = max(highWaterReadBytes, next)
+        }
+        .onChange(of: process.sessionWriteBytes) { _, next in
+            highWaterWriteBytes = max(highWaterWriteBytes, next)
+        }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
-            ApplicationProcessIconView(pid: viewModel.process.pid, size: 28)
+            ApplicationProcessIconView(pid: process.pid, size: 28)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(viewModel.process.name)
+                    Text(process.name)
                         .font(Theme.Font.title3.weight(.semibold))
                         .lineLimit(1)
-                    Text("PID \(viewModel.process.pid)")
+                    Text("PID \(process.pid)")
                         .font(Theme.Font.microMono)
                         .foregroundStyle(Theme.mutedInk)
                 }
                 HStack(spacing: 10) {
                     Label(
-                        Formatters.rate(viewModel.process.readBytesPerSecond),
+                        Formatters.rate(process.readBytesPerSecond),
                         systemImage: "arrow.down.circle"
                     )
                     .foregroundStyle(Theme.diskRead)
                     Label(
-                        Formatters.rate(viewModel.process.writeBytesPerSecond),
+                        Formatters.rate(process.writeBytesPerSecond),
                         systemImage: "arrow.up.circle"
                     )
                     .foregroundStyle(Theme.diskWrite)
@@ -169,6 +218,54 @@ struct DiskProcessWriteTargetsSheet: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+    }
+
+    /// 展示本次磁盘归因会话内该进程的单调累计读写总量，进程转空闲或退出后保持高水位不回退。
+    private var sessionTotalsCard: some View {
+        V2Card {
+            VStack(alignment: .leading, spacing: 6) {
+                IconSectionHeader(
+                    systemName: "chart.bar.doc.horizontal",
+                    title: "Session I/O totals",
+                    tint: Theme.disk,
+                    accessibilityLabel: "Session disk I/O totals"
+                ) {
+                    if let sessionStartedAt {
+                        Text(
+                            String(
+                                format: NSLocalizedString("Since %@", comment: ""),
+                                Formatters.clockTime(sessionStartedAt)
+                            )
+                        )
+                        .font(Theme.Font.microMono)
+                        .foregroundStyle(Theme.mutedInk)
+                        .monospacedDigit()
+                    }
+                }
+                HStack(spacing: 16) {
+                    HStack(spacing: 4) {
+                        Text("Read")
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(Theme.secondaryInk)
+                        Text(Formatters.bytes(displayedSessionReadBytes))
+                            .font(Theme.Font.captionMono.weight(.semibold))
+                            .foregroundStyle(Theme.diskRead)
+                            .monospacedDigit()
+                    }
+                    HStack(spacing: 4) {
+                        Text("Write")
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(Theme.secondaryInk)
+                        Text(Formatters.bytes(displayedSessionWriteBytes))
+                            .font(Theme.Font.captionMono.weight(.semibold))
+                            .foregroundStyle(Theme.diskWrite)
+                            .monospacedDigit()
+                    }
+                    Spacer()
+                }
+            }
+            .padding(10)
+        }
     }
 
     private func workingDirectoryCard(cwd: String) -> some View {

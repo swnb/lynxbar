@@ -63,11 +63,11 @@
 
 - **CPU**：顶部 `RangePicker(1m / 1h / 5h / 1d)` 同时联动总负载趋势图与「近期大头应用」归因榜；Hero 区合并展示瞬时总 `%CPU`、异构核心拓扑摘要（如 `12 cores · 6P + 6E`）、紧凑 `Load 1m / Uptime` 与异常热状态醒目胶囊；下半区以 `LynxSegmentedPill` 清晰切换 **分布 B（`Recent` 近期大头应用：窗口平均占比、累计 CPU 时间、诚实观测覆盖度、点击打开 `CPUAppAttributionSheet`）** 与 **分布 A（`Live` 此刻瞬时：支持 `Apps / PIDs` 切换并衔接 `ProcessRemediationSheet`）**；底部 Cores 卡在 `IODeviceTree:/cpus` 与 `sysctl hw.perflevel*` 交叉验证通过时按 `P-Cores / E-Cores` 分组展示（验证失败时诚实回退为统一核心网格）。
 - **Memory**：以 macOS 事件驱动的 memory pressure 作为首要状态，默认选中 `1h` 观察窗；首屏显式呈现 5 段内存构成条（`App / Wired / Compressed / Cached / Free`，直观反映可回收缓存与可用余量）；趋势卡支持 `Usage / Swap` 双视角切换（复用常驻采样的 `.memorySwapUsed` 序列与 `BytesHistoryChart`），下方展示 `Swap used / swapTotal` 与 `Compressed (% of RAM)`；内存大头榜彻底移除越界的 CPU 排序切换，改为纯内存维度的 `Apps / PIDs` 切换（默认按应用聚合合并多进程 Helper，点击应用行打开 `MemoryAppDetailSheet` 展示内存占比、活跃子进程并衔接安全退出）。
-- **Disk**：首屏同页融合“慢变量容量 + 快变量读写活动”——顶部聚焦根挂载点 `/` 的 `used / free / total` 与健康状态，紧接物理磁盘实时读取/写入速率与 IOPS、读写吞吐趋势（独立 `1m / 1h / 5h / 1d` 范围 + 区间累计读/写总量，读取青绿带面积填充、写入琥珀实线）与当前用户进程磁盘读写排行（点击进程行可按需打开「写入目标」Sheet 查看该进程当前持有的可写常规文件句柄与工作目录）；下滑查看 Trash-safe `DiskCleanup`（`Review Files…`，空间紧张时自动置顶至容量卡正下方）、独立低频采样（默认 10 分钟，可选 1 小时 / 1 天）的容量趋势（`1h / 1d / 1w`），以及折叠的 `Disks & volumes`（物理盘明细 + 其余挂载卷）。
+- **Disk**：顶部通过 `LynxSegmentedPill` 拆分为 **Storage（空间与卷）** 与 **Activity（实时读写活动）** 双子视角，避免双时间轴同屏打架——`Storage` 聚焦根挂载点 `/` 的 `used / free / total`、APFS 可清除空间（`volumeAvailableCapacityForImportantUsageKey`，差值 ≥ 1 GiB 时透明提示与 Finder 可用空间差异）、Trash-safe `DiskCleanup`（`Review Files…` + 零 TCC 遍历的 `Open Trash`）、低频容量趋势（`1h / 1d / 1w`，保留 `Sampling schedule`）及全卷列表（支持 `Reveal in Finder` 与外接可弹出非根卷异步 `Eject`）；`Activity` 聚焦物理磁盘读写速率与 IOPS、趋势图 + 区间峰值（`Peak R … · W …`）与累计读/写总量、全量 `All / Read / Write` 可排序进程磁盘 I/O 榜（按 `ProcessIdentity` 维护单调会话累计字节数，点击打开 `DiskProcessWriteTargetsSheet` 展示实时速率、会话累计 I/O、工作目录与可写常规文件句柄）以及物理磁盘明细。
 - **Network**：聚焦系统默认路由所对应的主物理接口，经 `SCNetworkInterfaceCopyAll()` 准确区分介质类型与图标（`Wi-Fi` / `Ethernet` / `USB` / `Bridge` / `VPN` / `Interface`），展示下载 / 上传速率、双方向趋势与区间峰值条（`Peak ↓ … · ↑ …`，下载固定青色实线配柔和面积填充 `areaOpacity: 0.15`、上传固定琥珀/黄色实线 `areaOpacity: 0`）、`1m / 1h / 5h / 1d` 范围、区间累计流量卡（绑定真实主接口图标）；进程流量榜支持 `All / Down / Up` 排序并累积本次会话每 PID 字节数（PID 复用自动清零），点击进程行打开应用内 `NetworkProcessDetailSheet`（展示实时速率、会话累计、按需单次读取的可执行路径并衔接 `ProcessRemediationSheet`）；主接口卡在检测到活跃 VPN 隧道时展示 `VPN` 徽章与口径提示，并在主接口存在 IPv6 地址时提供可一键复制的 `IPv6` 行，连同 `Public IP`（默认关闭的 opt-in 查询）、`Private IP`、`MAC` 与折叠 `Interfaces`。
 - **GPU / Battery / Thermal / AccessoryPower（V2 后扩展）**：
-  - `GPU`：GPU 利用率与硬件状态趋势，配合热状态上下文。
-  - `Battery`：电池电量、充放电功耗与健康信息，并集成 `AccessoryPower`（自动发现已连接的 macOS 蓝牙耳机 / AirPods / 妙控与 HID 外设 / 游戏手柄，并支持 opt-in 标准 BLE `180F` 与已信任 USB/同 Wi-Fi iPhone & iPad 电量）；同时由零轮询 `PowerSourceNotificationMonitor`（`IOPSNotificationCreateRunLoopSource`）监听系统电源事件，即便关闭电池后台定时采样也能在任意 Tab 实时更新底部 `Battery` 充电图标。
+  - `GPU`：接入 `.gpuUsage` 有界持久化历史与 `RangePicker(1m / 1h / 5h / 1d)` + 区间峰值标签；优先解析 Apple Silicon `IOAccelerator` 的 `"In use system memory"`、`"Alloc system memory"` 与 `"gpu-core-count"`（保留 `"In use system memory (driver)"` 兼容回退），首屏可视化 GPU 内存进度条与全部检测到的 Metal 设备明细，配合热状态上下文。
+  - `Battery`：以公开 `IOPSCopyPowerSourcesInfo` 为权威主链路，附加只读可降级 `AppleSmartBattery` 硬件诊断层（有符号 64 位补码电流计算的实时充放电功率、Apple Silicon 整机功耗、适配器额定瓦数、循环次数、最大容量百分比与可选电池温度）；接入 `.batteryLevel` 有界持久化历史与 `RangePicker(1h / 5h / 1d)` + 窗口净电量变化角标，复用 P0 零轮询 `PowerSourceNotificationMonitor`（`IOPSNotificationCreateRunLoopSource`）在电源状态变更时顺手记录样本而不增加轮询功耗；内置 `LynxProgressBar`、macOS 系统电池设置快捷入口、复用 P0 近期 CPU 归因的 `Top energy consumers` 摘要与一键跳转 CPU，并集成带设置引导的 `AccessoryPower`（macOS 蓝牙/AirPods/HID/手柄及 opt-in BLE 与 iPhone/iPad 电量）。
   - `Thermal`：基于系统公开热状态通知（`ProcessInfo.thermalState`）的订阅驱动状态，纳入 `SystemHealthEvaluator` 评估，不构造虚假数值轮询。
 - **Settings**：集中管理菜单栏模式、监控周期（实时刷新 `1 / 2 / 5 / 10` 秒、`CPU top apps history` 后台归因 `Off / 30s / 1m / 5m`、AI 额度、磁盘容量、`Public IP refresh`（在关闭 `Show public IP` 时联动禁用并提示）、Battery/GPU 后台更新）、模块开关、隐私、进程采集行数（`5–20` 步长 `5` Stepper）、登录启动、外观偏好（`System / Dark / Light`）以及底部 `Application` 操作卡（版本号、`About LynxBar`、`Quit LynxBar`）。
 - **AI Quota（Opt-in）**：面向 Claude、OpenAI Codex 与 Antigravity 的多服务商订阅配额监控能力（`AIUsageProvider` / `CodexBarUsageProvider` 适配 [`CodexBarCore`](https://github.com/steipete/CodexBar) MIT，显式关闭浏览器 Cookie 抓取）已落地，支持独立按服务商开关与多卡片同屏展示，设计参见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)。
@@ -100,9 +100,11 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **Memory capacity used** | `(active + wired + compressed) / hw.memsize` | `host_statistics64`、`host_page_size`、`hw.memsize` | macOS memory pressure |
 | **Memory pressure** | 系统发布的 `normal / warning / critical` 事件；首次事件前为 `unknown` | `DispatchSource.makeMemoryPressureSource` | 自定义容量阈值 |
 | **Swap** | 当前 `used / total` | `vm.swapusage` | 物理内存占用 |
-| **Disk capacity** | 根挂载点 `/` 的 `total`、`available` 与 `used`（`used = total - available`） | `getmntinfo` 真实文件系统记录 | 吞吐、IOPS、读写延迟 |
+| **Disk capacity** | 根挂载点 `/` 的 `total`、`available`、`used`（`used = total - available`）与可选 APFS `volumeAvailableCapacityForImportantUsageKey` 可清除余量提示 | `getmntinfo` 真实文件系统记录 + `URL.resourceValues` | 吞吐、IOPS、读写延迟 |
 | **Disk activity & IOPS** | 全部真实物理块设备（排除 `.dmg`/RAM disk 等虚拟介质）相邻采样间的 64 位读写字节与操作计数差值 / 实际采样间隔；热插拔或回退时重建单盘基线 | IOKit `IOBlockStorageDriver` (`Statistics`) + `IOMedia` | 单文件写入速率、SSD SMART 寿命 |
-| **Disk process I/O & write targets** | 当前登录用户进程的累计磁盘读写字节差值速率，以及按需点击单进程时其当前持有的可写常规文件句柄（`FWRITE` + `S_IFREG`）与工作目录 | `libproc`（`proc_pid_rusage` / `RUSAGE_INFO_V4`、`PROC_PIDLISTFDS`、`PROC_PIDFDVNODEPATHINFO`、`PROC_PIDVNODEPATHINFO`） | `root`/系统守护进程 I/O、极短命临时文件、单文件 MB/s |
+| **Disk process I/O & write targets** | 当前登录用户进程的累计磁盘读写字节差值速率、`ProcessIdentity` 级本次会话累计字节，以及按需点击单进程时其当前持有的可写常规文件句柄（`FWRITE` + `S_IFREG`）与工作目录 | `libproc`（`proc_pid_rusage` / `RUSAGE_INFO_V4`、`PROC_PIDLISTFDS`、`PROC_PIDFDVNODEPATHINFO`、`PROC_PIDVNODEPATHINFO`） | `root`/系统守护进程 I/O、极短命临时文件、单文件 MB/s |
+| **GPU utilization & memory** | `Device Utilization %` / `Renderer` / `Tiler` 利用率（`.gpuUsage` 4 层有界持久化）、在用显存（优先 `"In use system memory"`，回退 `"In use system memory (driver)"`）、已分配显存（`"Alloc system memory"`）与核心数（`"gpu-core-count"`） | IOKit `IOAccelerator` + `MTLCopyAllDevices()` | 逐进程 GPU 算力归因 |
+| **Battery state & hardware telemetry** | 公开电源电量/状态/估算时间（权威主源，`.batteryLevel` 零轮询持久化），附加只读可降级循环次数、最大容量比例、有符号充放电功率、整机功耗与适配器瓦数 | `IOPSCopyPowerSourcesInfo` + `IOPSNotificationCreateRunLoopSource` + 可选 IOKit `AppleSmartBattery` | 逐应用精确瓦数耗电 |
 | **Network rate** | 同一主接口相邻累计 byte counter 差值 / 实际采样间隔；接口切换时重建 baseline | `sysctl`（`IFMIB_IFDATA` / `ifmibdata`，64 位字节计数）+ `getifaddrs`（地址 / MAC / flags） | 所有接口总流量、网络质量 |
 | **CPU core topology** | Apple Silicon P-Core / E-Core 数量与逐核归属（交叉校验通过才分组，否则仅展示核数摘要并回退统一网格） | `sysctlbyname(hw.perflevel*)` + IOKit `IODeviceTree:/cpus`（`logical-cpu-id` / `cluster-type`） | 猜测索引顺序 |
 | **Primary interface** | 优先取默认 IPv4 路由的 `PrimaryInterface`；否则从 up、running、有地址的物理接口中按名称确定性选择；结合 `SCNetworkInterfaceCopyAll` 分类介质 | `SystemConfiguration` + `getifaddrs` | 永远固定为 `en0` 或硬编码 Wi-Fi |
@@ -157,7 +159,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 
 ### 6.3 时间范围与 Warm-Up 语义
 
-- **可用范围**：`CPU / Memory / Network` 支持 `1m / 1h / 5h / 1d`；`Disk` 支持 `1h / 1d / 1w`；`Overview` 主趋势固定最近 60 秒。
+- **可用范围**：`CPU / Memory / Network / GPU` 与 `Disk Activity` 支持 `1m / 1h / 5h / 1d`；`Battery` 支持 `1h / 5h / 1d`；`Disk Storage` 容量支持 `1h / 1d / 1w`；`Overview` 主趋势固定最近 60 秒。
 - **严格时间边界**：查询严格基于 `[now - range.duration, now]` 的真实时间戳窗口，不按样本个数猜测时长，不插值、不回填未运行期间的数据。真实时间跨度覆盖不足目标范围 `90%` 时，界面明确显示 warming up 与实际 available duration。
 
 ---
