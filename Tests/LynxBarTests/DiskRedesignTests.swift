@@ -36,11 +36,17 @@ final class DiskRedesignTests: XCTestCase {
         XCTAssertEqual(aboveThreshold.purgeableHintBytes, 35 * oneGiB)
     }
 
-    func testDiskVolumeActionsEjectGuardRejectsRootSystemAndNonEjectableVolumes() async {
+    func testDiskVolumeActionsEjectGuardRejectsRootSystemRelativeCaseAndSymlinkBypasses() async throws {
         XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "/", isEjectable: true))
         XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "///", isEjectable: true))
         XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "", isEjectable: true))
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: ".", isEjectable: true))
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "foo", isEjectable: true))
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "~", isEjectable: true))
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "/System", isEjectable: true))
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "/System/Volumes/..", isEjectable: true))
         XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "/System/Volumes/Data", isEjectable: true))
+        XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "/system/volumes/data", isEjectable: true))
         XCTAssertFalse(DiskVolumeActions.canEject(mountPoint: "/Volumes/BackupSSD", isEjectable: false))
         XCTAssertTrue(DiskVolumeActions.canEject(mountPoint: "/Volumes/BackupSSD", isEjectable: true))
 
@@ -52,13 +58,93 @@ final class DiskRedesignTests: XCTestCase {
         }
 
         let systemResult = await DiskVolumeActions.eject(
-            mountPoint: "/System/Volumes/Data",
+            mountPoint: "/system/volumes/data",
             isEjectable: true
         )
         if case .failure(.notEjectable) = systemResult {
-            // Expected rejection for system volume
+            // Expected rejection for case-variant system volume
         } else {
             XCTFail("Expected .failure(.notEjectable) for system volume, got \(systemResult)")
+        }
+
+        // Symlink pointing to "/" must also be rejected after symlink resolution
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LynxBarEjectSymlinkTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let rootSymlink = tempDir.appendingPathComponent("FakeExternal")
+        try FileManager.default.createSymbolicLink(atPath: rootSymlink.path, withDestinationPath: "/")
+
+        let symlinkResult = await DiskVolumeActions.eject(mountPoint: rootSymlink.path, isEjectable: true)
+        if case .failure(.notEjectable) = symlinkResult {
+            // Expected rejection after resolving symlink to "/"
+        } else {
+            XCTFail("Expected .failure(.notEjectable) for symlink to root, got \(symlinkResult)")
+        }
+    }
+
+    func testDiskProcessBeginAttemptAndWriteTargetsRetargetWorkCleanly() async {
+        var tracker = DiskProcessAttributionTracker()
+        let t0 = Date(timeIntervalSince1970: 1_760_650_000)
+        XCTAssertTrue(tracker.beginAttempt(at: t0, minimumInterval: 2))
+        tracker.cancelAttempt()
+        XCTAssertFalse(tracker.beginAttempt(at: t0.addingTimeInterval(1), minimumInterval: 2))
+        // Backward wall-clock step must NOT throttle sampling
+        XCTAssertTrue(tracker.beginAttempt(at: t0.addingTimeInterval(-30), minimumInterval: 2))
+        tracker.cancelAttempt()
+
+        let procA = DiskProcessProvider.Usage(
+            identity: ProcessProvider.ProcessIdentity(pid: 801, startTime: 10),
+            name: "ProcA",
+            readBytesPerSecond: 100,
+            writeBytesPerSecond: 200
+        )
+        let procB = DiskProcessProvider.Usage(
+            identity: ProcessProvider.ProcessIdentity(pid: 802, startTime: 20),
+            name: "ProcB",
+            readBytesPerSecond: 300,
+            writeBytesPerSecond: 400
+        )
+        let recordedPIDs = DiskTestLockedBox<[Int32]>([])
+        let sheetVM = DiskProcessWriteTargetsViewModel(
+            process: procA,
+            inspector: { pid, _ in
+                recordedPIDs.withLock { $0.append(pid) }
+                return ProcessWriteTargetSnapshot(
+                    pid: pid,
+                    state: .ready,
+                    currentWorkingDirectory: "/tmp/\(pid)",
+                    targets: [],
+                    sampledAt: t0
+                )
+            },
+            sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
+        )
+
+        sheetVM.start()
+        for _ in 0..<200 where sheetVM.snapshot?.pid != 801 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(sheetVM.snapshot?.pid, 801)
+
+        sheetVM.retarget(to: procB)
+        for _ in 0..<200 where sheetVM.snapshot?.pid != 802 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        sheetVM.stop()
+
+        XCTAssertEqual(sheetVM.process.pid, 802)
+        XCTAssertEqual(sheetVM.snapshot?.pid, 802)
+        XCTAssertTrue(recordedPIDs.withLock { $0.contains(801) && $0.contains(802) })
+    }
+
+    func testLiveDiskProviderMarksRootBrowsableAndHidesSystemDontBrowseVolumes() {
+        let snapshot = DiskProvider.sample()
+        if let primary = snapshot.primaryVolume, primary.mountPoint == "/" {
+            XCTAssertTrue(primary.isBrowsable)
+        }
+        for volume in snapshot.volumes where volume.mountPoint.hasPrefix("/System/Volumes/") {
+            XCTAssertFalse(volume.isBrowsable, "OS firmware mount \(volume.mountPoint) should not be marked browsable")
         }
     }
 

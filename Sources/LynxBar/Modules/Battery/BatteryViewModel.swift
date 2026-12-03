@@ -46,8 +46,12 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
     private var samplingGeneration: UInt64 = 0
     /// 仅由选窗切换或状态清空递增的代次，防止并发历史查询乱序回写覆盖最新状态。
     private var rangeSelectionGeneration: UInt64 = 0
-    /// 当前窗口已提交的最新查询时间戳，防止早发起的异步查询晚返回覆盖更新结果。
-    private var lastCommittedRangeQueryAt: Date?
+    /// 单调递增查询序号（独立于系统墙钟，抵御 NTP 回拨与 `selectRange`/`apply` 乱序互踩）。
+    private var latestQuerySequence: UInt64 = 0
+    /// 当前窗口最近一次已提交的查询序号。
+    private var lastCommittedQuerySequence: UInt64 = 0
+    /// 串行链接异步历史写入/查询任务，保证持久化归档严格按采样提交顺序写入。
+    private var pendingHistoryTask: Task<Void, Never>?
 
     /// 初始化内置电池视图模型，支持前台实时采样、可选低频后台定时更新与零额外轮询的 `.batteryLevel` 持久化历史。
     init(
@@ -132,16 +136,20 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         scheduleLoop(initialWait: nil)
     }
 
-    /// 切换内置电池电量趋势时间窗口（`1h / 5h / 1d`），仅在选窗代次未过期时提交持久化历史查询结果。
+    /// 切换内置电池电量趋势时间窗口（`1h / 5h / 1d`），按单调查询序号与选窗代次防止乱序回写。
     func selectRange(_ range: HistoryRange) {
         guard Self.allowedRanges.contains(range) else { return }
         selectedRange = range
         rangeSelectionGeneration &+= 1
-        lastCommittedRangeQueryAt = nil
+        latestQuerySequence &+= 1
         let selectionGen = rangeSelectionGeneration
+        let querySeq = latestQuerySequence
+        lastCommittedQuerySequence = 0
         let queryNow = now()
 
-        Task { [weak self] in
+        let previousTask = pendingHistoryTask
+        pendingHistoryTask = Task { [weak self] in
+            await previousTask?.value
             guard let self else { return }
             let queried = await self.historyStore.query(
                 .batteryLevel,
@@ -149,15 +157,16 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
                 now: queryNow
             )
             guard self.rangeSelectionGeneration == selectionGen,
-                  self.selectedRange == range else {
+                  self.selectedRange == range,
+                  querySeq >= self.lastCommittedQuerySequence else {
                 return
             }
-            self.lastCommittedRangeQueryAt = queryNow
+            self.lastCommittedQuerySequence = querySeq
             self.historyResult = queried
         }
     }
 
-    /// 安装最新 `BatterySnapshot` 并提交观测时间戳；若存在有效内置电池电量则异步写入 `.batteryLevel` 持久化历史并刷新趋势窗口。
+    /// 安装最新 `BatterySnapshot` 并提交观测时间戳；若存在有效内置电池电量则串行异步写入 `.batteryLevel` 持久化历史并刷新趋势窗口。
     func apply(_ next: BatterySnapshot, at timestamp: Date) {
         snapshot = next
         lastNumericSampleAt = timestamp
@@ -165,7 +174,7 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
 
         guard next.availability == .available else {
             rangeSelectionGeneration &+= 1
-            lastCommittedRangeQueryAt = nil
+            lastCommittedQuerySequence = 0
             historyResult = .empty(selectedRange)
             return
         }
@@ -175,8 +184,12 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         }
         let range = selectedRange
         let selectionGen = rangeSelectionGeneration
+        latestQuerySequence &+= 1
+        let querySeq = latestQuerySequence
 
-        Task { [weak self] in
+        let previousTask = pendingHistoryTask
+        pendingHistoryTask = Task { [weak self] in
+            await previousTask?.value
             guard let self else { return }
             if let validLevel {
                 await self.historyStore.record(.batteryLevel, value: validLevel, at: timestamp)
@@ -188,13 +201,11 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
             )
             guard self.snapshot.availability == .available,
                   self.rangeSelectionGeneration == selectionGen,
-                  self.selectedRange == range else {
+                  self.selectedRange == range,
+                  querySeq >= self.lastCommittedQuerySequence else {
                 return
             }
-            if let committedAt = self.lastCommittedRangeQueryAt, timestamp < committedAt {
-                return
-            }
-            self.lastCommittedRangeQueryAt = timestamp
+            self.lastCommittedQuerySequence = querySeq
             self.historyResult = queried
         }
     }

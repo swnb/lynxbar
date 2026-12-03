@@ -55,14 +55,19 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
     private var isRunning = false
     private var samplingGeneration: UInt64 = 0
     private var capacityRangeGeneration: UInt64 = 0
+    private var capacityQuerySequence: UInt64 = 0
+    private var lastCommittedCapacityQuerySequence: UInt64 = 0
     private var activeSampleCount = 0
     private var refreshRequestPending = false
+    private var followUpVolumeRefreshPending = false
 
     // 实时活动与进程归因状态
     private var activityTask: Task<Void, Never>?
     private var isActivityRunning = false
     private var activityGeneration: UInt64 = 0
     private var activityRangeGeneration: UInt64 = 0
+    private var activityQuerySequence: UInt64 = 0
+    private var lastCommittedActivityQuerySequence: UInt64 = 0
     private var previousDiskCounters: [String: DiskActivityProvider.RawDiskCounter] = [:]
     private var previousDiskCounterAt: Date?
     private var processAttributionTracker = DiskProcessAttributionTracker()
@@ -147,6 +152,16 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         scheduleSampling()
     }
 
+    /// 在外接卷弹出等挂载拓扑变更后请求刷新卷列表；若当前恰好处于刷新中，则登记一次紧随其后的补刷避免漏刷。
+    func requestRefreshAfterVolumeChange() {
+        guard isRunning else { return }
+        if isRefreshing {
+            followUpVolumeRefreshPending = true
+            return
+        }
+        refreshNow()
+    }
+
     private func performSample(generation: UInt64) async {
         activeSampleCount += 1
         refreshRequestPending = false
@@ -154,6 +169,10 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         defer {
             activeSampleCount = max(0, activeSampleCount - 1)
             updateRefreshingState()
+            if activeSampleCount == 0, followUpVolumeRefreshPending, isRunning {
+                followUpVolumeRefreshPending = false
+                refreshNow()
+            }
         }
 
         let next = await sampler()
@@ -177,9 +196,13 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         guard !Task.isCancelled, generation == samplingGeneration else {
             return
         }
+        let range = selectedRange
+        let rangeGen = capacityRangeGeneration
+        capacityQuerySequence &+= 1
+        let querySeq = capacityQuerySequence
         let history = await historyStore.query(
             .diskCapacityUsage,
-            range: selectedRange,
+            range: range,
             now: timestamp
         )
         guard !Task.isCancelled, generation == samplingGeneration else {
@@ -187,7 +210,12 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         }
 
         snapshot = next
-        historyResult = history
+        if rangeGen == capacityRangeGeneration,
+           selectedRange == range,
+           querySeq >= lastCommittedCapacityQuerySequence {
+            lastCommittedCapacityQuerySequence = querySeq
+            historyResult = history
+        }
         lastSuccessfulSampleAt = timestamp
         lastSampleFailed = false
     }
@@ -201,12 +229,15 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         scheduleSampling()
     }
 
-    /// 切换磁盘容量趋势的时间窗口（`1h / 1d / 1w`），以选窗代次防乱序覆盖。
+    /// 切换磁盘容量趋势的时间窗口（`1h / 1d / 1w`），按选窗代次与单调查询序号防止采样与切窗乱序互踩。
     func selectRange(_ range: HistoryRange) {
         guard Self.allowedRanges.contains(range) else { return }
         selectedRange = range
         capacityRangeGeneration &+= 1
+        capacityQuerySequence &+= 1
         let rangeGen = capacityRangeGeneration
+        let querySeq = capacityQuerySequence
+        lastCommittedCapacityQuerySequence = 0
         Task { [weak self] in
             guard let self else { return }
             let queried = await self.historyStore.query(
@@ -215,9 +246,11 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
                 now: self.now()
             )
             guard self.capacityRangeGeneration == rangeGen,
-                  self.selectedRange == range else {
+                  self.selectedRange == range,
+                  querySeq >= self.lastCommittedCapacityQuerySequence else {
                 return
             }
+            self.lastCommittedCapacityQuerySequence = querySeq
             self.historyResult = queried
         }
     }
@@ -242,6 +275,7 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         task?.cancel()
         task = nil
         refreshRequestPending = false
+        followUpVolumeRefreshPending = false
         updateRefreshingState()
     }
 
@@ -326,12 +360,15 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         )
     }
 
-    /// 切换磁盘读写活动趋势与累计读写汇总的时间窗口（`1m / 1h / 5h / 1d`），以选窗代次防乱序覆盖。
+    /// 切换磁盘读写活动趋势与累计读写汇总的时间窗口（`1m / 1h / 5h / 1d`），以选窗代次与单调查询序号防乱序覆盖。
     func selectActivityRange(_ range: HistoryRange) {
         guard Self.allowedActivityRanges.contains(range) else { return }
         selectedActivityRange = range
         activityRangeGeneration &+= 1
+        activityQuerySequence &+= 1
         let rangeGen = activityRangeGeneration
+        let querySeq = activityQuerySequence
+        lastCommittedActivityQuerySequence = 0
         Task { [weak self] in
             guard let self else { return }
             let timestamp = self.now()
@@ -353,9 +390,11 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
             let writeResult = await write
             let totalsResult = await totals
             guard self.activityRangeGeneration == rangeGen,
-                  self.selectedActivityRange == range else {
+                  self.selectedActivityRange == range,
+                  querySeq >= self.lastCommittedActivityQuerySequence else {
                 return
             }
+            self.lastCommittedActivityQuerySequence = querySeq
             self.readHistoryResult = readResult
             self.writeHistoryResult = writeResult
             self.selectedActivityTotals = self.presentableActivityTotals(totalsResult)
@@ -474,10 +513,12 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
             }
     }
 
-    /// 锁定单次 `selectedActivityRange` 与选窗代次串行查询读写历史与区间累计量，防止切换范围时的撕裂读。
+    /// 锁定单次 `selectedActivityRange`、选窗代次与单调查询序号串行查询读写历史与区间累计量，防止切窗与采样乱序覆盖。
     private func refreshActivityHistoryViews(at timestamp: Date, generation: UInt64) async {
         let range = selectedActivityRange
         let rangeGen = activityRangeGeneration
+        activityQuerySequence &+= 1
+        let querySeq = activityQuerySequence
         let read = await historyStore.query(
             .diskRead,
             range: range,
@@ -495,9 +536,11 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         guard !Task.isCancelled,
               generation == activityGeneration,
               rangeGen == activityRangeGeneration,
-              selectedActivityRange == range else {
+              selectedActivityRange == range,
+              querySeq >= lastCommittedActivityQuerySequence else {
             return
         }
+        lastCommittedActivityQuerySequence = querySeq
         readHistoryResult = read
         writeHistoryResult = write
         selectedActivityTotals = presentableActivityTotals(totals)

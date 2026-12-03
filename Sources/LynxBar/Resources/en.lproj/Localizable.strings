@@ -1028,3 +1028,6 @@
 "Session I/O totals" = "Session I/O totals";
 "Session disk I/O totals" = "Session disk I/O totals";
 "Since %@" = "Since %@";
+"1 volume" = "1 volume";
+"1 disk" = "1 disk";
+"Dismiss error" = "Dismiss error";

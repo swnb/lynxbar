@@ -7,13 +7,14 @@ final class DiskProcessWriteTargetsViewModel: ObservableObject {
     @Published private(set) var snapshot: ProcessWriteTargetSnapshot?
     @Published private(set) var copiedPath: String?
 
-    let process: DiskProcessProvider.Usage
+    private(set) var process: DiskProcessProvider.Usage
 
     private let inspector: @Sendable (Int32, [String: ProcessWriteTarget]) async -> ProcessWriteTargetSnapshot
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
     private var previousTargetsByPath: [String: ProcessWriteTarget] = [:]
     private var task: Task<Void, Never>?
     private var copyResetTask: Task<Void, Never>?
+    private var inspectionGeneration: UInt64 = 0
 
     /// 创建指定进程的写入目标检查视图模型。
     init(
@@ -38,13 +39,15 @@ final class DiskProcessWriteTargetsViewModel: ObservableObject {
     /// 启动按需轮询：立即抓取首帧并每隔 2 秒更新可写文件与增长状态。
     func start() {
         guard task == nil else { return }
+        inspectionGeneration &+= 1
+        let generation = inspectionGeneration
         let pid = process.pid
         task = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
+                guard let self, self.inspectionGeneration == generation else { return }
                 let prior = self.previousTargetsByPath
                 let next = await self.inspector(pid, prior)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.inspectionGeneration == generation else { return }
                 self.snapshot = next
                 self.previousTargetsByPath = Dictionary(
                     uniqueKeysWithValues: next.targets.map { ($0.path, $0) }
@@ -62,8 +65,20 @@ final class DiskProcessWriteTargetsViewModel: ObservableObject {
         }
     }
 
+    /// 当弹窗复用并切换到另一进程身份时，终止旧 PID 轮询、清空旧快照并立即切换目标进程重启抓取。
+    func retarget(to nextProcess: DiskProcessProvider.Usage) {
+        guard nextProcess.identity != process.identity else { return }
+        stop()
+        process = nextProcess
+        snapshot = nil
+        copiedPath = nil
+        previousTargetsByPath = [:]
+        start()
+    }
+
     /// 关闭检查面板时立即终止轮询任务与复制反馈计时器。
     func stop() {
+        inspectionGeneration &+= 1
         task?.cancel()
         task = nil
         copyResetTask?.cancel()
@@ -160,6 +175,7 @@ struct DiskProcessWriteTargetsSheet: View {
         .onChange(of: process.identity) { _, _ in
             highWaterReadBytes = process.sessionReadBytes
             highWaterWriteBytes = process.sessionWriteBytes
+            viewModel.retarget(to: process)
         }
         .onChange(of: process.sessionReadBytes) { _, next in
             highWaterReadBytes = max(highWaterReadBytes, next)

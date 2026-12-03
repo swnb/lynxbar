@@ -34,8 +34,12 @@ final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeR
     private var samplingGeneration: UInt64 = 0
     /// 仅由 `selectRange(_:)` 递增的选窗代次，防止并发历史查询乱序回写覆盖用户最新选择。
     private var rangeSelectionGeneration: UInt64 = 0
-    /// 当前非 1m 窗口已提交的最新查询时间戳，防止早发起的异步查询晚返回覆盖更新结果。
-    private var lastCommittedRangeQueryAt: Date?
+    /// 单调递增查询序号（独立于系统墙钟，抵御 NTP 回拨与 `selectRange`/`apply` 乱序互踩）。
+    private var latestQuerySequence: UInt64 = 0
+    /// 当前窗口最近一次已提交的查询序号。
+    private var lastCommittedQuerySequence: UInt64 = 0
+    /// 串行链接异步历史写入/查询任务，保证持久化归档严格按采样提交顺序写入。
+    private var pendingHistoryTask: Task<Void, Never>?
 
     /// 初始化 GPU 视图模型，支持前台实时采样、可选低频后台定时更新与多时间窗有界持久化历史。
     init(
@@ -119,22 +123,27 @@ final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeR
         scheduleLoop(initialWait: nil)
     }
 
-    /// 切换 GPU 趋势图时间窗口（`1m / 1h / 5h / 1d`）：`1m` 立即回显内存实时滑窗，长窗口查询有界持久化历史。
+    /// 切换 GPU 趋势图时间窗口（`1m / 1h / 5h / 1d`）：`1m` 立即回显内存实时滑窗，长窗口按单调序号串行查询有界持久化历史。
     func selectRange(_ range: HistoryRange) {
         guard Self.allowedRanges.contains(range) else { return }
         selectedRange = range
         rangeSelectionGeneration &+= 1
-        lastCommittedRangeQueryAt = nil
+        latestQuerySequence &+= 1
         let selectionGen = rangeSelectionGeneration
+        let querySeq = latestQuerySequence
+        lastCommittedQuerySequence = 0
         let queryNow = now()
 
         if range == .minute {
             let points = recentSamples.points(at: queryNow)
             historyResult = Self.makeMinuteHistoryResult(points: points, at: queryNow)
+            lastCommittedQuerySequence = querySeq
             return
         }
 
-        Task { [weak self] in
+        let previousTask = pendingHistoryTask
+        pendingHistoryTask = Task { [weak self] in
+            await previousTask?.value
             guard let self else { return }
             let queried = await self.historyStore.query(
                 .gpuUsage,
@@ -142,15 +151,16 @@ final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeR
                 now: queryNow
             )
             guard self.rangeSelectionGeneration == selectionGen,
-                  self.selectedRange == range else {
+                  self.selectedRange == range,
+                  querySeq >= self.lastCommittedQuerySequence else {
                 return
             }
-            self.lastCommittedRangeQueryAt = queryNow
+            self.lastCommittedQuerySequence = querySeq
             self.historyResult = queried
         }
     }
 
-    /// 安装最新 `GPUSnapshot` 并同步更新 1m 内存滑窗，同时异步将有效利用率写入有界持久化 `.gpuUsage` 历史。
+    /// 安装最新 `GPUSnapshot` 并同步更新 1m 内存滑窗，同时串行异步将有效利用率写入有界持久化 `.gpuUsage` 历史。
     func apply(_ next: GPUSnapshot, at timestamp: Date) {
         snapshot = next
         lastNumericSampleAt = timestamp
@@ -172,7 +182,11 @@ final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeR
 
         let selectionGen = rangeSelectionGeneration
         guard validUsage != nil || range != .minute else { return }
-        Task { [weak self] in
+        latestQuerySequence &+= 1
+        let querySeq = latestQuerySequence
+        let previousTask = pendingHistoryTask
+        pendingHistoryTask = Task { [weak self] in
+            await previousTask?.value
             guard let self else { return }
             if let validUsage {
                 await self.historyStore.record(.gpuUsage, value: validUsage, at: timestamp)
@@ -184,13 +198,11 @@ final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeR
                 now: timestamp
             )
             guard self.rangeSelectionGeneration == selectionGen,
-                  self.selectedRange == range else {
+                  self.selectedRange == range,
+                  querySeq >= self.lastCommittedQuerySequence else {
                 return
             }
-            if let committedAt = self.lastCommittedRangeQueryAt, timestamp < committedAt {
-                return
-            }
-            self.lastCommittedRangeQueryAt = timestamp
+            self.lastCommittedQuerySequence = querySeq
             self.historyResult = queried
         }
     }

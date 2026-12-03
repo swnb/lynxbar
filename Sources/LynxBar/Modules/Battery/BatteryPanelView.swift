@@ -69,7 +69,7 @@ enum BatteryPanelPresentation {
                 )
             }
         case .charging:
-            if let watts = hardware.batteryPowerWatts, watts.isFinite, watts >= 0.05 {
+            if let watts = hardware.batteryPowerWatts, watts.isFinite, watts > 0.05 {
                 parts.append(String(format: "+%.1f W", watts))
             } else if let load = hardware.systemLoadWatts, load.isFinite, load > 0 {
                 parts.append(
@@ -99,18 +99,25 @@ enum BatteryPanelPresentation {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    /// 将窗口内首尾电量差格式化为紧凑有符号百分比（如 `−12%`、`+18%`、`0%`），样本不足返回 `nil`。
-    static func chargeDeltaLabel(for result: MetricHistoryResult) -> String? {
+    /// 计算窗口内四舍五入后的整数电量变化百分点，供展示文本与正负语义着色共用同一口径。
+    static func chargeDeltaPercentagePoints(for result: MetricHistoryResult) -> Int? {
         guard let delta = BatteryViewModel.chargeDelta(in: result), delta.isFinite else {
             return nil
         }
-        let points = Int((delta * 100).rounded())
+        return Int((delta * 100).rounded())
+    }
+
+    /// 将窗口内首尾电量差格式化为紧凑有符号百分比（如 `−12%`、`+18%`、`0%`），样本不足返回 `nil`。
+    static func chargeDeltaLabel(for result: MetricHistoryResult) -> String? {
+        guard let points = chargeDeltaPercentagePoints(for: result) else {
+            return nil
+        }
         if points > 0 { return "+\(points)%" }
         if points < 0 { return "−\(abs(points))%" }
         return "0%"
     }
 
-    /// 裁剪硬件最大容量比例至展示范围 `0...1`，使新电池 101%–105% 出厂冗余与系统设置一致显示为 `100%`。
+    /// 裁剪硬件最大容量比例至展示范围 `0...1`，使新电池 101%–115% 出厂冗余与系统设置一致显示为 `100%`。
     static func maxCapacityPercent(for hardware: BatteryHardwareTelemetry?) -> Double? {
         guard let ratio = hardware?.maximumCapacityRatio, ratio.isFinite else { return nil }
         return min(1.0, max(0.0, ratio))
@@ -133,11 +140,13 @@ enum BatteryPanelPresentation {
         return "0.0 W"
     }
 
-    /// 打开 macOS 系统设置的“电池”面板。
+    /// 打开 macOS 系统设置的“电池”面板；深链不可达时优雅回落至系统设置应用。
     @MainActor
     static func openBatterySettings() {
-        guard let url = batterySettingsURL else { return }
-        NSWorkspace.shared.open(url)
+        if let url = batterySettingsURL, NSWorkspace.shared.open(url) {
+            return
+        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
     }
 }
 
@@ -179,6 +188,16 @@ struct BatteryPanelView: View {
             .padding(.vertical, 6)
         }
         .scrollIndicators(.hidden)
+        .task(id: viewModel.snapshot.availability) {
+            guard viewModel.snapshot.availability == .available,
+                  let processViewModel else {
+                return
+            }
+            let targetRange = processViewModel.recentAttributionRange == .minute
+                ? .hour
+                : processViewModel.recentAttributionRange
+            processViewModel.refreshRecentAttribution(for: targetRange)
+        }
     }
 
     /// 顶部标题与当前电源来源指示。
@@ -252,8 +271,9 @@ struct BatteryPanelView: View {
 
     /// 多时间窗电量历史趋势卡（`1h / 5h / 1d`），由零轮询系统电源事件与前台/后台采样共同驱动。
     private var chargeTrendCard: some View {
-        let delta = BatteryViewModel.chargeDelta(in: viewModel.historyResult)
+        let deltaPoints = BatteryPanelPresentation.chargeDeltaPercentagePoints(for: viewModel.historyResult)
         let deltaLabel = BatteryPanelPresentation.chargeDeltaLabel(for: viewModel.historyResult)
+        let warmupStatus = deltaLabel == nil ? visibleHistoryStatus(viewModel.historyResult) : nil
 
         return V2Card {
             VStack(alignment: .leading, spacing: V2LayoutPolicy.chartHeaderToPlot) {
@@ -267,13 +287,8 @@ struct BatteryPanelView: View {
                         if let deltaLabel {
                             Text(deltaLabel)
                                 .font(Theme.Font.microMono.weight(.semibold))
-                                .foregroundStyle((delta ?? 0) > 0 ? Theme.health : Theme.secondaryInk)
+                                .foregroundStyle((deltaPoints ?? 0) > 0 ? Theme.health : Theme.secondaryInk)
                                 .monospacedDigit()
-                                .lineLimit(1)
-                        } else if let status = visibleHistoryStatus(viewModel.historyResult) {
-                            Text(status)
-                                .font(Theme.Font.micro)
-                                .foregroundStyle(Theme.mutedInk)
                                 .lineLimit(1)
                         }
                         RangePicker(
@@ -283,17 +298,23 @@ struct BatteryPanelView: View {
                         )
                     }
                 }
+                if let warmupStatus {
+                    Text(warmupStatus)
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.mutedInk)
+                        .lineLimit(1)
+                }
                 PercentHistoryChart(
                     result: viewModel.historyResult,
                     color: Theme.battery
                 )
             }
             .padding(10)
-            .frame(height: 148)
+            .frame(height: warmupStatus == nil ? 148 : 158)
         }
     }
 
-    /// 电池健康度（最大容量 % 与循环次数）、低电量模式与 macOS 电池设置直达按钮。
+    /// 电池健康度（最大容量 % 与循环次数）、低电量模式与内置电池机型专属 macOS 电池设置直达按钮。
     private var conditionCard: some View {
         V2Card {
             VStack(spacing: 0) {
@@ -303,13 +324,15 @@ struct BatteryPanelView: View {
                     tint: healthColor,
                     accessibilityLabel: "Battery power and condition"
                 ) {
-                    BatteryHeaderLinkButton(
-                        title: "Battery Settings",
-                        systemName: "arrow.up.forward.app",
-                        tint: Theme.secondaryInk,
-                        accessibilityLabel: NSLocalizedString("Open macOS Battery Settings", comment: ""),
-                        action: { BatteryPanelPresentation.openBatterySettings() }
-                    )
+                    if viewModel.snapshot.availability == .available {
+                        BatteryHeaderLinkButton(
+                            title: "Battery Settings",
+                            systemName: "arrow.up.forward.app",
+                            tint: Theme.secondaryInk,
+                            accessibilityLabel: NSLocalizedString("Open macOS Battery Settings", comment: ""),
+                            action: { BatteryPanelPresentation.openBatterySettings() }
+                        )
+                    }
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 32)
@@ -585,16 +608,25 @@ struct BatteryPanelView: View {
         case .good: return Theme.health
         case .fair: return Theme.warning
         case .poor: return Theme.critical
-        case .unknown: return Theme.secondaryInk
+        case .unknown:
+            if let maxCap = BatteryPanelPresentation.maxCapacityPercent(for: viewModel.snapshot.hardware) {
+                return maxCap >= 0.80 ? Theme.health : Theme.warning
+            }
+            return Theme.secondaryInk
         }
     }
 
     private var healthIcon: String {
+        if viewModel.snapshot.healthCondition != nil { return "exclamationmark.octagon" }
         switch viewModel.snapshot.health {
         case .good: return "checkmark.circle"
         case .fair: return "exclamationmark.triangle"
         case .poor: return "exclamationmark.octagon"
-        case .unknown: return "questionmark.circle"
+        case .unknown:
+            if let maxCap = BatteryPanelPresentation.maxCapacityPercent(for: viewModel.snapshot.hardware) {
+                return maxCap >= 0.80 ? "checkmark.circle" : "exclamationmark.triangle"
+            }
+            return "questionmark.circle"
         }
     }
 

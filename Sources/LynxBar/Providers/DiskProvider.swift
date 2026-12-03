@@ -18,6 +18,8 @@ struct DiskVolume: Sendable, Identifiable {
     let isInternal: Bool?
     /// 是否为允许用户安全弹出的外接/可移除卷（根卷 `/` 与 `/System/Volumes/*` 强制为 `false`）。
     let isEjectable: Bool
+    /// 是否为用户可浏览卷（排除内核 `MNT_DONTBROWSE` 固件/系统分区，根卷 `/` 始终为 `true`）。
+    let isBrowsable: Bool
     /// macOS 面向重要用途的可用容量（含 APFS 可清除空间，与 Finder 显示口径一致）。
     let importantUsageAvailableBytes: UInt64?
 
@@ -31,6 +33,7 @@ struct DiskVolume: Sendable, Identifiable {
         freeBytes: UInt64,
         isInternal: Bool? = nil,
         isEjectable: Bool = false,
+        isBrowsable: Bool = true,
         importantUsageAvailableBytes: UInt64? = nil
     ) {
         self.device = device
@@ -44,6 +47,7 @@ struct DiskVolume: Sendable, Identifiable {
             mountPoint: mountPoint,
             isEjectable: isEjectable
         )
+        self.isBrowsable = isBrowsable
         self.importantUsageAvailableBytes = importantUsageAvailableBytes
     }
 
@@ -79,16 +83,19 @@ enum DiskVolumeActionError: Error, Equatable, Sendable {
     case ejectFailed(String)
 }
 
-/// 磁盘卷与废纸篓的轻量系统动作边界（零目录遍历、零 TCC 权限弹窗、严格防护系统卷）。
+/// 磁盘卷与废纸篓的轻量系统动作边界（零目录遍历、零 TCC 权限弹窗、严格防护系统卷与符号链接绕过）。
 enum DiskVolumeActions {
-    /// 校验挂载点是否允许安全弹出：硬性拒绝空路径、根目录 `/` 及 `/System/Volumes/*` 系统核心卷。
+    /// 校验挂载点路径是否允许安全弹出：强制绝对路径，大小写不敏感拒绝根目录 `/`、`/System` 及 `/System/Volumes/*`。
     static func canEject(mountPoint: String, isEjectable: Bool) -> Bool {
         guard isEjectable else { return false }
         let trimmed = mountPoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        guard !trimmed.isEmpty, trimmed.hasPrefix("/") else { return false }
         let normalized = (trimmed as NSString).standardizingPath
-        guard normalized != "/",
-              !normalized.hasPrefix("/System/Volumes") else {
+        guard normalized.hasPrefix("/"), normalized != "/" else { return false }
+        let lowered = normalized.lowercased()
+        if lowered == "/system"
+            || lowered == "/system/volumes"
+            || lowered.hasPrefix("/system/volumes/") {
             return false
         }
         return true
@@ -114,7 +121,7 @@ enum DiskVolumeActions {
         NSWorkspace.shared.open(trashURL)
     }
 
-    /// 在后台线程安全卸载并弹出外接可移除卷；严格拒绝根卷 `/` 与系统卷，避免阻塞主线程。
+    /// 在后台线程安全卸载并弹出外接可移除卷：先规范化并解析符号链接，二次校验系统卷边界与实时 `URLResourceValues` 后再执行弹出。
     static func eject(
         mountPoint: String,
         isEjectable: Bool
@@ -122,10 +129,27 @@ enum DiskVolumeActions {
         guard canEject(mountPoint: mountPoint, isEjectable: isEjectable) else {
             return .failure(.notEjectable)
         }
-        let targetURL = URL(fileURLWithPath: mountPoint)
+        let trimmed = mountPoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed as NSString).standardizingPath
+        let resolvedURL = URL(fileURLWithPath: normalized).resolvingSymlinksInPath()
+        guard canEject(mountPoint: resolvedURL.path, isEjectable: isEjectable) else {
+            return .failure(.notEjectable)
+        }
+
         return await Task.detached(priority: .userInitiated) {
+            let values = try? resolvedURL.resourceValues(forKeys: [
+                .volumeIsRootFileSystemKey,
+                .volumeIsEjectableKey,
+                .volumeIsRemovableKey,
+            ])
+            let isRootFS = values?.volumeIsRootFileSystem ?? true
+            let liveEjectable = (values?.volumeIsEjectable ?? false)
+                || (values?.volumeIsRemovable ?? false)
+            guard !isRootFS, liveEjectable else {
+                return .failure(.notEjectable)
+            }
             do {
-                try NSWorkspace.shared.unmountAndEjectDevice(at: targetURL)
+                try NSWorkspace.shared.unmountAndEjectDevice(at: resolvedURL)
                 return .success(())
             } catch {
                 return .failure(.ejectFailed(error.localizedDescription))
@@ -177,6 +201,7 @@ enum DiskProvider {
             let importantAvailable = resourceValues?.volumeAvailableCapacityForImportantUsage
                 .flatMap { $0 >= 0 ? UInt64($0) : nil }
 
+            let isBrowsable = mountPoint == "/" || (info.f_flags & UInt32(MNT_DONTBROWSE)) == 0
             let volume = DiskVolume(
                 device: device,
                 name: FileManager.default.displayName(atPath: mountPoint),
@@ -186,6 +211,7 @@ enum DiskProvider {
                 freeBytes: free,
                 isInternal: isInternal,
                 isEjectable: rawEjectable,
+                isBrowsable: isBrowsable,
                 importantUsageAvailableBytes: importantAvailable
             )
             snapshot.volumes.append(volume)

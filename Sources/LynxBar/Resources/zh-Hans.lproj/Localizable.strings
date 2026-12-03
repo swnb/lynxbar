@@ -1028,3 +1028,6 @@
 "Session I/O totals" = "本次会话累计 I/O";
 "Session disk I/O totals" = "本次会话磁盘累计读写";
 "Since %@" = "始于 %@";
+"1 volume" = "1 个卷";
+"1 disk" = "1 块磁盘";
+"Dismiss error" = "关闭错误提示";

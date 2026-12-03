@@ -28,6 +28,10 @@ struct DiskPanelView: View {
     }
 
     private var primary: DiskVolume? { viewModel.snapshot.primaryVolume }
+    private var visibleVolumes: [DiskVolume] {
+        let browsable = viewModel.snapshot.volumes.filter(\.isBrowsable)
+        return browsable.isEmpty ? viewModel.snapshot.volumes : browsable
+    }
     private var physicalDisks: [PhysicalDiskActivity] {
         viewModel.activitySnapshot.disks
     }
@@ -51,6 +55,7 @@ struct DiskPanelView: View {
                 process: resolvedSheetUsage(for: process),
                 sessionStartedAt: viewModel.processAttributionSessionStartedAt
             )
+            .id(process.identity)
         }
     }
 
@@ -334,10 +339,11 @@ struct DiskPanelView: View {
         }
     }
 
-    // MARK: - 已挂载卷列表（Finder 显示与外接卷安全弹出）
+    // MARK: - 已挂载卷列表（自动隐藏内核 `MNT_DONTBROWSE` 系统分区，支持 Finder 显示与外接卷安全弹出）
 
     private var mountedVolumesCard: some View {
-        V2Card {
+        let volumes = visibleVolumes
+        return V2Card {
             VStack(alignment: .leading, spacing: 0) {
                 IconSectionHeader(
                     systemName: "externaldrive.connected.to.line.below",
@@ -345,14 +351,9 @@ struct DiskPanelView: View {
                     tint: Theme.disk,
                     accessibilityLabel: "Mounted volumes"
                 ) {
-                    Text(
-                        String(
-                            format: NSLocalizedString("%lld volumes", comment: ""),
-                            viewModel.snapshot.volumes.count
-                        )
-                    )
-                    .font(Theme.Font.micro)
-                    .foregroundStyle(Theme.mutedInk)
+                    Text(volumeCountLabel(volumes.count))
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.mutedInk)
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 28)
@@ -368,7 +369,18 @@ struct DiskPanelView: View {
                             .font(Theme.Font.micro)
                             .foregroundStyle(Theme.warning)
                             .lineLimit(2)
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 4)
+                        Button {
+                            self.volumeActionError = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(Theme.Font.micro.weight(.semibold))
+                                .foregroundStyle(Theme.mutedInk)
+                                .frame(width: 20, height: 20)
+                                .v2InteractiveSurface()
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss error")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -376,7 +388,7 @@ struct DiskPanelView: View {
 
                 Divider().overlay(Theme.divider)
 
-                if viewModel.snapshot.volumes.isEmpty {
+                if volumes.isEmpty {
                     Text("No mounted volumes detected")
                         .font(Theme.Font.caption)
                         .foregroundStyle(Theme.mutedInk)
@@ -384,7 +396,7 @@ struct DiskPanelView: View {
                         .padding(.vertical, 10)
                 } else {
                     VStack(spacing: 0) {
-                        ForEach(Array(viewModel.snapshot.volumes.enumerated()), id: \.element.id) { index, volume in
+                        ForEach(Array(volumes.enumerated()), id: \.element.id) { index, volume in
                             if index > 0 {
                                 Divider().overlay(Theme.divider)
                             }
@@ -427,7 +439,7 @@ struct DiskPanelView: View {
             switch result {
             case .success:
                 volumeActionError = nil
-                viewModel.refreshNow()
+                viewModel.requestRefreshAfterVolumeChange()
             case .failure(.notEjectable):
                 volumeActionError = NSLocalizedString("This volume cannot be ejected.", comment: "")
             case let .failure(.ejectFailed(message)):
@@ -553,14 +565,9 @@ struct DiskPanelView: View {
                     tint: Theme.disk,
                     accessibilityLabel: "Physical disks"
                 ) {
-                    Text(
-                        String(
-                            format: NSLocalizedString("%lld disks", comment: ""),
-                            physicalDisks.count
-                        )
-                    )
-                    .font(Theme.Font.micro)
-                    .foregroundStyle(Theme.mutedInk)
+                    Text(physicalDiskCountLabel(physicalDisks.count))
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.mutedInk)
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 28)
@@ -594,6 +601,22 @@ struct DiskPanelView: View {
     }
 
     // MARK: - 展示辅助属性
+
+    /// 返回区分单复数的挂载卷数量文案（英文 `1 volume` / `N volumes`）。
+    private func volumeCountLabel(_ count: Int) -> String {
+        if count == 1 {
+            return NSLocalizedString("1 volume", comment: "")
+        }
+        return String(format: NSLocalizedString("%lld volumes", comment: ""), Int64(count))
+    }
+
+    /// 返回区分单复数的物理磁盘数量文案（英文 `1 disk` / `N disks`）。
+    private func physicalDiskCountLabel(_ count: Int) -> String {
+        if count == 1 {
+            return NSLocalizedString("1 disk", comment: "")
+        }
+        return String(format: NSLocalizedString("%lld disks", comment: ""), Int64(count))
+    }
 
     private func formattedActivityRate(_ bytesPerSecond: Double) -> String {
         switch viewModel.activitySnapshot.availability {

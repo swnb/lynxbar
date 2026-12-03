@@ -530,15 +530,17 @@ struct DiskProcessAttributionTracker: Sendable {
     private var lastAttemptAt: Date?
     private var inFlight = false
 
-    /// 判断是否允许发起新一轮进程磁盘采样，并在允许时标记 `inFlight`。
+    /// 判断是否允许发起新一轮进程磁盘采样，并在允许时标记 `inFlight`（时钟回拨时不阻塞采样）。
     mutating func beginAttempt(
         at now: Date,
         minimumInterval: TimeInterval
     ) -> Bool {
         guard !inFlight else { return false }
-        if let lastAttemptAt,
-           now.timeIntervalSince(lastAttemptAt) < minimumInterval {
-            return false
+        if let lastAttemptAt {
+            let elapsed = now.timeIntervalSince(lastAttemptAt)
+            if elapsed >= 0, elapsed < minimumInterval {
+                return false
+            }
         }
         inFlight = true
         lastAttemptAt = now

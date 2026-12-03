@@ -96,12 +96,8 @@ enum BatteryProvider {
         let cycleCount = signedInt64(properties["CycleCount"]).flatMap { value in
             (0...20_000).contains(value) ? Int(value) : nil
         }
-        let designCycleCount = (
-            signedInt64(properties["DesignCycleCount9C"])
-                ?? signedInt64(batteryData?["DesignCycleCount9C"])
-        ).flatMap { value in
-            (1...20_000).contains(value) ? Int(value) : nil
-        }
+        let designCycleCount = validDesignCycleCount(properties["DesignCycleCount9C"])
+            ?? validDesignCycleCount(batteryData?["DesignCycleCount9C"])
 
         let designCapacity = positiveInt64(batteryData?["DesignCapacity"])
             ?? positiveInt64(properties["DesignCapacity"])
@@ -112,7 +108,7 @@ enum BatteryProvider {
         let maximumCapacityRatio: Double?
         if let designCapacity, let maxCapacity, designCapacity > 0 {
             let ratio = Double(maxCapacity) / Double(designCapacity)
-            maximumCapacityRatio = ratio.isFinite && (0.01...1.05).contains(ratio) ? ratio : nil
+            maximumCapacityRatio = ratio.isFinite && (0.01...1.15).contains(ratio) ? ratio : nil
         } else {
             maximumCapacityRatio = nil
         }
@@ -132,11 +128,7 @@ enum BatteryProvider {
             (1...500).contains(value) ? Int(value) : nil
         }
 
-        let temperatureCelsius = signedInt64(properties["Temperature"]).flatMap { centiCelsius -> Double? in
-            guard (100...8_000).contains(centiCelsius) else { return nil }
-            let celsius = Double(centiCelsius) / 100.0
-            return celsius.isFinite ? celsius : nil
-        }
+        let temperatureCelsius = resolvedTemperatureCelsius(from: properties)
 
         let telemetry = BatteryHardwareTelemetry(
             cycleCount: cycleCount,
@@ -326,6 +318,31 @@ enum BatteryProvider {
     private static func positiveInt64(_ value: Any?) -> Int64? {
         guard let signed = signedInt64(value), signed > 0 else { return nil }
         return signed
+    }
+
+    /// 校验设计循环次数是否位于合法正整数区间（`1...20_000`），避免顶层无效 `0` 短路嵌套 `BatteryData` 回退。
+    private static func validDesignCycleCount(_ value: Any?) -> Int? {
+        guard let signed = signedInt64(value), (1...20_000).contains(signed) else { return nil }
+        return Int(signed)
+    }
+
+    /// 优先解析 Apple Silicon 百分之一摄氏度字段 `VirtualTemperature`（`0.01 °C`），缺省时按标准 SBS 十分之一开尔文（`0.1 K`）解析 `Temperature`。
+    private static func resolvedTemperatureCelsius(from properties: [String: Any]) -> Double? {
+        if let virtualCentiCelsius = signedInt64(properties["VirtualTemperature"]),
+           (100...8_000).contains(virtualCentiCelsius) {
+            let celsius = Double(virtualCentiCelsius) / 100.0
+            if celsius.isFinite {
+                return celsius
+            }
+        }
+        if let decikelvin = signedInt64(properties["Temperature"]),
+           (2_742...3_532).contains(decikelvin) {
+            let celsius = (Double(decikelvin) / 10.0) - 273.15
+            if celsius.isFinite, (1.0...80.0).contains(celsius) {
+                return celsius
+            }
+        }
+        return nil
     }
 }
 

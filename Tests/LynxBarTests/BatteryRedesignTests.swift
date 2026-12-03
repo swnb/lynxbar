@@ -43,23 +43,40 @@ final class BatteryRedesignTests: XCTestCase {
         XCTAssertNil(telemetry.temperatureCelsius)
     }
 
-    func testIntelTopLevelCapacityTemperatureAndBatteryPowerFallbackParseCleanly() throws {
-        let properties: [String: Any] = [
+    func testIntelTopLevelCapacityDecikelvinTemperatureAndVirtualTemperaturePrecedence() throws {
+        // Intel / macOS SBS Temperature is decikelvin (0.1 K): 2982 dK == 25.05 °C
+        let intelProps: [String: Any] = [
             "CycleCount": 120,
+            "DesignCycleCount9C": 0,
+            "BatteryData": [
+                "DesignCycleCount9C": 1_000,
+            ],
             "DesignCapacity": 5_000,
             "AppleRawMaxCapacity": 4_400,
-            "Temperature": 2_980,
+            "Temperature": 2_982,
             "PowerTelemetryData": [
                 "BatteryPower": 28_500,
             ],
         ]
 
-        let telemetry = try XCTUnwrap(BatteryProvider.hardwareTelemetry(from: properties))
-        XCTAssertEqual(telemetry.cycleCount, 120)
-        XCTAssertNil(telemetry.designCycleCount)
-        XCTAssertEqual(try XCTUnwrap(telemetry.maximumCapacityRatio), 0.88, accuracy: 0.000_1)
-        XCTAssertEqual(try XCTUnwrap(telemetry.batteryPowerWatts), 28.5, accuracy: 0.001)
-        XCTAssertEqual(try XCTUnwrap(telemetry.temperatureCelsius), 29.8, accuracy: 0.01)
+        let intel = try XCTUnwrap(BatteryProvider.hardwareTelemetry(from: intelProps))
+        XCTAssertEqual(intel.cycleCount, 120)
+        XCTAssertEqual(intel.designCycleCount, 1_000, "Zero top-level DesignCycleCount9C must fall back to BatteryData")
+        XCTAssertEqual(try XCTUnwrap(intel.maximumCapacityRatio), 0.88, accuracy: 0.000_1)
+        XCTAssertEqual(try XCTUnwrap(intel.batteryPowerWatts), 28.5, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(intel.temperatureCelsius), 25.05, accuracy: 0.01)
+
+        // Apple Silicon VirtualTemperature is centi-Celsius (0.01 °C) and takes precedence over decikelvin Temperature
+        let appleSiliconTempProps: [String: Any] = [
+            "Temperature": 2_954,
+            "VirtualTemperature": 2_219,
+            "DesignCapacity": 5_000,
+            "NominalChargeCapacity": 5_400, // 108% brand-new factory headroom
+        ]
+        let asTelemetry = try XCTUnwrap(BatteryProvider.hardwareTelemetry(from: appleSiliconTempProps))
+        XCTAssertEqual(try XCTUnwrap(asTelemetry.temperatureCelsius), 22.19, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(asTelemetry.maximumCapacityRatio), 1.08, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(BatteryPanelPresentation.maxCapacityPercent(for: asTelemetry)), 1.0, accuracy: 0.000_1)
     }
 
     func testInvalidAndOutOfRangeHardwareFieldsReturnNil() {
@@ -299,6 +316,37 @@ final class BatteryRedesignTests: XCTestCase {
         XCTAssertEqual(BatteryPanelPresentation.signedWatts(-9.6), "−9.6 W")
         XCTAssertEqual(BatteryPanelPresentation.signedWatts(0.01), "0.0 W")
         XCTAssertNotNil(BatteryPanelPresentation.batterySettingsURL)
+    }
+
+    func testBatteryViewModelHistoryUpdatesSurviveBackwardWallClockStep() async throws {
+        let suiteName = "LynxBarTests.BatteryClockStep.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = MetricHistoryStore(fileURL: nil)
+        let anchor = Date(timeIntervalSince1970: 1_760_450_000)
+        let viewModel = BatteryViewModel(
+            settings: Settings(defaults: defaults),
+            historyStore: store,
+            now: { anchor }
+        )
+
+        viewModel.apply(BatterySnapshot(availability: .available, level: 0.80), at: anchor)
+        for _ in 0..<200 where viewModel.historyResult.points.isEmpty {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(try XCTUnwrap(viewModel.historyResult.points.last?.value), 0.80, accuracy: 0.001)
+
+        // Simulate backward wall-clock step (-120s): newer apply must still commit via monotonic query sequence
+        let steppedBack = anchor.addingTimeInterval(-120)
+        viewModel.apply(BatterySnapshot(availability: .available, level: 0.74), at: steppedBack)
+        for _ in 0..<200 {
+            if let last = viewModel.historyResult.points.last?.value, abs(last - 0.74) < 0.01 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(viewModel.historyResult.points.contains { abs($0.value - 0.74) < 0.01 })
     }
 
     func testBatteryPanelViewUsesLynxProgressBarAndHostsCleanlyAt420Width() throws {
