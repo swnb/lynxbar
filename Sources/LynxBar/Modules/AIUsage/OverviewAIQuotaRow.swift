@@ -57,7 +57,7 @@ struct OverviewAIQuotaRow: View {
     @ViewBuilder
     private func singleProviderContent(for providerID: AIUsageProviderID) -> some View {
         let state = providerState(for: providerID)
-        let window = state.currentSnapshot.flatMap(representativeWindow(from:))
+        let window = state.currentSnapshot.flatMap { representativeWindow(from: $0, for: providerID) }
 
         Image(systemName: providerID.symbolName)
             .font(Theme.Font.callout.weight(.semibold))
@@ -168,7 +168,7 @@ struct OverviewAIQuotaRow: View {
     @ViewBuilder
     private func multiProviderChip(for providerID: AIUsageProviderID, totalCount: Int) -> some View {
         let state = providerState(for: providerID)
-        let window = state.currentSnapshot.flatMap(representativeWindow(from:))
+        let window = state.currentSnapshot.flatMap { representativeWindow(from: $0, for: providerID) }
         let chipTint = leadingTint(for: providerID, state: state, window: window)
 
         HStack(spacing: totalCount > 2 ? 3 : 4) {
@@ -278,9 +278,12 @@ struct OverviewAIQuotaRow: View {
         aiUsage.providerStates[providerID] ?? .disabled(for: providerID)
     }
 
-    /// Selects the representative quota window for compact summary display.
-    private func representativeWindow(from snapshot: AIProviderQuotaSnapshot) -> AIQuotaWindow? {
-        snapshot.primaryWindow ?? snapshot.secondaryWindow ?? snapshot.additionalWindows.first
+    /// Selects the representative quota window for compact summary display, honoring any user-pinned window ID.
+    private func representativeWindow(
+        from snapshot: AIProviderQuotaSnapshot,
+        for providerID: AIUsageProviderID
+    ) -> AIQuotaWindow? {
+        snapshot.representativeWindow(pinnedWindowID: aiUsage.pinnedWindowID(for: providerID))
     }
 
     /// Leading icon tint reflecting error severity when stale or errored, quota headroom, or provider accent color.
@@ -314,7 +317,8 @@ struct OverviewAIQuotaRow: View {
         Self.accessibilityValueSummary(
             enabledIDs: enabledIDs,
             providerStates: aiUsage.providerStates,
-            displayStyle: aiUsage.displayStyle
+            displayStyle: aiUsage.displayStyle,
+            pinnedWindowIDs: aiUsage.pinnedWindowIDs
         )
     }
 
@@ -322,7 +326,8 @@ struct OverviewAIQuotaRow: View {
     static func accessibilityValueSummary(
         enabledIDs: [AIUsageProviderID],
         providerStates: [AIUsageProviderID: AIUsageProviderState],
-        displayStyle: AIQuotaDisplayStyle
+        displayStyle: AIQuotaDisplayStyle,
+        pinnedWindowIDs: [AIUsageProviderID: String] = [:]
     ) -> String {
         guard !enabledIDs.isEmpty else {
             return NSLocalizedString("Disabled in Settings", comment: "")
@@ -331,7 +336,7 @@ struct OverviewAIQuotaRow: View {
         if enabledIDs.count == 1, let providerID = enabledIDs.first {
             let state = providerStates[providerID] ?? .disabled(for: providerID)
             if let snapshot = state.currentSnapshot {
-                if let window = snapshot.primaryWindow ?? snapshot.secondaryWindow ?? snapshot.additionalWindows.first {
+                if let window = snapshot.representativeWindow(pinnedWindowID: pinnedWindowIDs[providerID]) {
                     let percent = Int((min(max(window.displayedRatio(style: displayStyle), 0), 1) * 100).rounded())
                     return String(
                         format: NSLocalizedString(
@@ -353,7 +358,7 @@ struct OverviewAIQuotaRow: View {
             let name = NSLocalizedString(providerID.displayName, comment: "")
             let state = providerStates[providerID] ?? .disabled(for: providerID)
             if let snapshot = state.currentSnapshot {
-                if let window = snapshot.primaryWindow ?? snapshot.secondaryWindow ?? snapshot.additionalWindows.first {
+                if let window = snapshot.representativeWindow(pinnedWindowID: pinnedWindowIDs[providerID]) {
                     let percent = Int((min(max(window.displayedRatio(style: displayStyle), 0), 1) * 100).rounded())
                     let value = String(
                         format: NSLocalizedString(

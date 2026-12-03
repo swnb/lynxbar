@@ -28,8 +28,10 @@ final class MemoryViewModel: ObservableObject, DemandDrivenModule {
     private let now: @Sendable () -> Date
     private var task: Task<Void, Never>?
     private var pressureSource: DispatchSourceMemoryPressure?
-    /// 仅由 `selectRange(_:)` 递增的选窗代次：避免采样循环中途取消时误伤并发 `selectRange` 的合法查询结果。
+    /// 仅由 `selectRange(_:)` 或 `clearHistoryState()` 递增的选窗代次：避免旧窗口查询回写覆盖最新选择。
     private var rangeSelectionGeneration: UInt64 = 0
+    /// 仅由 `clearHistoryState()` 递增的清空代次，阻止清空前在途采样覆写 `recentHistory`。
+    private var historyClearGeneration: UInt64 = 0
 
     /// 初始化内存视图模型，支持依赖注入采样器、时钟与休眠函数以实现确定性离线单测。
     init(
@@ -74,6 +76,7 @@ final class MemoryViewModel: ObservableObject, DemandDrivenModule {
 
                 let range = self.selectedRange
                 let selectionGen = self.rangeSelectionGeneration
+                let clearGen = self.historyClearGeneration
                 let history = await self.historyStore.query(
                     .memoryUsage,
                     range: range,
@@ -91,10 +94,12 @@ final class MemoryViewModel: ObservableObject, DemandDrivenModule {
 
                 self.snapshot = next
                 self.lastNumericSampleAt = timestamp
-                self.recentHistory = recent
-                if self.rangeSelectionGeneration == selectionGen, self.selectedRange == range {
-                    self.historyResult = history
-                    self.swapHistoryResult = swapHistory
+                if self.historyClearGeneration == clearGen {
+                    self.recentHistory = recent
+                    if self.rangeSelectionGeneration == selectionGen, self.selectedRange == range {
+                        self.historyResult = history
+                        self.swapHistoryResult = swapHistory
+                    }
                 }
                 do {
                     try await self.sleeper(SamplingPolicy.liveInterval(self.settings.updateInterval))
@@ -136,6 +141,15 @@ final class MemoryViewModel: ObservableObject, DemandDrivenModule {
     func stopSampling() {
         task?.cancel()
         task = nil
+    }
+
+    /// 响应 Settings 清空本地历史，立即重置内存占比、Swap 与 Overview 60 秒曲线并使清空前的在途查询失效。
+    func clearHistoryState() {
+        historyClearGeneration &+= 1
+        rangeSelectionGeneration &+= 1
+        historyResult = .empty(selectedRange)
+        swapHistoryResult = .empty(selectedRange)
+        recentHistory = .empty(.minute)
     }
 
     private func startPressureMonitor() {

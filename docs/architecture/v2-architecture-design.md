@@ -55,7 +55,7 @@
 
 1. **System health**：`Healthy` / `Attention` / `Critical` / `Collecting`，不显示无法解释的 `0–100` 装饰性综合分数。
 2. **资源决策摘要**：`CPU` 使用率、`Memory` 容量占用与压力状态、主磁盘容量占用、主网络实时紧凑上下行速率（`OverviewNetworkSummaryFormatter`，离线显示 `Unavailable`，`< 1 KB/s` 显示 `Idle`，活跃时显示 `↓1.2M ↑84K` 并附完整悬停 tooltip）；每行可直接跳转到对应详情页。
-3. **可选 AI 配额行（`OverviewAIQuotaRow`，固定 `36pt`）**：1–2 服务商模式展示窗口短标（`5h` / `7d` / `CR` / `M`），3 服务商模式保留紧凑并排且在 `lastError != nil` 时显式渲染警告三角图标。
+3. **可选 AI 配额行（`OverviewAIQuotaRow`，固定 `36pt`）**：默认展示各服务商主窗口，并支持联动用户在 AI 详情页为任一服务商固定的代表窗口（`Settings.aiPinnedWindowIDs`）；1–2 服务商模式展示窗口短标（`5h` / `7d` / `CR` / `M`），3 服务商模式保留紧凑并排且在 `lastError != nil` 时显式渲染警告三角图标。
 4. **主趋势（Primary trend）**：`CPU` / `Memory` / `Network` 三选一，固定展示最近 60 秒真实样本。
 5. **Attention 与 Top processes**：仅展示最高优先级的可解释问题、实际测量值与 `Review` 入口；底部展示真实进程名称、CPU 与内存列，支持按 CPU / Memory 排序。
 
@@ -69,8 +69,8 @@
   - `GPU`：接入 `.gpuUsage` 有界持久化历史与 `RangePicker(1m / 1h / 5h / 1d)` + 区间峰值标签；优先解析 Apple Silicon `IOAccelerator` 的 `"In use system memory"`、`"Alloc system memory"` 与 `"gpu-core-count"`（保留 `"In use system memory (driver)"` 兼容回退），首屏可视化 GPU 内存进度条与全部检测到的 Metal 设备明细，配合热状态上下文。
   - `Battery`：以公开 `IOPSCopyPowerSourcesInfo` 为权威主链路，附加只读可降级 `AppleSmartBattery` 硬件诊断层（有符号 64 位补码电流计算的实时充放电功率、Apple Silicon 整机功耗、适配器额定瓦数、循环次数、最大容量百分比与可选电池温度）；接入 `.batteryLevel` 有界持久化历史与 `RangePicker(1h / 5h / 1d)` + 窗口净电量变化角标，复用 P0 零轮询 `PowerSourceNotificationMonitor`（`IOPSNotificationCreateRunLoopSource`）在电源状态变更时顺手记录样本而不增加轮询功耗；内置 `LynxProgressBar`、macOS 系统电池设置快捷入口、复用 P0 近期 CPU 归因的 `Top energy consumers` 摘要与一键跳转 CPU，并集成带设置引导的 `AccessoryPower`（macOS 蓝牙/AirPods/HID/手柄及 opt-in BLE 与 iPhone/iPad 电量）。
   - `Thermal`：基于系统公开热状态通知（`ProcessInfo.thermalState`）的订阅驱动状态，纳入 `SystemHealthEvaluator` 评估，不构造虚假数值轮询。
-- **Settings**：集中管理菜单栏模式、监控周期（实时刷新 `1 / 2 / 5 / 10` 秒、`CPU top apps history` 后台归因 `Off / 30s / 1m / 5m`、AI 额度、磁盘容量、`Public IP refresh`（在关闭 `Show public IP` 时联动禁用并提示）、Battery/GPU 后台更新）、模块开关、隐私、进程采集行数（`5–20` 步长 `5` Stepper）、登录启动、外观偏好（`System / Dark / Light`）以及底部 `Application` 操作卡（版本号、`About LynxBar`、`Quit LynxBar`）。
-- **AI Quota（Opt-in）**：面向 Claude、OpenAI Codex 与 Antigravity 的多服务商订阅配额监控能力（`AIUsageProvider` / `CodexBarUsageProvider` 适配 [`CodexBarCore`](https://github.com/steipete/CodexBar) MIT，显式关闭浏览器 Cookie 抓取）已落地，支持独立按服务商开关与多卡片同屏展示，设计参见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)。
+- **Settings**：集中管理菜单栏模式（内置复用 `MenuBarStatusFormatter` 的实时预览条 `SettingsMenuBarPreview`）、监控周期（实时刷新 `1 / 2 / 5 / 10` 秒、`CPU top apps history` 后台归因 `Off / 30s / 1m / 5m`、AI 额度、磁盘容量、`Public IP refresh`（在关闭 `Show public IP` 时联动禁用并提示）、Battery/GPU 后台更新）、模块开关、本地 `History` 存储治理（展示 `history-v3.plist` 实测体积与有界桶总数、访达定位、脱敏纯净 JSON 导出、带确认弹窗的清空历史并同步刷新各模块曲线状态）、隐私、进程采集行数（`5–20` 步长 `5` Stepper）、外观偏好（`System / Dark / Light`）、登录启动、带确认弹窗的 `Reset Defaults…`（恢复默认偏好而不误删本地历史）以及底部 `Application` 操作卡（版本号、`About LynxBar`、`Quit LynxBar`）。
+- **AI Quota（Opt-in）**：面向 Claude、OpenAI Codex 与 Antigravity 的多服务商订阅配额监控能力（`AIUsageProvider` / `CodexBarUsageProvider` 适配 [`CodexBarCore`](https://github.com/steipete/CodexBar) MIT，显式关闭浏览器 Cookie 抓取）已落地，支持独立按服务商开关、多卡片同屏展示、纯内存消耗速率与预计耗尽估算（`AIQuotaBurnRate`，仅当真实观测跨度 `≥ 120s` 且增量 `≥ 1%` 时展示，跨重置周期自动重建基线）以及按服务商固定任意多窗口作为 `Overview` 与菜单栏代表窗口，设计参见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)。
 
 ---
 

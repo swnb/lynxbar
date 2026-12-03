@@ -185,7 +185,13 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
 
     private func installMonitor() {
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            Task { @MainActor in self?.close() }
+            Task { @MainActor in
+                guard NSApp.modalWindow == nil,
+                      !NSApp.windows.contains(where: { $0 is NSSavePanel && $0.isVisible }) else {
+                    return
+                }
+                self?.close()
+            }
         }
     }
 

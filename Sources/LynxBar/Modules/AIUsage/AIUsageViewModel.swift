@@ -76,11 +76,14 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
         var consecutiveFailureCount: Int = 0
         var lastManualRefreshAt: Date?
         var lastCachedSnapshot: AIProviderQuotaSnapshot?
+        /// 仅存内存的各配额窗口近期采样点（用于消耗速率估算，禁用时立即清零）。
+        var windowSamples: [String: [AIQuotaWindowSample]] = [:]
     }
 
     @Published private(set) var providerStates: [AIUsageProviderID: AIUsageProviderState]
     @Published private(set) var displayStyle: AIQuotaDisplayStyle
     @Published private(set) var refreshInterval: ScheduledRefreshInterval
+    @Published private(set) var pinnedWindowIDs: [AIUsageProviderID: String]
 
     // MARK: - Temporary Single-Provider Compatibility Shims
 
@@ -131,6 +134,7 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
         self.now = now
         self.displayStyle = settings.aiQuotaDisplayStyle
         self.refreshInterval = settings.aiUsageRefreshInterval
+        self.pinnedWindowIDs = settings.aiPinnedWindowIDs
 
         let initialEnabled = Set(settings.enabledAIUsageProviders)
         self.enabledProviders = initialEnabled
@@ -255,6 +259,40 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     /// Updates the background scheduled refresh interval on this view model's injected `Settings`.
     func setRefreshInterval(_ interval: ScheduledRefreshInterval) {
         settings.aiUsageRefreshInterval = interval
+    }
+
+    /// 返回 `providerID` 当前手动固定到 Overview 与菜单栏的窗口 ID，未固定时返回 `nil`。
+    func pinnedWindowID(for providerID: AIUsageProviderID) -> String? {
+        pinnedWindowIDs[providerID]
+    }
+
+    /// 切换指定服务商某配额窗口的固定态：再次点击已固定窗口即取消固定并恢复默认主窗口。
+    func togglePinnedWindow(_ windowID: String, for providerID: AIUsageProviderID) {
+        let trimmed = windowID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if pinnedWindowIDs[providerID] == trimmed {
+            settings.setPinnedAIWindowID(nil, for: providerID)
+        } else {
+            settings.setPinnedAIWindowID(trimmed, for: providerID)
+        }
+    }
+
+    /// 返回 `providerID` 在 Overview 与菜单栏中的代表窗口（优先命中已固定窗口，缺省时回落默认主窗口）。
+    func representativeWindow(for providerID: AIUsageProviderID) -> AIQuotaWindow? {
+        snapshot(for: providerID)?.representativeWindow(pinnedWindowID: pinnedWindowIDs[providerID])
+    }
+
+    /// 基于当前会话内存观测轨迹估算 `window` 的消耗节奏；样本不足或静止时返回 `nil`。
+    func paceAssessment(
+        for window: AIQuotaWindow,
+        providerID: AIUsageProviderID
+    ) -> AIQuotaPaceAssessment? {
+        let samples = runtimeStates[providerID]?.windowSamples[window.id] ?? []
+        return AIQuotaBurnRate.estimate(
+            samples: samples,
+            currentWindow: window,
+            now: now()
+        )
     }
 
     /// Triggers a single-flight catch-up refresh after macOS wakes from sleep for enabled providers whose interval has elapsed.
@@ -582,6 +620,13 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
                 self?.handleRefreshIntervalChange(interval)
             }
             .store(in: &cancellables)
+
+        settings.$aiPinnedWindowIDs
+            .removeDuplicates()
+            .sink { [weak self] pinned in
+                self?.pinnedWindowIDs = pinned
+            }
+            .store(in: &cancellables)
     }
 
     /// Reconciles active per-provider polling timers when the user changes `aiUsageRefreshInterval`.
@@ -670,6 +715,7 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
         runtime.consecutiveFailureCount = 0
         runtime.lastManualRefreshAt = nil
         runtime.lastCachedSnapshot = nil
+        runtime.windowSamples = [:]
         runtimeStates[providerID] = runtime
 
         if providerStates[providerID] != .disabled(for: providerID) {
@@ -872,6 +918,19 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
         case .success(let snapshot):
             runtime.consecutiveFailureCount = 0
             runtime.lastCachedSnapshot = snapshot
+            let activeWindowIDs = Set(snapshot.allWindows.map(\.id))
+            runtime.windowSamples = runtime.windowSamples.filter { activeWindowIDs.contains($0.key) }
+            for window in snapshot.allWindows {
+                let sample = AIQuotaWindowSample(
+                    observedAt: snapshot.fetchedAt,
+                    usedRatio: window.usedRatio,
+                    resetsAt: window.resetsAt
+                )
+                runtime.windowSamples[window.id] = AIQuotaBurnRate.appending(
+                    sample,
+                    to: runtime.windowSamples[window.id] ?? []
+                )
+            }
             current.lastSuccessfulFetchAt = snapshot.fetchedAt
             current.lastError = nil
             current.state = .loaded(snapshot)

@@ -147,6 +147,179 @@ struct AIQuotaWindow: Equatable, Sendable {
     }
 }
 
+/// 单次 AI 配额窗口的内存观测点，仅用于同周期消耗速率估算，不落盘且不含账号凭据。
+struct AIQuotaWindowSample: Equatable, Sendable {
+    let observedAt: Date
+    let usedRatio: Double
+    let resetsAt: Date?
+
+    /// 构造归一化观测点：将 `usedRatio` 裁剪至 `0...1` 并清洗无效纪元重置时间。
+    init(observedAt: Date, usedRatio: Double, resetsAt: Date?) {
+        self.observedAt = observedAt
+        self.usedRatio = usedRatio.isFinite ? min(max(usedRatio, 0), 1) : 0
+        self.resetsAt = AIQuotaWindow.sanitizedResetDate(resetsAt)
+    }
+}
+
+/// 单个 AI 配额窗口的消耗节奏评估结论。
+enum AIQuotaPaceAssessment: Equatable, Sendable {
+    /// 窗口额度已耗尽（`remainingRatio <= 0`）。
+    case exhausted
+    /// 按近期消耗斜率预计早于重置时间耗尽。
+    case runsOutBeforeReset(estimatedRemaining: TimeInterval, ratePerHour: Double)
+    /// 按近期消耗斜率预计可撑至下次重置。
+    case lastsUntilReset(ratePerHour: Double)
+    /// 存在显著消耗斜率但服务端未返回有效重置时间。
+    case burning(ratePerHour: Double)
+}
+
+/// 纯函数 AI 配额消耗节奏估算器：自动识别周期重置、过滤抖动噪声，样本不足、过旧或静止时不编造预测。
+enum AIQuotaBurnRate {
+    static let maxRetainedSamplesPerWindow = 12
+    static let minimumSpanSeconds: TimeInterval = 120
+    static let minimumUsedDelta: Double = 0.01
+    static let resetDropThreshold: Double = 0.02
+    static let resetDateJumpThreshold: TimeInterval = 300
+    static let maxProjectedRemainingSeconds: TimeInterval = 30 * 86_400
+    /// 超过 1 小时未刷新样本视为陈旧轨迹，不再继续外推预计耗尽时间。
+    static let maxSampleAgeSeconds: TimeInterval = 3_600
+    private static let floatTolerance: Double = 1e-9
+
+    /// 追加最新观测点并保持单调有界；若检测到跨周期重置则清空旧周期样本，避免将重置回落或静置基线算进新周期斜率。
+    static func appending(
+        _ sample: AIQuotaWindowSample,
+        to existing: [AIQuotaWindowSample]
+    ) -> [AIQuotaWindowSample] {
+        guard let last = existing.last else {
+            return [sample]
+        }
+        guard sample.observedAt > last.observedAt else {
+            return existing
+        }
+        if didReset(from: last, to: sample) {
+            return [sample]
+        }
+        var updated = existing
+        updated.append(sample)
+        if updated.count > maxRetainedSamplesPerWindow {
+            updated.removeFirst(updated.count - maxRetainedSamplesPerWindow)
+        }
+        return updated
+    }
+
+    /// 基于同周期观测轨迹估算当前窗口消耗速率与预计可撑时长；已过期重置窗、样本过旧、跨度不足 2 分钟或增量不足 1% 返回 `nil`。
+    static func estimate(
+        samples: [AIQuotaWindowSample],
+        currentWindow: AIQuotaWindow,
+        now: Date
+    ) -> AIQuotaPaceAssessment? {
+        let untilReset: TimeInterval?
+        if let resetsAt = currentWindow.resetsAt {
+            let remaining = resetsAt.timeIntervalSince(now)
+            // 若已知重置时间已过期（例如陈旧快照跨过重置点），不再误报已耗尽或正在消耗。
+            guard remaining.isFinite, remaining > 0 else {
+                return nil
+            }
+            untilReset = remaining
+        } else {
+            untilReset = nil
+        }
+
+        if currentWindow.remainingRatio <= 0.0001 {
+            return .exhausted
+        }
+        let sorted = samples.sorted { $0.observedAt < $1.observedAt }
+        guard !sorted.isEmpty else { return nil }
+
+        // 仅截取最近一个连续周期内的样本，剔除重置前的旧观测。
+        var cycle: [AIQuotaWindowSample] = [sorted[0]]
+        for sample in sorted.dropFirst() {
+            if let prior = cycle.last, didReset(from: prior, to: sample) {
+                cycle = [sample]
+            } else if sample.observedAt > (cycle.last?.observedAt ?? .distantPast) {
+                cycle.append(sample)
+            }
+        }
+        if let last = cycle.last {
+            let sampleAge = now.timeIntervalSince(last.observedAt)
+            guard sampleAge.isFinite, sampleAge >= 0, sampleAge <= maxSampleAgeSeconds else {
+                return nil
+            }
+            let currentSample = AIQuotaWindowSample(
+                observedAt: now,
+                usedRatio: currentWindow.usedRatio,
+                resetsAt: currentWindow.resetsAt
+            )
+            if didReset(from: last, to: currentSample) {
+                return nil
+            }
+        }
+        guard cycle.count >= 2,
+              let first = cycle.first,
+              let last = cycle.last else {
+            return nil
+        }
+
+        let span = last.observedAt.timeIntervalSince(first.observedAt)
+        let deltaUsed = last.usedRatio - first.usedRatio
+        guard span.isFinite,
+              span >= minimumSpanSeconds,
+              deltaUsed.isFinite,
+              deltaUsed + floatTolerance >= minimumUsedDelta else {
+            return nil
+        }
+
+        let ratePerSecond = deltaUsed / span
+        let ratePerHour = ratePerSecond * 3_600
+        guard ratePerSecond.isFinite, ratePerSecond > 0, ratePerHour.isFinite else {
+            return nil
+        }
+
+        let timeToExhaustion = currentWindow.remainingRatio / ratePerSecond
+        guard timeToExhaustion.isFinite, timeToExhaustion >= 0 else {
+            return nil
+        }
+
+        if let untilReset {
+            if timeToExhaustion < untilReset {
+                if timeToExhaustion <= maxProjectedRemainingSeconds {
+                    return .runsOutBeforeReset(
+                        estimatedRemaining: timeToExhaustion,
+                        ratePerHour: ratePerHour
+                    )
+                }
+                return .burning(ratePerHour: ratePerHour)
+            }
+            return .lastsUntilReset(ratePerHour: ratePerHour)
+        }
+
+        return .burning(ratePerHour: ratePerHour)
+    }
+
+    /// 判定两个相邻观测点之间是否发生了配额周期重置（使用率明显回落、`resetsAt` 空/非空切换、跨过上一周期重置点或重置时间跳变超过 5 分钟）。
+    private static func didReset(
+        from previous: AIQuotaWindowSample,
+        to next: AIQuotaWindowSample
+    ) -> Bool {
+        if next.usedRatio + resetDropThreshold < previous.usedRatio - floatTolerance {
+            return true
+        }
+        if (previous.resetsAt == nil) != (next.resetsAt == nil) {
+            return true
+        }
+        if let prevReset = previous.resetsAt {
+            if next.observedAt >= prevReset {
+                return true
+            }
+            if let nextReset = next.resetsAt,
+               abs(nextReset.timeIntervalSince(prevReset)) > resetDateJumpThreshold {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 /// Optional pay-as-you-go or overage spend summary reported alongside subscription windows.
 struct AIExtraUsageSummary: Equatable, Sendable {
     /// Indicates whether pay-as-you-go extra usage is enabled on the account.
@@ -229,6 +402,29 @@ struct AIProviderQuotaSnapshot: Equatable, Sendable {
         self.credits = credits
         self.accountLabel = accountLabel
         self.fetchedAt = fetchedAt
+    }
+
+    /// 按规范展示顺序返回本快照包含的全部配额窗口（主窗口、次窗口及附加模型窗口）。
+    var allWindows: [AIQuotaWindow] {
+        var windows: [AIQuotaWindow] = []
+        if let primaryWindow {
+            windows.append(primaryWindow)
+        }
+        if let secondaryWindow {
+            windows.append(secondaryWindow)
+        }
+        windows.append(contentsOf: additionalWindows)
+        return windows
+    }
+
+    /// 解析用于 Overview 与菜单栏摘要的代表窗口：若用户固定的 `pinnedWindowID` 仍在当前快照中则优先返回，否则安全回落默认主窗口。
+    func representativeWindow(pinnedWindowID: String?) -> AIQuotaWindow? {
+        if let pinnedWindowID = pinnedWindowID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !pinnedWindowID.isEmpty,
+           let matched = allWindows.first(where: { $0.id == pinnedWindowID }) {
+            return matched
+        }
+        return primaryWindow ?? secondaryWindow ?? additionalWindows.first
     }
 }
 

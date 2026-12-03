@@ -184,6 +184,7 @@ final class Settings: ObservableObject {
         static let codexUsageEnabled = "aiUsage.codex.enabled"
         static let antigravityUsageEnabled = "aiUsage.antigravity.enabled"
         static let aiQuotaDisplayStyle = "aiUsage.displayStyle"
+        static let aiPinnedWindowIDs = "aiUsage.pinnedWindowIDs"
         static let aiUsageSectionVisible = "module.aiUsage.visible"
         static let aiUsageRefreshInterval = "aiUsage.refreshInterval"
         static let publicIPRefreshInterval = "network.publicIP.refreshInterval"
@@ -333,6 +334,25 @@ final class Settings: ObservableObject {
         didSet { defaults.set(aiQuotaDisplayStyle.rawValue, forKey: Key.aiQuotaDisplayStyle) }
     }
 
+    /// 各 AI 服务商用户手动固定到 Overview 与菜单栏的配额窗口 ID 映射（空字典表示遵循各服务商默认主窗口）。
+    /// Consumers observing `$aiPinnedWindowIDs` must consume the published value directly.
+    @Published var aiPinnedWindowIDs: [AIUsageProviderID: String] {
+        didSet {
+            let encoded = Dictionary(
+                uniqueKeysWithValues: aiPinnedWindowIDs.compactMap { key, value -> (String, String)? in
+                    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return nil }
+                    return (key.rawValue, trimmed)
+                }
+            )
+            if encoded.isEmpty {
+                defaults.removeObject(forKey: Key.aiPinnedWindowIDs)
+            } else {
+                defaults.set(encoded, forKey: Key.aiPinnedWindowIDs)
+            }
+        }
+    }
+
     /// Controls visibility of the AI destination tab in `BottomNavigation` (defaults to `true`); does not enable network fetches on its own.
     @Published var aiUsageSectionVisible: Bool {
         didSet { defaults.set(aiUsageSectionVisible, forKey: Key.aiUsageSectionVisible) }
@@ -396,6 +416,9 @@ final class Settings: ObservableObject {
         self.antigravityUsageEnabled = resolvedAntigravity
         self.aiUsageEnabled = resolvedAnyAIUsage
         self.aiQuotaDisplayStyle = .validated(defaults.string(forKey: Key.aiQuotaDisplayStyle))
+        self.aiPinnedWindowIDs = Self.validatedPinnedAIWindowIDs(
+            defaults.dictionary(forKey: Key.aiPinnedWindowIDs)
+        )
         self.aiUsageSectionVisible = (defaults.object(forKey: Key.aiUsageSectionVisible) as? Bool) ?? true
         let initialInterval = SamplingPolicy.liveInterval(
             (defaults.object(forKey: Key.updateInterval) as? Double) ?? 2.0
@@ -541,6 +564,93 @@ final class Settings: ObservableObject {
         case .antigravity:
             antigravityUsageEnabled = enabled
         }
+    }
+
+    /// 返回用户为 `providerID` 固定到 Overview 与菜单栏的配额窗口 ID，未固定返回 `nil`。
+    func pinnedAIWindowID(for providerID: AIUsageProviderID) -> String? {
+        aiPinnedWindowIDs[providerID]
+    }
+
+    /// 设置或清除指定 AI 服务商在 Overview 与菜单栏中的固定展示窗口 ID。
+    func setPinnedAIWindowID(_ windowID: String?, for providerID: AIUsageProviderID) {
+        var next = aiPinnedWindowIDs
+        let trimmed = windowID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            next[providerID] = trimmed
+        } else {
+            next.removeValue(forKey: providerID)
+        }
+        guard next != aiPinnedWindowIDs else { return }
+        aiPinnedWindowIDs = next
+    }
+
+    /// 将全部偏好设置一键恢复为出厂默认值（不删除本地历史归档）；先关闭所有 opt-in 隐私开关并重置槽位再恢复显示模式，避免瞬态触发外设/AI 采样。
+    func resetToDefaults(syncLaunchAtLogin: Bool = !AppDelegate.isRunningUnderXCTest) {
+        // 1. 先关闭全部 opt-in 隐私与 AI 开关，防止后续恢复菜单栏槽位/模式期间瞬态拉起蓝牙、MobileDevice 或 AI 轮询。
+        if standardBLEBatteryEnabled { standardBLEBatteryEnabled = false }
+        if pairedAppleDeviceBatteryEnabled { pairedAppleDeviceBatteryEnabled = false }
+        if showPublicIP { showPublicIP = false }
+        if !aiPinnedWindowIDs.isEmpty { aiPinnedWindowIDs = [:] }
+        if aiUsageEnabled || claudeUsageEnabled || codexUsageEnabled || antigravityUsageEnabled {
+            aiUsageEnabled = false
+        }
+        if aiQuotaDisplayStyle != .remaining { aiQuotaDisplayStyle = .remaining }
+
+        // 2. 先将 menuBarSlots 恢复为推荐三槽，再恢复 menuBarDisplayMode，避免 `.minimal -> .compact` 瞬间暴露旧的 `.accessoryBattery`/`.aiUsage` 槽位。
+        if menuBarSlots != MenuBarStatusSlot.recommended {
+            menuBarSlots = MenuBarStatusSlot.recommended
+        }
+        if menuBarDisplayMode != .compact {
+            menuBarDisplayMode = .compact
+        }
+
+        // 3. 恢复采样周期、可见页签、进程上限、外观与开机自启（仅写入有差异的字段以避免无谓通知风暴）。
+        if updateInterval != 2.0 { updateInterval = 2.0 }
+        if !cpuEnabled { cpuEnabled = true }
+        if !memoryEnabled { memoryEnabled = true }
+        if !diskEnabled { diskEnabled = true }
+        if !networkEnabled { networkEnabled = true }
+        if !gpuEnabled { gpuEnabled = true }
+        if !batteryEnabled { batteryEnabled = true }
+        if !aiUsageSectionVisible { aiUsageSectionVisible = true }
+        if diskCapacityCadence != .tenMinutes { diskCapacityCadence = .tenMinutes }
+        if aiUsageRefreshInterval != ScheduledRefreshModule.aiUsage.defaultInterval {
+            aiUsageRefreshInterval = ScheduledRefreshModule.aiUsage.defaultInterval
+        }
+        if publicIPRefreshInterval != .tenMinutes { publicIPRefreshInterval = .tenMinutes }
+        if batteryBackgroundRefreshInterval != ScheduledRefreshModule.battery.defaultInterval {
+            batteryBackgroundRefreshInterval = ScheduledRefreshModule.battery.defaultInterval
+        }
+        if gpuBackgroundRefreshInterval != ScheduledRefreshModule.gpu.defaultInterval {
+            gpuBackgroundRefreshInterval = ScheduledRefreshModule.gpu.defaultInterval
+        }
+        if cpuAttributionInterval != ScheduledRefreshModule.cpuAttribution.defaultInterval {
+            cpuAttributionInterval = ScheduledRefreshModule.cpuAttribution.defaultInterval
+        }
+        if processTopN != 10 { processTopN = 10 }
+        if appearanceMode != .system { appearanceMode = .system }
+        if launchAtLogin { launchAtLogin = false }
+        if syncLaunchAtLogin {
+            LaunchAtLogin.set(false)
+        }
+    }
+
+    /// 校验持久化字典中的固定窗口 ID 映射，过滤未知 provider key 与空白窗口 ID。
+    private static func validatedPinnedAIWindowIDs(
+        _ raw: [String: Any]?
+    ) -> [AIUsageProviderID: String] {
+        guard let raw else { return [:] }
+        var result: [AIUsageProviderID: String] = [:]
+        for (rawKey, rawValue) in raw {
+            guard let providerID = AIUsageProviderID(rawValue: rawKey),
+                  let windowID = rawValue as? String else {
+                continue
+            }
+            let trimmed = windowID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            result[providerID] = trimmed
+        }
+        return result
     }
 
     /// Persists an in-memory legacy Claude migration before another provider key creates `hasAnyPerProviderKey` state.

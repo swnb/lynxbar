@@ -1031,3 +1031,37 @@
 "1 volume" = "1 个卷";
 "1 disk" = "1 块磁盘";
 "Dismiss error" = "关闭错误提示";
+
+/* P2: AI Quota Burn-Rate & Pinned Window + Settings Governance */
+"Quota exhausted until reset" = "已耗尽，等待重置";
+"~%@ left at %@" = "约剩 %@（%@）";
+"On track until reset · %@" = "可撑至重置 · %@";
+"%@ pace" = "当前消耗 %@";
+"Pin to Overview & Menu Bar" = "固定到概览与菜单栏";
+"Pinned to Overview & Menu Bar (click to unpin)" = "已固定到概览与菜单栏（点击取消）";
+"Pin %@ to Overview and Menu Bar" = "将 %@ 固定到概览与菜单栏";
+"Unpin %@ from Overview and Menu Bar" = "取消将 %@ 固定到概览与菜单栏";
+"Menu bar preview" = "菜单栏预览";
+"Checking local history…" = "正在检查本地历史…";
+"1 bucket" = "1 个时间桶";
+"%lld buckets" = "%lld 个时间桶";
+"history-v3.plist · %@ · %@" = "history-v3.plist · %@ · %@";
+"In memory · %@" = "仅内存 · %@";
+"No saved history yet" = "尚无本地历史记录";
+"Reveal history archive in Finder" = "在访达中显示历史归档文件";
+"Export JSON…" = "导出 JSON…";
+"Exporting…" = "正在导出…";
+"Clear History…" = "清空历史…";
+"Clearing…" = "正在清空…";
+"Clear local history?" = "清空本地历史记录？";
+"Clear History" = "清空历史";
+"Removes up to 1 week of saved trend and CPU app history from this Mac. Your preferences will not be changed." = "将删除此 Mac 上最多 1 周的已保存趋势与 CPU 应用历史记录，不会更改你的偏好设置。";
+"Local history cleared" = "已清空本地历史记录";
+"Exported %@" = "已导出 %@";
+"Preferences" = "偏好设置";
+"Restore default intervals, slots, and toggles" = "恢复默认的采样周期、菜单栏槽位与各项开关";
+"Preferences restored to defaults" = "已恢复默认偏好设置";
+"Reset Defaults…" = "恢复默认…";
+"Reset preferences to defaults?" = "将偏好设置恢复为默认值？";
+"Reset Defaults" = "恢复默认";
+"Restores menu bar slots, sampling intervals, privacy switches, and appearance to defaults. Saved local history is kept." = "将菜单栏槽位、采样周期、隐私开关与外观恢复为默认值。已保存的本地历史记录将予以保留。";

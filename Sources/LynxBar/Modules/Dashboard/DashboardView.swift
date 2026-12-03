@@ -163,7 +163,8 @@ struct DashboardView: View {
                 case .settings:
                     SettingsView(
                         onOpenAbout: openAbout,
-                        onQuit: quitApp
+                        onQuit: quitApp,
+                        onHistoryCleared: handleHistoryCleared
                     )
                 }
             }
@@ -194,6 +195,17 @@ struct DashboardView: View {
             memoryPressure: memory.pressure,
             swapUsedBytes: memory.snapshot.swapUsed
         )
+    }
+
+    /// 用户在 Settings 清空本地历史后，立即同步清空全部监控模块的曲线、Overview 60 秒趋势与归因缓存，并使清空前的在途查询失效。
+    private func handleHistoryCleared() {
+        cpu.clearHistoryState()
+        memory.clearHistoryState()
+        disk.clearHistoryState()
+        network.clearHistoryState()
+        gpu.clearHistoryState()
+        battery.clearHistoryState()
+        process.clearHistoryState()
     }
 
     /// 基于与 Overview 同源的实时信号计算系统整体健康严重度，驱动顶部 Header 真实状态徽章。

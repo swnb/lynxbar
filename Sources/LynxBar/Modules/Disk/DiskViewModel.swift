@@ -279,6 +279,20 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         updateRefreshingState()
     }
 
+    /// 响应 Settings 清空本地历史，立即重置磁盘容量、读写活动趋势与窗口累计读写汇总，并阻止清空前在途查询回写。
+    func clearHistoryState() {
+        capacityRangeGeneration &+= 1
+        capacityQuerySequence &+= 1
+        lastCommittedCapacityQuerySequence = capacityQuerySequence
+        activityRangeGeneration &+= 1
+        activityQuerySequence &+= 1
+        lastCommittedActivityQuerySequence = activityQuerySequence
+        historyResult = .empty(selectedRange)
+        readHistoryResult = .empty(selectedActivityRange)
+        writeHistoryResult = .empty(selectedActivityRange)
+        selectedActivityTotals = presentableActivityTotals(.empty(selectedActivityRange))
+    }
+
     // MARK: - 按需实时读写活动采样生命周期（`.diskActivity` / `.diskProcessAttribution`）
 
     /// 启动物理磁盘实时读写活动采样（仅在 `.diskActivity` demand 激活时运行）。

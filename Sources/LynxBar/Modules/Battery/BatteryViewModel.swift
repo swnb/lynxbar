@@ -89,6 +89,16 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         setSamplingMode(.stopped)
     }
 
+    /// 响应用户在 Settings 中清空本地历史，取消未落盘的排队写入并立即重置当前电量趋势曲线。
+    func clearHistoryState() {
+        pendingHistoryTask?.cancel()
+        pendingHistoryTask = nil
+        rangeSelectionGeneration &+= 1
+        latestQuerySequence &+= 1
+        lastCommittedQuerySequence = latestQuerySequence
+        historyResult = .empty(selectedRange)
+    }
+
     /// 切换电池采样档位：前台可见时跑 `liveInterval`，仅后台定时租约存活时降档至用户配置的分钟级周期。
     func setSamplingMode(_ mode: SamplingMode) {
         guard mode != samplingMode else { return }
@@ -190,10 +200,11 @@ final class BatteryViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         let previousTask = pendingHistoryTask
         pendingHistoryTask = Task { [weak self] in
             await previousTask?.value
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             if let validLevel {
                 await self.historyStore.record(.batteryLevel, value: validLevel, at: timestamp)
             }
+            guard !Task.isCancelled else { return }
             let queried = await self.historyStore.query(
                 .batteryLevel,
                 range: range,

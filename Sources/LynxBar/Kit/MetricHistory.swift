@@ -1250,6 +1250,166 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         }
         return (total, duration)
     }
+
+    /// 统计当前归档中所有有界聚合桶数量及真实样本起止时间跨度，供 Settings 存储治理展示。
+    func stats(fileURL: URL?, fileSizeBytes: UInt64?) -> MetricHistoryStorageStats {
+        var seriesCount = 0
+        var oldest: Date?
+        var newest: Date?
+
+        func recordTimestamp(_ date: Date) {
+            if let currentOldest = oldest {
+                if date < currentOldest { oldest = date }
+            } else {
+                oldest = date
+            }
+            if let currentNewest = newest {
+                if date > currentNewest { newest = date }
+            } else {
+                newest = date
+            }
+        }
+
+        for archive in series.values {
+            for buckets in archive.tiers.values {
+                seriesCount += buckets.count
+                if let first = buckets.first { recordTimestamp(first.timestamp) }
+                if let last = buckets.last { recordTimestamp(last.timestamp) }
+            }
+        }
+
+        let transferCount = networkTransferBuckets.count + diskTransferBuckets.count
+        if let first = networkTransferBuckets.first { recordTimestamp(first.timestamp) }
+        if let last = networkTransferBuckets.last { recordTimestamp(last.timestamp) }
+        if let first = diskTransferBuckets.first { recordTimestamp(first.timestamp) }
+        if let last = diskTransferBuckets.last { recordTimestamp(last.timestamp) }
+
+        let attributionCount = cpuAttribution1mBuckets.count + cpuAttribution5mBuckets.count
+        if let first = cpuAttribution1mBuckets.first { recordTimestamp(first.timestamp) }
+        if let last = cpuAttribution1mBuckets.last { recordTimestamp(last.timestamp) }
+        if let first = cpuAttribution5mBuckets.first { recordTimestamp(first.timestamp) }
+        if let last = cpuAttribution5mBuckets.last { recordTimestamp(last.timestamp) }
+
+        return MetricHistoryStorageStats(
+            fileURL: fileURL,
+            fileSizeBytes: fileSizeBytes,
+            seriesBucketCount: seriesCount,
+            transferBucketCount: transferCount,
+            cpuAttributionBucketCount: attributionCount,
+            oldestSampleAt: oldest,
+            newestSampleAt: newest
+        )
+    }
+
+    /// 返回脱敏后的归档副本用于 JSON 导出：清除本机 `.app` 路径，并将 `exec:` / `app:` 与任何含 `/` 的路径标识收缩为仅含末级文件名，合并脱敏后碰撞的键，防止泄露本机目录与用户名。
+    func sanitizedForExport() -> MetricHistoryArchive {
+        var copy = self
+        copy.cpuAttribution1mBuckets = Self.sanitizeCPUAttributionBuckets(cpuAttribution1mBuckets)
+        copy.cpuAttribution5mBuckets = Self.sanitizeCPUAttributionBuckets(cpuAttribution5mBuckets)
+        return copy
+    }
+
+    /// 脱敏单组 CPU 归因持久化桶内的本机路径元数据，并对脱敏后键冲突条目按累计耗时合并。
+    private static func sanitizeCPUAttributionBuckets(
+        _ buckets: [CPUAttributionBucket]
+    ) -> [CPUAttributionBucket] {
+        buckets.map { bucket in
+            var sanitizedBucket = bucket
+            var mergedByKey: [AppAttributionKey: CPUAttributionBucketEntry] = [:]
+            for entry in bucket.entries {
+                let sanitizedKey = sanitizeAttributionKey(entry.key)
+                let sanitizedDisplayName = sanitizePathLikeText(entry.displayName)
+                if var existing = mergedByKey[sanitizedKey] {
+                    existing.cpuTimeNs = existing.cpuTimeNs.addingReportingOverflow(entry.cpuTimeNs).overflow
+                        ? UInt64.max
+                        : existing.cpuTimeNs + entry.cpuTimeNs
+                    existing.peakRatio = max(existing.peakRatio, entry.peakRatio)
+                    existing.maxProcessCount = max(existing.maxProcessCount, entry.maxProcessCount)
+                    mergedByKey[sanitizedKey] = existing
+                } else {
+                    mergedByKey[sanitizedKey] = CPUAttributionBucketEntry(
+                        key: sanitizedKey,
+                        displayName: sanitizedDisplayName,
+                        bundlePath: nil,
+                        cpuTimeNs: entry.cpuTimeNs,
+                        peakRatio: entry.peakRatio,
+                        maxProcessCount: entry.maxProcessCount
+                    )
+                }
+            }
+            sanitizedBucket.entries = mergedByKey.values.sorted { lhs, rhs in
+                if lhs.cpuTimeNs != rhs.cpuTimeNs {
+                    return lhs.cpuTimeNs > rhs.cpuTimeNs
+                }
+                return lhs.key.rawKey < rhs.key.rawKey
+            }
+            return sanitizedBucket
+        }
+    }
+
+    /// 将归因键中的 `exec:`、`app:` 或任意包含目录分隔符的原始路径收缩为安全的末级文件名，空路径绝不回退为当前工作目录。
+    private static func sanitizeAttributionKey(_ key: AppAttributionKey) -> AppAttributionKey {
+        let prefixes = ["exec:", "app:", "proc:"]
+        for prefix in prefixes where key.rawKey.hasPrefix(prefix) {
+            let payload = String(key.rawKey.dropFirst(prefix.count))
+            if prefix == "exec:" || prefix == "app:" || payload.contains("/") {
+                let component = safeBasename(from: payload)
+                return AppAttributionKey(rawKey: "\(prefix)\(component)", kind: key.kind)
+            }
+            return key
+        }
+        if key.rawKey.contains("/") {
+            return AppAttributionKey(rawKey: safeBasename(from: key.rawKey), kind: key.kind)
+        }
+        return key
+    }
+
+    /// 若展示名含目录分隔符则仅保留末级文件名，避免相对/绝对路径进入导出 JSON。
+    private static func sanitizePathLikeText(_ text: String) -> String {
+        guard text.contains("/") else { return text }
+        return safeBasename(from: text)
+    }
+
+    /// 从路径字符串提取不含目录层级的末级组件；空串、根路径或相对导航段一律回退为 `"unknown"`。
+    private static func safeBasename(from rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "unknown" }
+        let parts = trimmed.split(separator: "/").map(String.init)
+        guard let last = parts.last,
+              !last.isEmpty,
+              last != ".",
+              last != ".." else {
+            return "unknown"
+        }
+        return last
+    }
+}
+
+/// 本地历史归档的实时存储统计摘要，供 Settings「History」治理卡展示，不暴露给外部导出载荷。
+struct MetricHistoryStorageStats: Equatable, Sendable {
+    let fileURL: URL?
+    let fileSizeBytes: UInt64?
+    let seriesBucketCount: Int
+    let transferBucketCount: Int
+    let cpuAttributionBucketCount: Int
+    let oldestSampleAt: Date?
+    let newestSampleAt: Date?
+
+    /// 全部持久化有界时间桶总数（序列聚合桶 + 读写流量桶 + 应用级 CPU 归因桶）。
+    var totalBucketCount: Int {
+        seriesBucketCount + transferBucketCount + cpuAttributionBucketCount
+    }
+}
+
+/// 面向用户手动导出的纯净 JSON 诊断快照（不含本机路径、凭据、账号邮箱或公网 IP）。
+struct MetricHistoryExportPayload: Codable, Sendable {
+    let schemaVersion: Int
+    let exportedAt: Date
+    let appVersion: String
+    let seriesBucketCount: Int
+    let transferBucketCount: Int
+    let cpuAttributionBucketCount: Int
+    let archive: MetricHistoryArchive
 }
 
 actor MetricHistoryStore {
@@ -1261,6 +1421,8 @@ actor MetricHistoryStore {
     private var isLoaded = false
     private var hasTransientReadFailure = false
     private var pendingSave: Task<Void, Never>?
+    /// 单调递增的去抖写盘代次，防止旧定时任务在 `clearAll()` / `flush()` 后竞态清空新 `pendingSave`。
+    private var saveGeneration: UInt64 = 0
 
     init(fileURL: URL? = MetricHistoryStore.defaultFileURL()) {
         self.fileURL = fileURL
@@ -1454,22 +1616,87 @@ actor MetricHistoryStore {
     }
 
     func flush() throws {
+        saveGeneration &+= 1
         pendingSave?.cancel()
         pendingSave = nil
         try persistIfNeeded()
     }
 
+    /// 返回历史归档磁盘路径（仅读，不触碰隔离测试宿主的真实用户目录）。
+    nonisolated var archiveFileURL: URL? { fileURL }
+
+    /// 读取当前本地历史归档的磁盘字节体积与有界桶计数摘要（直接向文件系统查询，规避 `URL` 资源缓存陈旧值）。
+    func storageStats() -> MetricHistoryStorageStats {
+        let fileSizeBytes: UInt64?
+        if let fileURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+           let size = (attrs[.size] as? NSNumber)?.uint64Value {
+            fileSizeBytes = size
+        } else {
+            fileSizeBytes = nil
+        }
+        return archive.stats(fileURL: fileURL, fileSizeBytes: fileSizeBytes)
+    }
+
+    /// 清空全部内存与磁盘持久化历史归档（先删除磁盘文件再清空内存以保证失败时状态一致，删除不存在的文件不报错）。
+    func clearAll() throws {
+        saveGeneration &+= 1
+        pendingSave?.cancel()
+        pendingSave = nil
+        if let fileURL {
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+            } catch where Self.isMissingFileError(error) {
+                // File already absent on disk.
+            } catch {
+                if isDirty {
+                    scheduleSaveIfNeeded()
+                }
+                throw error
+            }
+        }
+        archive = MetricHistoryArchive()
+        isDirty = false
+        hasTransientReadFailure = false
+        isLoaded = true
+    }
+
+    /// 导出结构化、不含凭据或本机路径的纯净 JSON 历史快照字节流，供用户手动保存分析或排障。
+    func exportJSONData(
+        exportedAt: Date = Date(),
+        appVersion: String = AppInfo.machineVersionString
+    ) throws -> Data {
+        let sanitizedArchive = archive.sanitizedForExport()
+        let summary = sanitizedArchive.stats(fileURL: nil, fileSizeBytes: nil)
+        let payload = MetricHistoryExportPayload(
+            schemaVersion: 2,
+            exportedAt: exportedAt,
+            appVersion: appVersion,
+            seriesBucketCount: summary.seriesBucketCount,
+            transferBucketCount: summary.transferBucketCount,
+            cpuAttributionBucketCount: summary.cpuAttributionBucketCount,
+            archive: sanitizedArchive
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(payload)
+    }
+
     private func scheduleSaveIfNeeded() {
         guard pendingSave == nil, fileURL != nil else { return }
+        saveGeneration &+= 1
+        let generation = saveGeneration
         pendingSave = Task { [weak self] in
             try? await Task.sleep(for: SamplingPolicy.historyWriteDebounce)
             guard !Task.isCancelled else { return }
-            await self?.persistScheduledSave()
+            await self?.persistScheduledSave(generation: generation)
         }
     }
 
-    /// Persists debounced history updates after the write timer completes, logging any I/O failure.
-    private func persistScheduledSave() {
+    /// Persists debounced history updates after the write timer completes, ignoring superseded generations.
+    private func persistScheduledSave(generation: UInt64) {
+        guard generation == saveGeneration else { return }
         pendingSave = nil
         do {
             try persistIfNeeded()
