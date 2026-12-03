@@ -261,13 +261,17 @@ struct MemoryPanelView: View {
                         Text(LocalizedStringKey(pressureTitle))
                             .font(Theme.Font.title3.weight(.bold))
                             .foregroundStyle(pressureColor)
-                        Text("Memory pressure")
-                            .font(Theme.Font.micro)
-                            .foregroundStyle(Theme.mutedInk)
+                        HStack(spacing: 3) {
+                            Text("Memory pressure")
+                                .font(Theme.Font.micro)
+                                .foregroundStyle(Theme.mutedInk)
+                                .lineLimit(1)
+                            MetricHelpBadge(topic: .memoryPressure, tint: pressureColor)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .ignore)
+                .accessibilityElement(children: .contain)
                 .accessibilityLabel("Memory pressure")
                 .accessibilityValue(Text(LocalizedStringKey(pressureTitle)))
 
@@ -405,7 +409,8 @@ struct MemoryPanelView: View {
                         swapUsed: viewModel.snapshot.swapUsed,
                         swapTotal: viewModel.snapshot.swapTotal
                     ),
-                    color: swapAlertTint ?? Theme.memory
+                    color: swapAlertTint ?? Theme.memory,
+                    helpTopic: .memorySwap
                 )
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -417,7 +422,8 @@ struct MemoryPanelView: View {
                     label: "Compressed",
                     value: Formatters.bytes(viewModel.snapshot.compressed),
                     detail: compressedDetailText,
-                    color: Theme.memory
+                    color: Theme.memory,
+                    helpTopic: .memoryCompressed
                 )
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -506,10 +512,10 @@ struct MemoryPanelView: View {
                 isExpanded: $compositionExpanded
             ) {
                 VStack(spacing: 6) {
-                    CompositionRow(label: "App Memory", value: viewModel.snapshot.appMemory)
-                    CompositionRow(label: "Wired", value: viewModel.snapshot.wired)
-                    CompositionRow(label: "Compressed", value: viewModel.snapshot.compressed)
-                    CompositionRow(label: "Cached", value: viewModel.snapshot.cached)
+                    CompositionRow(label: "App Memory", value: viewModel.snapshot.appMemory, helpTopic: .memoryApp)
+                    CompositionRow(label: "Wired", value: viewModel.snapshot.wired, helpTopic: .memoryWired)
+                    CompositionRow(label: "Compressed", value: viewModel.snapshot.compressed, helpTopic: .memoryCompressed)
+                    CompositionRow(label: "Cached", value: viewModel.snapshot.cached, helpTopic: .memoryCached)
                     CompositionRow(label: "Free", value: viewModel.snapshot.free)
                 }
             }
@@ -734,14 +740,21 @@ private struct ActivityMonitorShortcutButton: View {
     }
 }
 
+/// 内存构成展开明细单行，支持在术语旁附加 `?` 悬停解释。
 private struct CompositionRow: View {
     let label: String
     let value: UInt64
+    var helpTopic: MetricHelpTopic? = nil
 
     var body: some View {
-        HStack {
-            Text(LocalizedStringKey(label))
-                .foregroundStyle(Theme.secondaryInk)
+        HStack(spacing: 4) {
+            HStack(spacing: 3) {
+                Text(LocalizedStringKey(label))
+                    .foregroundStyle(Theme.secondaryInk)
+                if let helpTopic {
+                    MetricHelpBadge(topic: helpTopic, tint: Theme.memory)
+                }
+            }
             Spacer()
             Text(Formatters.bytes(value))
                 .monospacedDigit()

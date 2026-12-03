@@ -149,7 +149,8 @@ struct GPUPanelView: View {
                         label: "Renderer",
                         value: percentOrUnavailable(viewModel.snapshot.rendererUsage),
                         detail: nil,
-                        color: Theme.gpu
+                        color: Theme.gpu,
+                        helpTopic: .gpuRenderer
                     )
                     Divider().overlay(Theme.divider)
                     ContextColumn(
@@ -157,7 +158,8 @@ struct GPUPanelView: View {
                         label: "Tiler",
                         value: percentOrUnavailable(viewModel.snapshot.tilerUsage),
                         detail: nil,
-                        color: Theme.gpu
+                        color: Theme.gpu,
+                        helpTopic: .gpuTiler
                     )
                 }
                 .padding(.horizontal, 10)
@@ -186,9 +188,12 @@ struct GPUPanelView: View {
                     .foregroundStyle(Theme.gpu)
                     .frame(width: 14)
                     .accessibilityHidden(true)
-                Text("GPU memory")
-                    .font(Theme.Font.caption.weight(.medium))
-                    .foregroundStyle(Theme.secondaryInk)
+                HStack(spacing: 3) {
+                    Text("GPU memory")
+                        .font(Theme.Font.caption.weight(.medium))
+                        .foregroundStyle(Theme.secondaryInk)
+                    MetricHelpBadge(topic: .gpuMemoryWorkingSet, tint: Theme.gpu)
+                }
                 Spacer(minLength: 4)
                 Text(inUse.map(Formatters.bytes) ?? NSLocalizedString("Unavailable", comment: ""))
                     .font(Theme.Font.subheadlineRounded.weight(.semibold))
@@ -214,7 +219,7 @@ struct GPUPanelView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("GPU memory")
     }
 

@@ -187,6 +187,98 @@ final class MetricHelpAndCoreLayoutTests: XCTestCase {
         XCTAssertEqual(host.bounds.width, CoreGaugeLayout.itemWidth)
     }
 
+    /// Verifies every `MetricHelpTopic` case is wired in at least one detail module view and `OverviewView` remains uncluttered without `?` badges.
+    func testEveryMetricHelpTopicIsReferencedAndOverviewStaysUncluttered() throws {
+        let modulesDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/LynxBar/Modules")
+
+        let overviewURL = modulesDir.appendingPathComponent("Dashboard/OverviewView.swift")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: overviewURL.path))
+        let overviewContents = try String(contentsOf: overviewURL, encoding: .utf8)
+        XCTAssertFalse(
+            overviewContents.contains("MetricHelpBadge") || overviewContents.contains("helpTopic:"),
+            "OverviewView should stay uncluttered without MetricHelp '?' badges"
+        )
+
+        var combinedModulesSource = ""
+        var fileCount = 0
+        let enumerator = FileManager.default.enumerator(at: modulesDir, includingPropertiesForKeys: nil)
+        while let url = enumerator?.nextObject() as? URL {
+            guard url.pathExtension == "swift" else { continue }
+            fileCount += 1
+            combinedModulesSource.append("\n")
+            combinedModulesSource.append(try String(contentsOf: url, encoding: .utf8))
+        }
+        XCTAssertGreaterThanOrEqual(fileCount, 15, "Unexpectedly few module Swift files scanned")
+
+        let unreferenced = MetricHelpTopic.allCases.filter { topic in
+            !combinedModulesSource.contains(".\(topic.rawValue)")
+        }
+        XCTAssertTrue(
+            unreferenced.isEmpty,
+            "Unreferenced MetricHelpTopic cases: \(unreferenced.map(\.rawValue).joined(separator: ", "))"
+        )
+    }
+
+    /// Regression lock: verifies `MetricHelpBadge` renders its `?` glyph with `Theme.mutedInk` contrast
+    /// in both Light (`.aqua`) and Dark (`.darkAqua`) appearances rather than washing out to pure white.
+    func testMetricHelpBadgeRenderedColorInLightAndDarkAppearances() throws {
+        func renderStats(appearance: NSAppearance.Name) throws -> (minR: CGFloat, maxR: CGFloat) {
+            let badge = MetricHelpBadge(topic: .cpuLoadAverage, tint: Theme.cpu)
+                .frame(width: 24, height: 24)
+                .background(Theme.surface)
+            let host = NSHostingView(rootView: badge)
+            host.appearance = NSAppearance(named: appearance)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 24, height: 24),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = NSAppearance(named: appearance)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderFront(nil)
+            defer { window.orderOut(nil); window.close() }
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            var minR: CGFloat = 1
+            var maxR: CGFloat = 0
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    minR = min(minR, c.redComponent)
+                    maxR = max(maxR, c.redComponent)
+                }
+            }
+            return (minR, maxR)
+        }
+
+        let light = try renderStats(appearance: .aqua)
+        let dark = try renderStats(appearance: .darkAqua)
+
+        XCTAssertLessThan(
+            light.minR,
+            0.75,
+            "MetricHelpBadge must draw a dark muted '?' glyph on Light surface (got minR=\(light.minR))"
+        )
+        XCTAssertGreaterThan(
+            dark.maxR,
+            0.35,
+            "MetricHelpBadge must draw a visible '?' glyph on Dark surface (got maxR=\(dark.maxR))"
+        )
+        XCTAssertLessThan(
+            dark.maxR,
+            0.85,
+            "Idle MetricHelpBadge should use muted gray in Dark mode rather than washed-out pure white (got maxR=\(dark.maxR))"
+        )
+    }
+
     /// Loads a `.strings` plist file into a `[String: String]` dictionary for deterministic localization checks.
     private func loadStringsDictionary(from url: URL) throws -> [String: String] {
         let data = try Data(contentsOf: url)

@@ -61,7 +61,7 @@
 
 ### 2.3 核心与扩展模块语义
 
-- **CPU**：顶部 `RangePicker(1m / 1h / 5h / 1d)` 同时联动总负载趋势图与「近期大头应用」归因榜；Hero 区合并展示瞬时总 `%CPU`、异构核心拓扑摘要（如 `12 cores · 6P + 6E`）、紧凑 `Load 1m / Uptime` 与异常热状态醒目胶囊；下半区以 `LynxSegmentedPill` 清晰切换 **分布 B（`Recent` 近期大头应用：窗口平均占比、累计 CPU 时间、诚实观测覆盖度、点击打开 `CPUAppAttributionSheet`）** 与 **分布 A（`Live` 此刻瞬时：支持 `Apps / PIDs` 切换并衔接 `ProcessRemediationSheet`）**；底部 Cores 卡在 `IODeviceTree:/cpus` 与 `sysctl hw.perflevel*` 交叉验证通过时按 `P-Cores / E-Cores` 分组展示（验证失败时诚实回退为统一核心网格）。
+- **CPU**：顶部 `RangePicker(1m / 1h / 5h / 1d)` 同时联动总负载趋势图与「近期大头应用」归因榜；Hero 区合并展示瞬时总 `%CPU`、异构核心拓扑摘要（如 `12 cores · 6P + 6E`）、紧凑 `Load 1m / Uptime` 与异常热状态醒目胶囊；下半区以 `LynxSegmentedPill` 清晰切换 **分布 B（`Recent` 近期大头应用：窗口平均占比、累计 CPU 时间、诚实观测覆盖度、点击打开 `CPUAppAttributionSheet`）** 与 **分布 A（`Live` 此刻瞬时：支持 `Apps / PIDs` 切换并衔接 `ProcessRemediationSheet`）**；底部「核心负载」（`Cores`）卡在 `IODeviceTree:/cpus` 与 `sysctl hw.perflevel*` 交叉验证通过时按 `P-Cores / E-Cores` 分组展示并标注 `P1–Pn / E1–En`（总核数 `≤ 12` 且满足最小头宽时采用单行并排 Plan A 布局压缩高度、消除右侧留白，超过 12 核或拓扑验证失败时自动切为每行最多 12 列的多行折行网格，悬停与 VoiceOver 保留真实系统逻辑核心号）。
 - **Memory**：以 macOS 事件驱动的 memory pressure 作为首要状态，默认选中 `1h` 观察窗；首屏显式呈现 5 段内存构成条（`App / Wired / Compressed / Cached / Free`，直观反映可回收缓存与可用余量）；趋势卡支持 `Usage / Swap` 双视角切换（复用常驻采样的 `.memorySwapUsed` 序列与 `BytesHistoryChart`），下方展示 `Swap used / swapTotal` 与 `Compressed (% of RAM)`；内存大头榜彻底移除越界的 CPU 排序切换，改为纯内存维度的 `Apps / PIDs` 切换（默认按应用聚合合并多进程 Helper，点击应用行打开 `MemoryAppDetailSheet` 展示内存占比、活跃子进程并衔接安全退出）。
 - **Disk**：顶部通过 `LynxSegmentedPill` 拆分为 **Storage（空间与卷）** 与 **Activity（实时读写活动）** 双子视角，避免双时间轴同屏打架——`Storage` 聚焦根挂载点 `/` 的 `used / free / total`、APFS 可清除空间（`volumeAvailableCapacityForImportantUsageKey`，差值 ≥ 1 GiB 时透明提示与 Finder 可用空间差异）、Trash-safe `DiskCleanup`（`Review Files…` + 零 TCC 遍历的 `Open Trash`）、低频容量趋势（`1h / 1d / 1w`，保留 `Sampling schedule`）及全卷列表（支持 `Reveal in Finder` 与外接可弹出非根卷异步 `Eject`）；`Activity` 聚焦物理磁盘读写速率与 IOPS、趋势图 + 区间峰值（`Peak R … · W …`）与累计读/写总量、全量 `All / Read / Write` 可排序进程磁盘 I/O 榜（按 `ProcessIdentity` 维护单调会话累计字节数，点击打开 `DiskProcessWriteTargetsSheet` 展示实时速率、会话累计 I/O、工作目录与可写常规文件句柄）以及物理磁盘明细。
 - **Network**：聚焦系统默认路由所对应的主物理接口，经 `SCNetworkInterfaceCopyAll()` 准确区分介质类型与图标（`Wi-Fi` / `Ethernet` / `USB` / `Bridge` / `VPN` / `Interface`），展示下载 / 上传速率、双方向趋势与区间峰值条（`Peak ↓ … · ↑ …`，下载固定青色实线配柔和面积填充 `areaOpacity: 0.15`、上传固定琥珀/黄色实线 `areaOpacity: 0`）、`1m / 1h / 5h / 1d` 范围、区间累计流量卡（绑定真实主接口图标）；进程流量榜支持 `All / Down / Up` 排序并累积本次会话每 PID 字节数（PID 复用自动清零），点击进程行打开应用内 `NetworkProcessDetailSheet`（展示实时速率、会话累计、按需单次读取的可执行路径并衔接 `ProcessRemediationSheet`）；主接口卡在检测到活跃 VPN 隧道时展示 `VPN` 徽章与口径提示，并在主接口存在 IPv6 地址时提供可一键复制的 `IPv6` 行，连同 `Public IP`（默认关闭的 opt-in 查询）、`Private IP`、`MAC` 与折叠 `Interfaces`。
@@ -180,6 +180,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 - **完整可见命中区域（`v2InteractiveSurface()`）**：自定义 `plain` button 在完成 frame 布局后统一声明 `contentShape(Rectangle())`，确保 tab、范围选择器、底部导航、健康行、行动行、进程行、复制按钮和折叠行整个可见背景均可点击，而非仅响应文字或图标本身。
 - **Hover 与键盘焦点分离**：可交互行提供 `hoverFill` 反馈；`FocusState` 使用独立焦点环颜色（`Theme.focusRingColor(isSelected:)`），与选中态填充（`selectionSoft` / `selectedFill`）明确区隔。
 - **精确剪贴板边界**：`ClipboardAction` 对空值拒绝写入，非空值逐字节写入 `NSPasteboard`，成功后展示限时反馈与明确 AX label。
+- **悬停指标解释注册表（`MetricHelpTopic` / `MetricHelpBadge`）**：在各资源与 AI 详情页的专业指标旁统一提供紧凑 `?` 徽标（`Overview` 保持零干扰不挂 `?`），悬停约 `160ms` 或点击固定后弹出结构化双语卡片（「含义 / What it is」与「有什么用 / Why it matters」），同时暴露完整的 VoiceOver 标签与提示；所有解释文案集中维护在 `Kit/MetricHelp.swift` 与双语 `Localizable.strings` 中，确保与真实系统数据源口径一致。
 - **诚实空状态与 AX 语义**：导航与范围选择器具备 `.isSelected` trait；折叠区明确暴露 `Expanded` / `Collapsed` AX value；所有采集前/异常/缓存场景诚实显示 `Collecting` / `Unavailable` / `Cached` / `Warming up`。
 
 ---
@@ -194,7 +195,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **面板框架与底部导航** | `Modules/Dashboard/DashboardView.swift` |
 | **Overview / 健康评估 / Attention** | `Modules/Dashboard/OverviewView.swift`、`Kit/SystemHealth.swift` |
 | **按需采样协调与路由映射** | `Kit/MonitoringDemand.swift`、`Kit/MonitoringDemandBinding.swift` |
-| **双外观 Token 与 V2 基础组件** | `Kit/Theme.swift`、`Kit/V2Components.swift`、`Kit/Charts/`、`Kit/ContinuousChart.swift` |
+| **双外观 Token 与 V2 基础组件** | `Kit/Theme.swift`、`Kit/V2Components.swift`、`Kit/MetricHelp.swift`、`Kit/Charts/`、`Kit/ContinuousChart.swift` |
 | **有界历史、窗口、CPU 归因与设置** | `Kit/MetricHistory.swift`、`Kit/CPUAttribution.swift`、`Kit/RecentSampleWindow.swift`、`Kit/Settings.swift`、`Kit/Formatters.swift` |
 | **精确剪贴板与修复上下文** | `Kit/ClipboardAction.swift`、`Kit/Remediation/`、`Providers/ProcessAction/` |
 | **各资源详情与视图模型** | `Modules/CPU/`、`Modules/Memory/`、`Modules/Disk/`、`Modules/Network/`、`Modules/GPU/`、`Modules/Battery/`、`Modules/Process/`、`Modules/Thermal/`、`Modules/Settings/`、`Modules/About/`、`Modules/ReportIssue/` |

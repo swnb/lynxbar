@@ -235,11 +235,16 @@ struct BatteryPanelView: View {
                                 .lynxNumericTransition()
                             chargeStateBadge
                         }
-                        Text(primaryStatusDetail)
-                            .font(Theme.Font.microMono)
-                            .foregroundStyle(Theme.mutedInk)
-                            .monospacedDigit()
-                            .lineLimit(1)
+                        HStack(spacing: 3) {
+                            Text(primaryStatusDetail)
+                                .font(Theme.Font.microMono)
+                                .foregroundStyle(Theme.mutedInk)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                            if BatteryPanelPresentation.powerSummary(for: viewModel.snapshot) != nil {
+                                MetricHelpBadge(topic: .batteryPowerAndSystemLoad, tint: Theme.battery)
+                            }
+                        }
                     }
 
                     Spacer()
@@ -264,7 +269,9 @@ struct BatteryPanelView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(
+                children: BatteryPanelPresentation.powerSummary(for: viewModel.snapshot) != nil ? .contain : .combine
+            )
             .accessibilityLabel("Battery status")
         }
     }
@@ -343,7 +350,8 @@ struct BatteryPanelView: View {
                         label: "Battery health",
                         value: healthLabel,
                         detail: healthDetail,
-                        color: healthColor
+                        color: healthColor,
+                        helpTopic: .batteryHealthAndCycles
                     )
                     Divider().overlay(Theme.divider)
                     ContextColumn(
@@ -354,7 +362,8 @@ struct BatteryPanelView: View {
                             : NSLocalizedString("Off", comment: ""),
                         detail: lowPowerDetail,
                         color: viewModel.snapshot.isLowPowerModeEnabled
-                            ? Theme.warning : Theme.battery
+                            ? Theme.warning : Theme.battery,
+                        helpTopic: .batteryLowPowerMode
                     )
                 }
                 .padding(.horizontal, 10)
@@ -380,7 +389,7 @@ struct BatteryPanelView: View {
                         if index > 0 {
                             Divider().overlay(Theme.divider)
                         }
-                        BatteryDetailRow(label: row.label, value: row.value)
+                        BatteryDetailRow(label: row.label, value: row.value, helpTopic: row.helpTopic)
                     }
                 }
             }
@@ -404,38 +413,48 @@ struct BatteryPanelView: View {
     }
 
     /// 按可用硬件字段动态构造详情行，避免为不支持的传感器展示伪造占位值。
-    private var detailRows: [(label: String, value: String)] {
-        var rows: [(label: String, value: String)] = [
+    private var detailRows: [(label: String, value: String, helpTopic: MetricHelpTopic?)] {
+        var rows: [(label: String, value: String, helpTopic: MetricHelpTopic?)] = [
             (
                 "Device",
-                viewModel.snapshot.name ?? NSLocalizedString("Unavailable", comment: "")
+                viewModel.snapshot.name ?? NSLocalizedString("Unavailable", comment: ""),
+                nil
             )
         ]
         if let hardware = viewModel.snapshot.hardware {
             if let cycles = BatteryPanelPresentation.cycleSummary(for: hardware) {
-                rows.append(("Cycle count", cycles))
+                rows.append(("Cycle count", cycles, nil))
             }
             if let maxCap = BatteryPanelPresentation.maxCapacityPercent(for: hardware) {
-                rows.append(("Maximum capacity", Formatters.percent(maxCap)))
+                rows.append(("Maximum capacity", Formatters.percent(maxCap), nil))
             }
             if let adapterWatts = hardware.adapterWatts {
-                rows.append(("Adapter", "\(adapterWatts) W"))
+                rows.append(("Adapter", "\(adapterWatts) W", nil))
             }
             if let batteryWatts = hardware.batteryPowerWatts {
-                rows.append(("Charge / discharge", BatteryPanelPresentation.signedWatts(batteryWatts)))
+                rows.append((
+                    "Charge / discharge",
+                    BatteryPanelPresentation.signedWatts(batteryWatts),
+                    .batteryPowerAndSystemLoad
+                ))
             }
             if let systemWatts = hardware.systemLoadWatts {
-                rows.append(("System power", String(format: "%.1f W", systemWatts)))
+                rows.append((
+                    "System power",
+                    String(format: "%.1f W", systemWatts),
+                    .batteryPowerAndSystemLoad
+                ))
             }
             if let temp = hardware.temperatureCelsius {
-                rows.append(("Temperature", String(format: "%.1f °C", temp)))
+                rows.append(("Temperature", String(format: "%.1f °C", temp), nil))
             }
         }
         rows.append((
             "Data source",
             viewModel.snapshot.hardware != nil
                 ? NSLocalizedString("macOS power sources & IOKit", comment: "")
-                : NSLocalizedString("macOS power sources", comment: "")
+                : NSLocalizedString("macOS power sources", comment: ""),
+            nil
         ))
         return rows
     }
@@ -810,14 +829,21 @@ private struct BatteryHeaderLinkButton: View {
     }
 }
 
+/// 电池硬件诊断详情单行，支持在功率术语旁附加 `?` 悬停解释。
 private struct BatteryDetailRow: View {
     let label: String
     let value: String
+    var helpTopic: MetricHelpTopic? = nil
 
     var body: some View {
-        HStack {
-            Text(LocalizedStringKey(label))
-                .foregroundStyle(Theme.secondaryInk)
+        HStack(spacing: 4) {
+            HStack(spacing: 3) {
+                Text(LocalizedStringKey(label))
+                    .foregroundStyle(Theme.secondaryInk)
+                if let helpTopic {
+                    MetricHelpBadge(topic: helpTopic, tint: Theme.battery)
+                }
+            }
             Spacer()
             Text(value)
                 .foregroundStyle(Theme.ink)
@@ -827,6 +853,6 @@ private struct BatteryDetailRow: View {
         .font(Theme.Font.caption)
         .padding(.horizontal, 10)
         .frame(height: 34)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: helpTopic == nil ? .combine : .contain)
     }
 }

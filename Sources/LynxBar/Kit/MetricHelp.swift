@@ -112,19 +112,21 @@ struct MetricHelpBadge: View {
 
     var body: some View {
         Button(action: togglePinnedPopover) {
-            Image(systemName: "questionmark.circle")
-                .font(Theme.Font.micro)
-                .foregroundStyle(isTriggerHovered || isPresented ? tint : Theme.mutedInk)
-                .frame(width: 15, height: 15)
-                .v2InteractiveSurface()
-                .background(isTriggerHovered || isPresented ? Theme.hoverFill : Color.clear)
-                .clipShape(Circle())
-                .overlay {
-                    if isFocused {
-                        Circle()
-                            .stroke(Theme.selection, lineWidth: 1.5)
-                    }
+            ZStack {
+                Circle()
+                    .fill(isTriggerHovered || isPresented ? Theme.hoverFill : Color.clear)
+                Image(systemName: "questionmark.circle")
+                    .font(Theme.Font.micro)
+                    .foregroundStyle(isTriggerHovered || isPresented ? tint : Theme.mutedInk)
+            }
+            .frame(width: 15, height: 15)
+            .v2InteractiveSurface()
+            .overlay {
+                if isFocused {
+                    Circle()
+                        .stroke(Theme.selection, lineWidth: 1.5)
                 }
+            }
         }
         .buttonStyle(.plain)
         .focused($isFocused)

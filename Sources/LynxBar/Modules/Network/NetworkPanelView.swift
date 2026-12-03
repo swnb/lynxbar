@@ -109,7 +109,8 @@ struct NetworkPanelView: View {
                             systemName: "waveform.path.ecg",
                             title: "Throughput",
                             tint: Theme.networkInput,
-                            accessibilityLabel: "Network throughput"
+                            accessibilityLabel: "Network throughput",
+                            helpTopic: .networkThroughput
                         ) {
                             NetworkSeriesLegend()
                         }
@@ -162,19 +163,22 @@ struct NetworkPanelView: View {
                             }
                             Spacer()
                             if !activeVPNInterfaces.isEmpty {
-                                Label("VPN", systemImage: "lock.shield")
-                                    .font(Theme.Font.micro.weight(.semibold))
-                                    .foregroundStyle(Theme.networkOutput)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Theme.networkOutput.opacity(0.12))
-                                    .clipShape(Capsule(style: .circular))
-                                    .overlay {
-                                        Capsule(style: .circular)
-                                            .strokeBorder(Theme.networkOutput.opacity(0.24), lineWidth: 0.5)
-                                    }
-                                    .help(vpnBadgeHelpText)
-                                    .accessibilityLabel(vpnBadgeAccessibilityLabel)
+                                HStack(spacing: 4) {
+                                    Label("VPN", systemImage: "lock.shield")
+                                        .font(Theme.Font.micro.weight(.semibold))
+                                        .foregroundStyle(Theme.networkOutput)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Theme.networkOutput.opacity(0.12))
+                                        .clipShape(Capsule(style: .circular))
+                                        .overlay {
+                                            Capsule(style: .circular)
+                                                .strokeBorder(Theme.networkOutput.opacity(0.24), lineWidth: 0.5)
+                                        }
+                                        .help(vpnBadgeHelpText)
+                                        .accessibilityLabel(vpnBadgeAccessibilityLabel)
+                                    MetricHelpBadge(topic: .networkVPN, tint: Theme.networkOutput)
+                                }
                             }
                         }
                         .padding(.horizontal, 11)
@@ -187,7 +191,8 @@ struct NetworkPanelView: View {
                                     label: "Public IP",
                                     value: settings.showPublicIP ? viewModel.snapshot.publicIP : nil,
                                     detail: publicIPDetail,
-                                    minHeight: 27
+                                    minHeight: 27,
+                                    helpTopic: .networkPublicIP
                                 )
                                 if settings.showPublicIP {
                                     CompactRefreshButton(
@@ -204,21 +209,24 @@ struct NetworkPanelView: View {
                             CopyableValueRow(
                                 label: "Private IP",
                                 value: primary?.ipv4,
-                                minHeight: 27
+                                minHeight: 27,
+                                helpTopic: .networkPrivateIP
                             )
                             if let ipv6 = primary?.ipv6 {
                                 Divider().overlay(Theme.divider)
                                 CopyableValueRow(
                                     label: "IPv6",
                                     value: ipv6,
-                                    minHeight: 27
+                                    minHeight: 27,
+                                    helpTopic: .networkIPv6
                                 )
                             }
                             Divider().overlay(Theme.divider)
                             CopyableValueRow(
                                 label: "MAC",
                                 value: primary?.macAddress,
-                                minHeight: 27
+                                minHeight: 27,
+                                helpTopic: .networkMAC
                             )
                         }
                         .padding(.horizontal, 11)
@@ -384,16 +392,13 @@ private struct NetworkProcessTrafficCard: View {
 
             HStack(spacing: 6) {
                 Text("Process")
-                Label("External traffic", systemImage: "arrow.up.right")
-                    .font(Theme.Font.micro)
-                    .foregroundStyle(Theme.mutedInk)
-                    .lineLimit(1)
-                    .help(
-                        NSLocalizedString(
-                            "Includes external interfaces and may differ from primary-interface totals",
-                            comment: ""
-                        )
-                    )
+                HStack(spacing: 3) {
+                    Label("External traffic", systemImage: "arrow.up.right")
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.mutedInk)
+                        .lineLimit(1)
+                    MetricHelpBadge(topic: .networkExternalTraffic, tint: Theme.networkInput)
+                }
                 Spacer(minLength: 4)
                 Text("Download")
                     .foregroundStyle(sortMode == .download ? Theme.networkInput : Theme.mutedInk)
