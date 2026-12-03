@@ -30,6 +30,7 @@ enum MetricSeries: String, Codable, Sendable, CaseIterable {
     case diskWrite
     case networkDownload
     case networkUpload
+    case gpuUsage
 }
 
 struct MetricPoint: Codable, Sendable, Equatable, Identifiable {
