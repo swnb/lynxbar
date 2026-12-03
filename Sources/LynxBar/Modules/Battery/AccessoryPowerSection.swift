@@ -4,6 +4,7 @@ import SwiftUI
 /// 重建不会创建扫描。来源与观察时间可见；过期/断连/无值只显示状态而非旧百分比。
 struct AccessoryPowerSection: View {
     @ObservedObject var viewModel: AccessoryPowerViewModel
+    var onOpenSettings: (() -> Void)? = nil
 
     var body: some View {
         V2Card {
@@ -29,11 +30,20 @@ struct AccessoryPowerSection: View {
                 }
 
                 if viewModel.snapshot.records.isEmpty {
-                    Text(emptyDetail)
-                        .font(Theme.Font.caption)
-                        .foregroundStyle(Theme.secondaryInk)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(emptyDetail)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let onOpenSettings {
+                            LynxActionPillButton(
+                                title: "Configure in Settings",
+                                tint: Theme.selection,
+                                action: onOpenSettings
+                            )
+                        }
+                    }
                 } else {
                     VStack(spacing: Theme.Spacing.small) {
                         ForEach(Array(viewModel.snapshot.records.enumerated()), id: \.element.id) { index, record in

@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import LynxBar
 
@@ -212,5 +214,144 @@ final class BatteryRedesignTests: XCTestCase {
         if let adapter = hardware.adapterWatts {
             XCTAssertTrue((1...500).contains(adapter))
         }
+    }
+
+    func testBatteryPanelPresentationFormatsPowerSummariesAcrossChargeStates() {
+        let discharging = BatterySnapshot(
+            availability: .available,
+            level: 0.68,
+            chargeState: .discharging,
+            powerSource: .battery,
+            hardware: BatteryHardwareTelemetry(batteryPowerWatts: -14.23)
+        )
+        XCTAssertEqual(BatteryPanelPresentation.powerSummary(for: discharging), "−14.2 W")
+
+        let charging = BatterySnapshot(
+            availability: .available,
+            level: 0.55,
+            chargeState: .charging,
+            powerSource: .ac,
+            hardware: BatteryHardwareTelemetry(batteryPowerWatts: 28.4, adapterWatts: 65)
+        )
+        let expectedAdapter = String(format: NSLocalizedString("%lldW adapter", comment: ""), Int64(65))
+        XCTAssertEqual(
+            BatteryPanelPresentation.powerSummary(for: charging),
+            "+28.4 W · \(expectedAdapter)"
+        )
+
+        let fullOnAC = BatterySnapshot(
+            availability: .available,
+            level: 1.0,
+            chargeState: .charged,
+            powerSource: .ac,
+            hardware: BatteryHardwareTelemetry(systemLoadWatts: 33.287, adapterWatts: 65)
+        )
+        let expectedSystem = String(format: NSLocalizedString("System %.1f W", comment: ""), 33.287)
+        XCTAssertEqual(
+            BatteryPanelPresentation.powerSummary(for: fullOnAC),
+            "\(expectedSystem) · \(expectedAdapter)"
+        )
+
+        let noHardware = BatterySnapshot(
+            availability: .available,
+            level: 0.70,
+            chargeState: .discharging,
+            powerSource: .battery
+        )
+        XCTAssertNil(BatteryPanelPresentation.powerSummary(for: noHardware))
+    }
+
+    func testBatteryPanelPresentationFormatsDeltaCapacityAndCycles() {
+        let base = Date(timeIntervalSince1970: 1_760_400_000)
+        let dropResult = MetricHistoryResult(
+            range: .fiveHours,
+            points: [
+                MetricPoint(timestamp: base, value: 0.92),
+                MetricPoint(timestamp: base.addingTimeInterval(3_600), value: 0.80),
+            ],
+            availableDuration: 3_600,
+            isWarmingUp: true
+        )
+        XCTAssertEqual(BatteryPanelPresentation.chargeDeltaLabel(for: dropResult), "−12%")
+
+        let gainResult = MetricHistoryResult(
+            range: .hour,
+            points: [
+                MetricPoint(timestamp: base, value: 0.50),
+                MetricPoint(timestamp: base.addingTimeInterval(900), value: 0.68),
+            ],
+            availableDuration: 900,
+            isWarmingUp: true
+        )
+        XCTAssertEqual(BatteryPanelPresentation.chargeDeltaLabel(for: gainResult), "+18%")
+
+        let overDesignHardware = BatteryHardwareTelemetry(
+            cycleCount: 334,
+            designCycleCount: 1_000,
+            maximumCapacityRatio: 1.03
+        )
+        XCTAssertEqual(
+            BatteryPanelPresentation.maxCapacityPercent(for: overDesignHardware) ?? 0,
+            1.0,
+            accuracy: 0.000_1
+        )
+        XCTAssertEqual(BatteryPanelPresentation.cycleSummary(for: overDesignHardware), "334 / 1000")
+        XCTAssertEqual(BatteryPanelPresentation.signedWatts(-9.6), "−9.6 W")
+        XCTAssertEqual(BatteryPanelPresentation.signedWatts(0.01), "0.0 W")
+        XCTAssertNotNil(BatteryPanelPresentation.batterySettingsURL)
+    }
+
+    func testBatteryPanelViewUsesLynxProgressBarAndHostsCleanlyAt420Width() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/LynxBar/Modules/Battery/BatteryPanelView.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        XCTAssertTrue(source.contains("LynxProgressBar("))
+        XCTAssertFalse(source.contains("ProgressView("))
+
+        let suiteName = "LynxBarTests.BatteryPanelHost.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        let viewModel = BatteryViewModel(settings: settings)
+        viewModel.apply(
+            BatterySnapshot(
+                availability: .available,
+                name: "InternalBattery-0",
+                level: 0.82,
+                chargeState: .charged,
+                powerSource: .ac,
+                health: .good,
+                hardware: BatteryHardwareTelemetry(
+                    cycleCount: 334,
+                    designCycleCount: 1_000,
+                    maximumCapacityRatio: 0.82,
+                    batteryPowerWatts: 0,
+                    systemLoadWatts: 33.3,
+                    adapterWatts: 65
+                )
+            ),
+            at: Date(timeIntervalSince1970: 1_760_500_000)
+        )
+        let accessory = AccessoryPowerViewModel(settings: settings)
+        let process = ProcessViewModel(settings: settings)
+
+        let hosting = NSHostingView(
+            rootView: BatteryPanelView(
+                viewModel: viewModel,
+                accessoryPower: accessory,
+                processViewModel: process,
+                onOpenCPU: {},
+                onOpenSettings: {}
+            )
+            .frame(width: 420, height: 496)
+        )
+        hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 496)
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertEqual(hosting.frame.width, 420)
+        XCTAssertEqual(hosting.frame.height, 496)
     }
 }
