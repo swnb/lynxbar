@@ -224,6 +224,17 @@ final class SystemHealthTests: XCTestCase {
         XCTAssertTrue(summary.issues.contains { $0.kind == .lowAIQuota })
         XCTAssertTrue(summary.issues.contains { $0.kind == .lowBattery })
         XCTAssertFalse(summary.issues.contains { $0.kind == .aiAuthRequired })
+        // Core hardware alert (.lowBattery) MUST outrank opt-in AI alert (.lowAIQuota / .aiAuthRequired) at equal severity
+        XCTAssertEqual(summary.issues.first?.kind, .lowBattery)
+
+        var aiAndCoreAttention = healthyInput(cpu: points(value: 0.2, duration: 30))
+        // 30 GB free on 500 GB volume (6%): exceeds critical thresholds (>5% and >10 GB), triggers .lowDisk (.attention)
+        aiAndCoreAttention.diskFreeBytes = 30 * 1_000_000_000
+        aiAndCoreAttention.aiLowestFreshRemainingRatio = 0.05
+        aiAndCoreAttention.aiAuthExpiredProviderCount = 2
+        let coreFirst = SystemHealthEvaluator.evaluate(aiAndCoreAttention)
+        XCTAssertEqual(coreFirst.severity, .attention)
+        XCTAssertEqual(coreFirst.issues.map(\.kind), [.lowDisk, .lowAIQuota, .aiAuthRequired])
     }
 
     private func healthyInput(cpu: [MetricPoint]) -> SystemHealthInput {

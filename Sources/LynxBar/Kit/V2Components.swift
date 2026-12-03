@@ -248,6 +248,8 @@ struct LynxActionPillButton: View {
             Text(LocalizedStringKey(title))
                 .font(Theme.Font.caption.weight(.semibold))
                 .foregroundStyle(tint)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 10)
                 .frame(minHeight: 24)
                 .v2InteractiveSurface()

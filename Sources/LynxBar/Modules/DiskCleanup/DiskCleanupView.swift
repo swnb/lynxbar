@@ -6,13 +6,11 @@ struct DiskCleanupView: View {
     private let onOpenTrash: () -> Void
     @State private var candidateFilter: CandidateFilter = .all
 
-    /// 初始化安全清理窗口视图，支持测试注入打开废纸篓回调。
+    /// 初始化安全清理窗口视图，支持测试注入打开废纸篓回调；默认复用 `DiskVolumeActions.openTrash()` 以避免硬编码路径分叉。
     init(
         viewModel: DiskCleanupViewModel,
         onOpenTrash: @escaping () -> Void = {
-            NSWorkspace.shared.open(
-                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
-            )
+            DiskVolumeActions.openTrash()
         }
     ) {
         self.viewModel = viewModel

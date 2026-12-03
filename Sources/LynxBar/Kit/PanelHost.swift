@@ -14,27 +14,41 @@ private final class StatusBarPanel: NSPanel {
     var onCancel: (() -> Void)?
     var onCommandShortcut: ((PanelCommandShortcut) -> Bool)?
 
-    /// 仅当面板未挂载子 Sheet 或系统 Modal 对话框时响应 `Esc` 关闭主面板，避免误伤内层详情 Sheet。
+    /// 检查当前是否存在活跃的 Modal、子 Sheet 或可见的非阻塞 `NSSavePanel`，存在时禁止主面板截获键盘或关闭事件。
+    private var hasBlockingModalOrSheet: Bool {
+        NSApp.modalWindow != nil
+            || attachedSheet != nil
+            || !sheets.isEmpty
+            || NSApp.windows.contains(where: { $0 is NSSavePanel && $0.isVisible })
+    }
+
+    /// 仅当面板未挂载子 Sheet、Modal 或保存对话框时响应 `Esc` 关闭主面板，避免误伤内层详情 Sheet 或导出弹窗。
     override func cancelOperation(_ sender: Any?) {
-        guard NSApp.modalWindow == nil,
-              attachedSheet == nil,
-              sheets.isEmpty else {
+        guard !hasBlockingModalOrSheet else {
             super.cancelOperation(sender)
             return
         }
         onCancel?()
     }
 
-    /// 处理主面板内 `⌘,` 与 `⌘1–⌘8` 快捷键；文本编辑态或子 Sheet 打开时一律交还系统默认链路。
+    /// 当 `firstResponder` 停留在面板本身且内层视图未消化 `Esc`（`keyCode == 53`）时兜底触发 `cancelOperation(_:)`，避免系统提示音。
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if event.keyCode == 53, modifiers.isEmpty, !hasBlockingModalOrSheet {
+            cancelOperation(nil)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    /// 处理主面板内 `⌘,` 与 `⌘1–⌘8` 快捷键（兼容大写锁定与数字小键盘）；文本编辑态或子 Sheet 打开时交还系统默认链路。
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard isKeyWindow,
-              NSApp.modalWindow == nil,
-              attachedSheet == nil,
-              sheets.isEmpty,
+              !hasBlockingModalOrSheet,
               !(firstResponder is NSTextView) else {
             return super.performKeyEquivalent(with: event)
         }
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
         guard modifiers == .command,
               let key = event.charactersIgnoringModifiers else {
             return super.performKeyEquivalent(with: event)
@@ -108,10 +122,13 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
         }
     }
 
-    /// 直接打开或切换主面板至指定 `section`（供状态栏右键菜单「设置…」等入口使用），精确申请对应 demand。
+    /// 直接打开或切换主面板至指定 `section`（供状态栏右键菜单「设置…」等入口使用），精确申请对应 demand 并激活键盘焦点。
     func open(to section: DashboardSection) {
         if panel?.isVisible == true {
             updateSelection(section)
+            if !AppDelegate.isRunningUnderXCTest {
+                NSApp.activate(ignoringOtherApps: true)
+            }
             panel?.makeKeyAndOrderFront(nil)
         } else {
             pendingOpenSection = section
@@ -122,6 +139,17 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
     /// 供测试或宿主显式触发与 `Esc` 同路径的取消关闭逻辑。
     func handleEscapeKey() {
         panel?.cancelOperation(nil)
+    }
+
+    /// 供单元测试向当前主面板派发原始 `NSEvent` 键盘快捷键，验证大写锁定、小键盘与 `keyDown` Esc 行为。
+    @discardableResult
+    func dispatchKeyEquivalentForTesting(_ event: NSEvent) -> Bool {
+        panel?.performKeyEquivalent(with: event) ?? false
+    }
+
+    /// 供单元测试向当前主面板派发 `keyDown` 事件，验证未绑定焦点的 `Esc` 兜底关闭路径。
+    func dispatchKeyDownForTesting(_ event: NSEvent) {
+        panel?.keyDown(with: event)
     }
 
     func close() {
@@ -143,10 +171,10 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
     }
 
     private func show() {
+        defer { pendingOpenSection = nil }
         guard let button = statusItem?.button, let buttonWindow = button.window else { return }
 
         let openingSection = pendingOpenSection ?? initialSelectionProvider()
-        pendingOpenSection = nil
         currentSelection = openingSection
         acquireSectionTokens(for: openingSection)
         let viewController = makeContent { [weak self] section in
@@ -156,7 +184,7 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
 
         let panel = StatusBarPanel(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
@@ -197,6 +225,9 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
         position(panel: panel, button: button, buttonWindow: buttonWindow, size: size)
         self.panel = panel
 
+        if !AppDelegate.isRunningUnderXCTest {
+            NSApp.activate(ignoringOtherApps: true)
+        }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.alphaValue = 1
             panel.makeKeyAndOrderFront(nil)

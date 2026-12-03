@@ -301,17 +301,39 @@ enum GitHubIssueURLBuilder {
             )
         }
 
-        // 极端边界（如异常超长标题或极小上限）：仅保留模板与截断标题确保 URL 合法且不越界。
-        let minimalItems = [
+        // 极端边界（如 ZWJ emoji / 多字节中文超长标题或极小上限）：按字符逐步收缩标题直至严格满足 `<= maxURLLength`。
+        let rawTitle = draft.formattedIssueTitle
+        var titleCount = min(rawTitle.count, maxFallbackTitleCharacters)
+        while titleCount >= 0 {
+            let candidateTitle = String(rawTitle.prefix(titleCount))
+            var minimalItems = [URLQueryItem(name: "template", value: draft.kind.templateFilename)]
+            if !candidateTitle.isEmpty {
+                minimalItems.append(URLQueryItem(name: "title", value: candidateTitle))
+            }
+            if let candidateURL = encodedURL(queryItems: minimalItems),
+               candidateURL.absoluteString.utf8.count <= maxURLLength {
+                return GitHubIssueURLResult(
+                    url: candidateURL,
+                    markdown: fullMarkdown,
+                    truncatedToClipboard: true
+                )
+            }
+            if titleCount == 0 { break }
+            titleCount = max(0, titleCount - max(1, titleCount / 4))
+        }
+
+        let templateOnlyURL = encodedURL(queryItems: [
             URLQueryItem(name: "template", value: draft.kind.templateFilename),
-            URLQueryItem(
-                name: "title",
-                value: String(draft.formattedIssueTitle.prefix(maxFallbackTitleCharacters))
-            ),
-        ]
-        let fallbackURL = encodedURL(queryItems: minimalItems) ?? newIssueBaseURL
+        ])
+        if let templateOnlyURL, templateOnlyURL.absoluteString.utf8.count <= maxURLLength {
+            return GitHubIssueURLResult(
+                url: templateOnlyURL,
+                markdown: fullMarkdown,
+                truncatedToClipboard: true
+            )
+        }
         return GitHubIssueURLResult(
-            url: fallbackURL,
+            url: newIssueBaseURL,
             markdown: fullMarkdown,
             truncatedToClipboard: true
         )
@@ -401,9 +423,22 @@ enum GitHubIssueURLBuilder {
         }
     }
 
+    /// 严格按 `application/x-www-form-urlencoded` 安全字符集对 query 键值百分号编码，确保 `+` 编码为 `%2B`（不被 GitHub 表单解码成空格）。
+    private static let strictQueryComponentAllowed: CharacterSet = {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+&=;?#")
+        return allowed
+    }()
+
     private static func encodedURL(queryItems: [URLQueryItem]) -> URL? {
         var components = URLComponents(url: newIssueBaseURL, resolvingAgainstBaseURL: false)
-        components?.queryItems = queryItems
+        components?.percentEncodedQuery = queryItems.compactMap { item -> String? in
+            guard let name = item.name.addingPercentEncoding(withAllowedCharacters: strictQueryComponentAllowed) else {
+                return nil
+            }
+            let value = (item.value ?? "").addingPercentEncoding(withAllowedCharacters: strictQueryComponentAllowed) ?? ""
+            return "\(name)=\(value)"
+        }.joined(separator: "&")
         return components?.url
     }
 }

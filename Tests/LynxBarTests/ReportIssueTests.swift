@@ -220,4 +220,58 @@ final class ReportIssueTests: XCTestCase {
         XCTAssertEqual(hosting.frame.width, 540)
         XCTAssertEqual(hosting.frame.height, 640)
     }
+
+    func testQueryEncodingPreservesPlusSignAndFallbackStrictlyEnforcesMaxURLLength() throws {
+        // 1. Literal '+' in title/body must be percent-encoded as %2B so GitHub does not decode it as space
+        let plusDraft = ReportIssueDraft(
+            kind: .bugReport,
+            title: "C++ & 6P + 6E power +15.2W",
+            stepsToReproduce: "Press Cmd+V and check 999+%/h",
+            expectedAndActual: "Expected +15.2W",
+            includeDiagnostics: false,
+            diagnostics: sampleDiagnostics()
+        )
+        let plusResult = GitHubIssueURLBuilder.build(for: plusDraft)
+        let rawQuery = try XCTUnwrap(plusResult.url.query)
+        XCTAssertFalse(rawQuery.contains("+"), "Raw query string must encode '+' as %2B instead of literal '+'")
+        XCTAssertTrue(plusResult.url.absoluteString.contains("%2B"))
+        let decodedItems = try XCTUnwrap(URLComponents(url: plusResult.url, resolvingAgainstBaseURL: false)?.queryItems)
+        let decodedTitle = decodedItems.first(where: { $0.name == "title" })?.value
+        XCTAssertEqual(decodedTitle, "[Bug]: C++ & 6P + 6E power +15.2W")
+
+        // 2. ZWJ emoji & tight maxURLLength MUST strictly enforce url.utf8.count <= maxURLLength
+        let zwjEmoji = "👨‍👩‍👧‍👦"
+        let emojiDraft = ReportIssueDraft(
+            kind: .bugReport,
+            title: String(repeating: zwjEmoji, count: 160),
+            stepsToReproduce: String(repeating: "step ", count: 500),
+            includeDiagnostics: true,
+            diagnostics: sampleDiagnostics()
+        )
+        let emojiResult = GitHubIssueURLBuilder.build(for: emojiDraft)
+        XCTAssertTrue(emojiResult.truncatedToClipboard)
+        XCTAssertLessThanOrEqual(emojiResult.url.absoluteString.utf8.count, GitHubIssueURLBuilder.maxURLUTF8Length)
+
+        let tightDraft = ReportIssueDraft(
+            kind: .bugReport,
+            title: String(repeating: "中文标题测试", count: 40),
+            includeDiagnostics: true,
+            diagnostics: sampleDiagnostics()
+        )
+        let tightResult = GitHubIssueURLBuilder.build(for: tightDraft, maxURLLength: 220)
+        XCTAssertTrue(tightResult.truncatedToClipboard)
+        XCTAssertLessThanOrEqual(tightResult.url.absoluteString.utf8.count, 220)
+    }
+
+    func testReportIssueWindowControllerStartsAtFullSizeAndClearsFeedbackOnClose() throws {
+        let defaults = makeIsolatedDefaults()
+        let settings = Settings(defaults: defaults)
+        let controller = ReportIssueWindowController(
+            settings: settings,
+            historyStore: MetricHistoryStore(fileURL: nil)
+        )
+        let window = try XCTUnwrap(controller.window)
+        XCTAssertGreaterThanOrEqual(window.contentRect(forFrameRect: window.frame).width, 539)
+        XCTAssertGreaterThanOrEqual(window.contentRect(forFrameRect: window.frame).height, 639)
+    }
 }

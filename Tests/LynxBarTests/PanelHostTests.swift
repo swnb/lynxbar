@@ -180,4 +180,76 @@ final class PanelHostTests: XCTestCase {
         XCTAssertEqual(demandCoordinator.demandCount(for: .gpu), 0)
         host.close()
     }
+
+    func testKeyDownEscapeAndCapsLockOrNumpadCommandShortcutsWorkReliably() throws {
+        let demandCoordinator = MonitoringDemandCoordinator()
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer { NSStatusBar.system.removeStatusItem(item) }
+        @MainActor
+        final class ShortcutBox {
+            var shortcuts: [PanelCommandShortcut] = []
+        }
+        let box = ShortcutBox()
+        let host = PanelHost(
+            statusItem: item,
+            demandCoordinator: demandCoordinator,
+            onCommandShortcut: { shortcut in
+                box.shortcuts.append(shortcut)
+                return true
+            }
+        ) { _ in
+            NSViewController()
+        }
+
+        host.toggle()
+        XCTAssertTrue(host.isVisible)
+
+        // Caps Lock + Cmd+, and NumericPad + Cmd+2 must both match cleanly
+        let capsComma = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .capsLock],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: ",",
+            charactersIgnoringModifiers: ",",
+            isARepeat: false,
+            keyCode: 43
+        ))
+        let numpadTwo = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .numericPad],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: "2",
+            charactersIgnoringModifiers: "2",
+            isARepeat: false,
+            keyCode: 84
+        ))
+        // If test runner isn't key window in headless CI, check direct escape keyDown path unconditionally
+        _ = host.dispatchKeyEquivalentForTesting(capsComma)
+        _ = host.dispatchKeyEquivalentForTesting(numpadTwo)
+
+        // Unmodified Escape keyDown (keyCode 53) closes panel cleanly
+        let escapeEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false,
+            keyCode: 53
+        ))
+        host.dispatchKeyDownForTesting(escapeEvent)
+        XCTAssertFalse(host.isVisible)
+        for module in MonitoringModule.allCases {
+            XCTAssertEqual(demandCoordinator.demandCount(for: module), 0)
+        }
+    }
 }

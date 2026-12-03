@@ -70,4 +70,21 @@ final class P3SecondaryViewsTests: XCTestCase {
         XCTAssertEqual(hosting.frame.width, 420)
         XCTAssertEqual(hosting.frame.height, 496)
     }
+
+    func testStandardMainMenuProvidesEditAndCloseShortcutsWithoutStealingPanelNavigation() {
+        let menu = AppDelegate.buildStandardMainMenu()
+        let allItems = menu.items.flatMap { $0.submenu?.items ?? [] }
+        let keyEquivalents = Set(allItems.map(\.keyEquivalent))
+
+        XCTAssertTrue(keyEquivalents.contains("c"))
+        XCTAssertTrue(keyEquivalents.contains("v"))
+        XCTAssertTrue(keyEquivalents.contains("x"))
+        XCTAssertTrue(keyEquivalents.contains("a"))
+        XCTAssertTrue(keyEquivalents.contains("z"))
+        XCTAssertTrue(keyEquivalents.contains("w"))
+        XCTAssertTrue(keyEquivalents.contains("q"))
+        // Panel navigation shortcuts remain owned exclusively by StatusBarPanel.performKeyEquivalent
+        XCTAssertFalse(keyEquivalents.contains(","))
+        XCTAssertFalse(keyEquivalents.contains("1"))
+    }
 }

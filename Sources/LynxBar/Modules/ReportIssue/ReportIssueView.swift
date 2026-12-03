@@ -14,6 +14,7 @@ final class ReportIssueViewModel: ObservableObject {
     private let openURLHandler: @MainActor (URL) -> Bool
     private let copyToClipboardHandler: @MainActor (String) -> Bool
     private var feedbackClearTask: Task<Void, Never>?
+    private var diagnosticsRefreshTask: Task<Void, Never>?
 
     /// 构造报告问题视图模型，自动采集当前脱敏环境信息并推断默认安装方式。
     init(
@@ -40,14 +41,30 @@ final class ReportIssueViewModel: ObservableObject {
         )
     }
 
-    /// 异步刷新最新脱敏运行诊断摘要（含本地历史桶总数与当前健康严重度）。
+    /// 异步刷新最新脱敏运行诊断摘要（含本地历史桶总数与当前健康严重度），并自动取消旧的并发刷新任务。
     func refreshDiagnostics() async {
-        let stats = await historyStore.storageStats()
-        draft.diagnostics = ReportIssueDiagnosticsSnapshot.capture(
-            settings: settings,
-            historyBucketCount: stats.totalBucketCount,
-            healthSeverity: healthSeverityProvider()
-        )
+        diagnosticsRefreshTask?.cancel()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let stats = await self.historyStore.storageStats()
+            guard !Task.isCancelled else { return }
+            self.draft.diagnostics = ReportIssueDiagnosticsSnapshot.capture(
+                settings: self.settings,
+                historyBucketCount: stats.totalBucketCount,
+                healthSeverity: self.healthSeverityProvider()
+            )
+        }
+        diagnosticsRefreshTask = task
+        await task.value
+    }
+
+    /// 窗口关闭时取消所有后台计时与刷新任务，并清理临时反馈条，避免下次打开残留旧提示。
+    func windowDidClose() {
+        feedbackClearTask?.cancel()
+        feedbackClearTask = nil
+        diagnosticsRefreshTask?.cancel()
+        diagnosticsRefreshTask = nil
+        feedback = nil
     }
 
     /// 生成完整 Markdown 并复制到系统剪贴板，展示即时结果反馈。
@@ -136,8 +153,8 @@ struct ReportIssueView: View {
         .frame(minWidth: 480, idealWidth: 540, minHeight: 540, idealHeight: 640)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
-        .task {
-            await viewModel.refreshDiagnostics()
+        .onDisappear {
+            viewModel.windowDidClose()
         }
     }
 
@@ -437,12 +454,14 @@ struct ReportIssueView: View {
                 tint: Theme.secondaryInk,
                 action: onClose
             )
+            .layoutPriority(1)
 
             LynxActionPillButton(
                 title: "Copy Markdown",
                 tint: Theme.secondaryInk,
                 action: { _ = viewModel.copyMarkdown() }
             )
+            .layoutPriority(1)
 
             LynxActionPillButton(
                 title: "Open on GitHub",
@@ -451,12 +470,13 @@ struct ReportIssueView: View {
                 action: { _ = viewModel.openInGitHub() }
             )
             .disabled(!viewModel.draft.canSubmit)
+            .layoutPriority(1)
         }
         .padding(.horizontal, 14)
         .frame(height: 50)
     }
 
-    /// 带占位提示与描边边框的多行文本编辑组件。
+    /// 带占位提示、无障碍标签与描边边框的多行文本编辑组件。
     private func issueTextArea(
         title: String,
         placeholder: String,
@@ -479,6 +499,7 @@ struct ReportIssueView: View {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .strokeBorder(Theme.cardHairline, lineWidth: 0.5)
                     }
+                    .accessibilityLabel(Text(LocalizedStringKey(title)))
                 if text.wrappedValue.isEmpty {
                     Text(LocalizedStringKey(placeholder))
                         .font(Theme.Font.caption)
@@ -486,6 +507,7 @@ struct ReportIssueView: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 6)
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
         }

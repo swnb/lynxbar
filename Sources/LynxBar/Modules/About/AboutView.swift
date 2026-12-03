@@ -82,6 +82,7 @@ struct AboutView: View {
         .onDisappear {
             copyFeedbackTask?.cancel()
             copyFeedbackTask = nil
+            copiedDiagnostics = false
         }
     }
 
@@ -114,7 +115,6 @@ final class AboutWindowController: NSWindowController {
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
-        window.center()
         super.init(window: window)
 
         let controller = NSHostingController(
@@ -126,6 +126,7 @@ final class AboutWindowController: NSWindowController {
             )
         )
         window.contentViewController = controller
+        window.center()
     }
 
     @available(*, unavailable)

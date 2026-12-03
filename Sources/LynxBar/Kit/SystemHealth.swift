@@ -33,6 +33,26 @@ enum HealthIssueKind: String, Codable, Sendable {
     case criticalBattery
     case lowAIQuota
     case aiAuthRequired
+
+    /// 同严重度下的展示优先级（数值越小越优先）：始终保证系统核心硬件/电源/磁盘/内存/CPU/散热/网络告警排在可选 AI 配额提醒之前。
+    var sortPriority: Int {
+        switch self {
+        case .criticalBattery: return 0
+        case .criticalCPU: return 1
+        case .memoryPressureCritical: return 2
+        case .criticalDisk: return 3
+        case .thermalCritical: return 4
+        case .lowBattery: return 10
+        case .memoryPressureWarning: return 11
+        case .lowDisk: return 12
+        case .sustainedCPU: return 13
+        case .thermalSerious: return 14
+        case .thermalFair: return 15
+        case .networkUnavailable: return 16
+        case .lowAIQuota: return 30
+        case .aiAuthRequired: return 31
+        }
+    }
 }
 
 struct HealthIssue: Identifiable, Codable, Sendable, Equatable {
@@ -195,6 +215,9 @@ enum SystemHealthEvaluator {
 
         issues.sort {
             if $0.severity != $1.severity { return $0.severity > $1.severity }
+            if $0.kind.sortPriority != $1.kind.sortPriority {
+                return $0.kind.sortPriority < $1.kind.sortPriority
+            }
             return $0.kind.rawValue < $1.kind.rawValue
         }
 
