@@ -53,6 +53,8 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
     @Published private(set) var byMemory: [DisplayProcess] = []
     /// 此刻瞬时分布下的应用级聚合排行（按应用实时 CPU 总占比降序）。
     @Published private(set) var liveAppsByCpu: [LiveAppCPUEntry] = []
+    /// 内存页按应用聚合的实时占用排行（合并多进程 Helper，按应用总常驻内存降序）。
+    @Published private(set) var liveAppsByMemory: [LiveAppMemoryEntry] = []
     /// 近期大头应用 CPU 消耗排行，随选定时间窗口与持久化归因桶动态更新。
     @Published private(set) var recentAppsRanking: RecentAppCPURanking = .empty(.hour)
     /// 当前近期大头应用视图所绑定的时间窗口。
@@ -441,13 +443,14 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         byCpu = resolvedCPU
         byMemory = resolvedMemory
 
-        let liveApps = buildLiveAppEntries(
+        let (liveAppsCPU, liveAppsMemory) = buildLiveAppEntries(
             rawProcesses: result.raw,
             displays: displays,
             resolvedByPID: resolvedByPID,
             limit: topN
         )
-        liveAppsByCpu = liveApps
+        liveAppsByCpu = liveAppsCPU
+        liveAppsByMemory = liveAppsMemory
 
         let targetRange = recentAttributionRange
         recentQueryGeneration &+= 1
@@ -466,13 +469,13 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         recentAppsRanking = enrichRecentRanking(ranking)
     }
 
-    /// 将当前帧全部存活进程按应用归因主键聚合为“此刻瞬时”应用排行，并刷新存活进程索引供近期大头榜交叉匹配。
+    /// 单次遍历将当前帧全部存活进程按应用归因主键聚合为 CPU 瞬时应用榜与内存占用应用榜，并刷新存活进程索引。
     private func buildLiveAppEntries(
         rawProcesses: [ProcessProvider.RawProcess],
         displays: [DisplayProcess],
         resolvedByPID: [Int32: DisplayProcess],
         limit: Int
-    ) -> [LiveAppCPUEntry] {
+    ) -> (byCPU: [LiveAppCPUEntry], byMemory: [LiveAppMemoryEntry]) {
         struct LiveAppBucket {
             let key: AppAttributionKey
             var displayName: String
@@ -522,8 +525,9 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         }
 
         latestLiveProcessesByAppKey = liveIndex.mapValues { ProcessRowFormatter.sortedByCPU($0) }
+        let clampedLimit = max(1, limit)
 
-        return buckets.values
+        let byCPU: [LiveAppCPUEntry] = buckets.values
             .map { bucket in
                 let sortedProcesses = ProcessRowFormatter.sortedByCPU(bucket.processes)
                 return LiveAppCPUEntry(
@@ -544,8 +548,40 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
                 if lhs.memoryBytes != rhs.memoryBytes { return lhs.memoryBytes > rhs.memoryBytes }
                 return lhs.displayName < rhs.displayName
             }
-            .prefix(max(1, limit))
+            .prefix(clampedLimit)
             .map { $0 }
+
+        let byMemory: [LiveAppMemoryEntry] = buckets.values
+            .map { bucket in
+                let sortedByMem = bucket.processes.sorted { lhs, rhs in
+                    if lhs.memoryBytes != rhs.memoryBytes { return lhs.memoryBytes > rhs.memoryBytes }
+                    let lhsCPU = lhs.cpuUsage ?? -1
+                    let rhsCPU = rhs.cpuUsage ?? -1
+                    if lhsCPU != rhsCPU { return lhsCPU > rhsCPU }
+                    return lhs.pid < rhs.pid
+                }
+                return LiveAppMemoryEntry(
+                    key: bucket.key,
+                    displayName: bucket.displayName,
+                    bundlePath: bucket.bundlePath,
+                    memoryBytes: bucket.memorySum,
+                    cpuUsage: bucket.hasKnownCPU ? bucket.cpuSum : nil,
+                    processCount: sortedByMem.count,
+                    processes: sortedByMem,
+                    primaryActionProcess: preferredActionProcess(in: sortedByMem)
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.memoryBytes != rhs.memoryBytes { return lhs.memoryBytes > rhs.memoryBytes }
+                let lhsCPU = lhs.cpuUsage ?? -1
+                let rhsCPU = rhs.cpuUsage ?? -1
+                if lhsCPU != rhsCPU { return lhsCPU > rhsCPU }
+                return lhs.displayName < rhs.displayName
+            }
+            .prefix(clampedLimit)
+            .map { $0 }
+
+        return (byCPU: byCPU, byMemory: byMemory)
     }
 
     /// 用当前存活进程快照交叉丰富历史归因结果，标注应用当前在线或已退出并关联可处置主实例。

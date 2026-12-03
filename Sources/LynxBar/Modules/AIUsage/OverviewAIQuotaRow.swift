@@ -79,6 +79,15 @@ struct OverviewAIQuotaRow: View {
             let color = quotaColor(for: window)
 
             HStack(spacing: 6) {
+                Text(window.kind.compactTag)
+                    .font(Theme.Font.micro.weight(.semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Theme.controlTrack)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .lineLimit(1)
+
                 LynxProgressBar(value: displayed, tint: color, height: 5)
                     .frame(width: 44)
 
@@ -154,14 +163,15 @@ struct OverviewAIQuotaRow: View {
     }
 
     /// Single compact chip representing one enabled AI provider inside a multi-provider Overview row.
-    /// In 3-provider mode, stale/error states are conveyed via `leadingTint` to preserve chip label readability within 400pt.
+    /// Shows compact window tags (`5h` / `7d`) in 2-provider mode and preserves an explicit warning triangle
+    /// whenever `state.lastError != nil` across both 2- and 3-provider layouts within the 420pt panel budget.
     @ViewBuilder
     private func multiProviderChip(for providerID: AIUsageProviderID, totalCount: Int) -> some View {
         let state = providerState(for: providerID)
         let window = state.currentSnapshot.flatMap(representativeWindow(from:))
         let chipTint = leadingTint(for: providerID, state: state, window: window)
 
-        HStack(spacing: totalCount > 2 ? 3 : 5) {
+        HStack(spacing: totalCount > 2 ? 3 : 4) {
             Image(systemName: providerID.symbolName)
                 .font(Theme.Font.micro.weight(.semibold))
                 .foregroundStyle(chipTint)
@@ -171,6 +181,7 @@ struct OverviewAIQuotaRow: View {
                 .font(Theme.Font.micro.weight(.semibold))
                 .foregroundStyle(Theme.ink)
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .layoutPriority(0.5)
 
             if let window {
@@ -179,8 +190,17 @@ struct OverviewAIQuotaRow: View {
                 let percent = Int((min(max(displayed, 0), 1) * 100).rounded())
                 let color = quotaColor(for: window)
 
-                LynxProgressBar(value: displayed, tint: color, height: 4)
-                    .frame(width: totalCount > 2 ? 12 : 28)
+                if totalCount <= 2 {
+                    Text(window.kind.compactTag)
+                        .font(Theme.Font.micro.weight(.medium))
+                        .foregroundStyle(Theme.mutedInk)
+                        .lineLimit(1)
+                }
+
+                if totalCount <= 2 || state.lastError == nil {
+                    LynxProgressBar(value: displayed, tint: color, height: 4)
+                        .frame(width: totalCount > 2 ? 10 : 22)
+                }
 
                 Text("\(percent)%")
                     .font(Theme.Font.micro.weight(.semibold))
@@ -190,7 +210,7 @@ struct OverviewAIQuotaRow: View {
                     .lineLimit(1)
                     .layoutPriority(1)
 
-                if totalCount <= 2, state.lastError != nil {
+                if state.lastError != nil {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(Theme.Font.micro.weight(.semibold))
                         .foregroundStyle(Theme.warning)
@@ -204,7 +224,7 @@ struct OverviewAIQuotaRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                if totalCount <= 2, state.lastError != nil {
+                if state.lastError != nil {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(Theme.Font.micro.weight(.semibold))
                         .foregroundStyle(Theme.warning)
@@ -222,7 +242,7 @@ struct OverviewAIQuotaRow: View {
                     .lineLimit(1)
             }
         }
-        .padding(.horizontal, totalCount > 2 ? 4 : 7)
+        .padding(.horizontal, totalCount > 2 ? 4 : 6)
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.controlTrack)

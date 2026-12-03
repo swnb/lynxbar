@@ -73,6 +73,45 @@ enum OverviewLayoutMetrics {
     }
 }
 
+/// 将主网络接口状态与实时上下行字节速率格式化为 `Overview` 健康行紧凑读数，严守 `27pt` 行高与 `420pt` 面板宽度。
+enum OverviewNetworkSummaryFormatter {
+    /// 返回紧凑展示文案与在线绿点状态：无主接口返回 `Unavailable`，低于 1 KB/s 返回 `Idle`，其余展示无空格方向速率。
+    static func format(
+        primaryInterface: NetworkProvider.Interface?,
+        downloadBytesPerSecond: Double,
+        uploadBytesPerSecond: Double
+    ) -> (text: String, isLive: Bool) {
+        guard primaryInterface != nil else {
+            return (NSLocalizedString("Unavailable", comment: ""), false)
+        }
+        let down = downloadBytesPerSecond.isFinite ? max(0, downloadBytesPerSecond) : 0
+        let up = uploadBytesPerSecond.isFinite ? max(0, uploadBytesPerSecond) : 0
+        guard max(down, up) >= 1_000 else {
+            return (NSLocalizedString("Idle", comment: ""), true)
+        }
+        if down >= 1_000, up >= 1_000 {
+            return ("↓\(compactRate(down)) ↑\(compactRate(up))", true)
+        }
+        if down >= 1_000 {
+            return ("↓\(compactRate(down))", true)
+        }
+        return ("↑\(compactRate(up))", true)
+    }
+
+    /// 将 `>= 1_000 B/s` 的速率格式化为无空格紧凑单位（例如 `84K`、`1.2M`、`1.5G`）。
+    static func compactRate(_ bytesPerSecond: Double) -> String {
+        let units = ["B", "K", "M", "G", "T"]
+        var value = max(0, bytesPerSecond)
+        var index = 0
+        while value >= 1_000, index < units.count - 1 {
+            value /= 1_000
+            index += 1
+        }
+        let digits = value < 10 && index > 0 ? 1 : 0
+        return String(format: "%.\(digits)f%@", value, units[index])
+    }
+}
+
 /// Selectable metric series displayed in the Overview trend chart card.
 private enum OverviewTrend: String, CaseIterable {
     case cpu = "CPU"
@@ -225,23 +264,39 @@ struct OverviewView: View {
                         isForcedHoveredForQA: visualQAForcedHoverMetric == "disk",
                         action: { selection = .disk }
                     )
+                    let networkSummary = OverviewNetworkSummaryFormatter.format(
+                        primaryInterface: network.snapshot.primaryInterface,
+                        downloadBytesPerSecond: network.snapshot.downloadBytesPerSecond,
+                        uploadBytesPerSecond: network.snapshot.uploadBytesPerSecond
+                    )
                     HealthMetricButton(
                         title: "Network",
                         systemName: "network",
-                        value: network.snapshot.primaryInterface == nil
-                            ? NSLocalizedString("Unavailable", comment: "")
-                            : NSLocalizedString("Live", comment: ""),
+                        value: networkSummary.text,
                         progress: nil,
-                        isLiveIndicator: network.snapshot.primaryInterface != nil,
+                        isLiveIndicator: networkSummary.isLive,
                         color: Theme.networkInput,
                         isForcedHoveredForQA: visualQAForcedHoverMetric == "network",
                         action: { selection = .network }
                     )
+                    .help(networkHealthRowHelp)
                 }
                 .padding(.horizontal, 6)
             }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    /// Network 健康行的悬停提示：在线时展示完整下载/上传速率，离线时提示无主接口。
+    private var networkHealthRowHelp: String {
+        guard network.snapshot.primaryInterface != nil else {
+            return NSLocalizedString("No primary interface", comment: "")
+        }
+        return String(
+            format: NSLocalizedString("Download %@, upload %@", comment: ""),
+            Formatters.rate(network.snapshot.downloadBytesPerSecond),
+            Formatters.rate(network.snapshot.uploadBytesPerSecond)
+        )
     }
 
     /// 原生验收宿主可固定单行 hover，避免自动化截图工具的拖拽手势误触导航。
@@ -646,6 +701,7 @@ private struct HealthMetricButton: View {
                     .monospacedDigit()
                     .lynxNumericTransition()
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                     .frame(minWidth: 42, alignment: .trailing)
                 Image(systemName: "chevron.right")
                     .font(Theme.Font.micro.weight(.semibold))

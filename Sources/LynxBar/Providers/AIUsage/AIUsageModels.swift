@@ -83,6 +83,16 @@ struct AIQuotaWindow: Equatable, Sendable {
         case weeklyModelSpecific
         case codeReview
         case modelQuota
+
+        /// 面向 `Overview` 紧凑配额行的短窗口标识（如 `"5h"` / `"7d"`），区分当前监控周期。
+        var compactTag: String {
+            switch self {
+            case .session5h: return "5h"
+            case .weekly7d, .weeklyModelSpecific: return "7d"
+            case .codeReview: return "CR"
+            case .modelQuota: return "M"
+            }
+        }
     }
 
     let id: String

@@ -46,25 +46,25 @@
 下拉面板由 `PanelHost` 管理的无边框 `NSPanel`（圆角 `14pt`，`Theme.Radius.panel`）承载，尺寸固定为 `420 × 600` points，由三层组成：
 
 1. **顶部品牌与设备状态（`DashboardHeader`，高 `42pt`）**：展示应用名称、当前设备名、与 `SystemHealthEvaluator` 同源的动态健康状态徽章（`Collecting` / `Live` / `Attention` / `Critical`）与 `Settings` 齿轮按钮。
-2. **中间工作区（自适应剩余高度）**：承载当前选中的页面（`Overview`、各已启用资源详情、`AI` 或 `Settings`）；内容超出可视高度时仅此区域纵向滚动。
+2. **中间工作区（自适应剩余高度）**：承载当前选中的页面（`Overview`、各已启用资源详情、`AI` 或 `Settings`）；内容超出可视高度时仅此区域纵向滚动。当用户从 `Overview` 或异常横幅进入已在底栏隐藏的详情页时，顶部自动呈现 `26pt` 返回条（`< Overview · Hidden in bottom bar`）。
 3. **底部固定导航（`BottomNavigation`，高 `62pt`）**：展示 `Overview`、已启用的资源标签页与 `AI`（`Settings` 通过顶部 `DashboardHeader` 齿轮按钮进入）。在设置中关闭某资源或隐藏 `AI` 入口会即时移除对应导航目的地，不破坏其余路径。
 
 ### 2.2 Overview 阅读层级
 
-`Overview` 遵循固定的五级信息层级：
+`Overview` 遵循固定的五级信息层级（总高度严守 `496pt` 零滚动预算）：
 
 1. **System health**：`Healthy` / `Attention` / `Critical` / `Collecting`，不显示无法解释的 `0–100` 装饰性综合分数。
-2. **资源决策摘要**：`CPU` 使用率、`Memory` 容量占用与压力状态、主磁盘容量占用、主网络接口可用性；每行可直接跳转到对应详情页。
-3. **主趋势（Primary trend）**：`CPU` / `Memory` / `Network` 三选一，固定展示最近 60 秒真实样本。
-4. **Attention**：仅展示最高优先级的可解释问题、实际测量值与 `Review` 入口；无问题时明确“无需操作”，必需信号未就绪时明确“正在收集”。
-5. **Top processes**：真实进程名称、CPU 与内存列，支持按 CPU / Memory 排序。
+2. **资源决策摘要**：`CPU` 使用率、`Memory` 容量占用与压力状态、主磁盘容量占用、主网络实时紧凑上下行速率（`OverviewNetworkSummaryFormatter`，离线显示 `Unavailable`，`< 1 KB/s` 显示 `Idle`，活跃时显示 `↓1.2M ↑84K` 并附完整悬停 tooltip）；每行可直接跳转到对应详情页。
+3. **可选 AI 配额行（`OverviewAIQuotaRow`，固定 `36pt`）**：1–2 服务商模式展示窗口短标（`5h` / `7d` / `CR` / `M`），3 服务商模式保留紧凑并排且在 `lastError != nil` 时显式渲染警告三角图标。
+4. **主趋势（Primary trend）**：`CPU` / `Memory` / `Network` 三选一，固定展示最近 60 秒真实样本。
+5. **Attention 与 Top processes**：仅展示最高优先级的可解释问题、实际测量值与 `Review` 入口；底部展示真实进程名称、CPU 与内存列，支持按 CPU / Memory 排序。
 
 ### 2.3 核心与扩展模块语义
 
 - **CPU**：顶部 `RangePicker(1m / 1h / 5h / 1d)` 同时联动总负载趋势图与「近期大头应用」归因榜；Hero 区合并展示瞬时总 `%CPU`、异构核心拓扑摘要（如 `12 cores · 6P + 6E`）、紧凑 `Load 1m / Uptime` 与异常热状态醒目胶囊；下半区以 `LynxSegmentedPill` 清晰切换 **分布 B（`Recent` 近期大头应用：窗口平均占比、累计 CPU 时间、诚实观测覆盖度、点击打开 `CPUAppAttributionSheet`）** 与 **分布 A（`Live` 此刻瞬时：支持 `Apps / PIDs` 切换并衔接 `ProcessRemediationSheet`）**；底部 Cores 卡在 `IODeviceTree:/cpus` 与 `sysctl hw.perflevel*` 交叉验证通过时按 `P-Cores / E-Cores` 分组展示（验证失败时诚实回退为统一核心网格）。
-- **Memory**：以 macOS 事件驱动的 memory pressure 作为首要状态；容量占用趋势、Swap、compressed memory 与高内存进程作为次级解释，不把容量比例误称为压力。
+- **Memory**：以 macOS 事件驱动的 memory pressure 作为首要状态，默认选中 `1h` 观察窗；首屏显式呈现 5 段内存构成条（`App / Wired / Compressed / Cached / Free`，直观反映可回收缓存与可用余量）；趋势卡支持 `Usage / Swap` 双视角切换（复用常驻采样的 `.memorySwapUsed` 序列与 `BytesHistoryChart`），下方展示 `Swap used / swapTotal` 与 `Compressed (% of RAM)`；内存大头榜彻底移除越界的 CPU 排序切换，改为纯内存维度的 `Apps / PIDs` 切换（默认按应用聚合合并多进程 Helper，点击应用行打开 `MemoryAppDetailSheet` 展示内存占比、活跃子进程并衔接安全退出）。
 - **Disk**：首屏同页融合“慢变量容量 + 快变量读写活动”——顶部聚焦根挂载点 `/` 的 `used / free / total` 与健康状态，紧接物理磁盘实时读取/写入速率与 IOPS、读写吞吐趋势（独立 `1m / 1h / 5h / 1d` 范围 + 区间累计读/写总量，读取青绿带面积填充、写入琥珀实线）与当前用户进程磁盘读写排行（点击进程行可按需打开「写入目标」Sheet 查看该进程当前持有的可写常规文件句柄与工作目录）；下滑查看 Trash-safe `DiskCleanup`（`Review Files…`，空间紧张时自动置顶至容量卡正下方）、独立低频采样（默认 10 分钟，可选 1 小时 / 1 天）的容量趋势（`1h / 1d / 1w`），以及折叠的 `Disks & volumes`（物理盘明细 + 其余挂载卷）。
-- **Network**：聚焦系统默认路由所对应的主物理接口，经 `SCNetworkInterfaceCopyAll()` 准确区分介质类型与图标（`Wi-Fi` / `Ethernet` / `USB` / `Bridge` / `VPN` / `Interface`），展示下载 / 上传速率、双方向趋势（下载固定青色实线配柔和面积填充 `areaOpacity: 0.15`、上传固定琥珀/黄色实线 `areaOpacity: 0`，并通过 `NetworkSeriesLegend` 提供图例与 VoiceOver 方向语义 `"Download uses cyan solid; upload uses yellow solid"`）、`1m / 1h / 5h / 1d` 范围、可一键精确复制的 `Public IP`（默认关闭的 opt-in 查询）、`Primary private IP` 与 `MAC address`，以及折叠的 `Advanced interfaces`。
+- **Network**：聚焦系统默认路由所对应的主物理接口，经 `SCNetworkInterfaceCopyAll()` 准确区分介质类型与图标（`Wi-Fi` / `Ethernet` / `USB` / `Bridge` / `VPN` / `Interface`），展示下载 / 上传速率、双方向趋势与区间峰值条（`Peak ↓ … · ↑ …`，下载固定青色实线配柔和面积填充 `areaOpacity: 0.15`、上传固定琥珀/黄色实线 `areaOpacity: 0`）、`1m / 1h / 5h / 1d` 范围、区间累计流量卡（绑定真实主接口图标）；进程流量榜支持 `All / Down / Up` 排序并累积本次会话每 PID 字节数（PID 复用自动清零），点击进程行打开应用内 `NetworkProcessDetailSheet`（展示实时速率、会话累计、按需单次读取的可执行路径并衔接 `ProcessRemediationSheet`）；主接口卡在检测到活跃 VPN 隧道时展示 `VPN` 徽章与口径提示，并在主接口存在 IPv6 地址时提供可一键复制的 `IPv6` 行，连同 `Public IP`（默认关闭的 opt-in 查询）、`Private IP`、`MAC` 与折叠 `Interfaces`。
 - **GPU / Battery / Thermal / AccessoryPower（V2 后扩展）**：
   - `GPU`：GPU 利用率与硬件状态趋势，配合热状态上下文。
   - `Battery`：电池电量、充放电功耗与健康信息，并集成 `AccessoryPower`（自动发现已连接的 macOS 蓝牙耳机 / AirPods / 妙控与 HID 外设 / 游戏手柄，并支持 opt-in 标准 BLE `180F` 与已信任 USB/同 Wi-Fi iPhone & iPad 电量）；同时由零轮询 `PowerSourceNotificationMonitor`（`IOPSNotificationCreateRunLoopSource`）监听系统电源事件，即便关闭电池后台定时采样也能在任意 Tab 实时更新底部 `Battery` 充电图标。

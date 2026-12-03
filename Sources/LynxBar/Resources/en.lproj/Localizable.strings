@@ -957,3 +957,31 @@
 "CPU top apps attribution interval" = "CPU top apps attribution interval";
 "Local aggregates while panel is closed" = "Local aggregates while panel is closed";
 "Enable Show public IP in Privacy" = "Enable Show public IP in Privacy";
+
+/* P1-A Memory, Network & Overview Upgrades */
+"Usage" = "Usage";
+"Swap trend" = "Swap trend";
+"Swap history" = "Swap history";
+"%@ of RAM" = "%@ of RAM";
+"Top memory apps" = "Top memory apps";
+"Top memory processes" = "Top memory processes";
+"App %@, Cached %@, Free %@" = "App %@, Cached %@, Free %@";
+"%@, memory %@" = "%@, memory %@";
+"Opens application memory details" = "Opens application memory details";
+"Memory footprint" = "Memory footprint";
+"Resident" = "Resident";
+"Share of RAM" = "Share of RAM";
+"Down" = "Down";
+"Up" = "Up";
+"Peak ↓ %@ · ↑ %@" = "Peak ↓ %@ · ↑ %@";
+"VPN active (%@)" = "VPN active (%@)";
+"VPN tunnel traffic may differ from physical primary-interface totals" = "VPN tunnel traffic may differ from physical primary-interface totals";
+"IPv6" = "IPv6";
+"Network activity" = "Network activity";
+"Session total" = "Session total";
+"Session (%@)" = "Session (%@)";
+"Executable path" = "Executable path";
+"Inspect without changing the process" = "Inspect without changing the process";
+"Opens process network details" = "Opens process network details";
+"Hidden in bottom bar" = "Hidden in bottom bar";
+"Back to Overview" = "Back to Overview";

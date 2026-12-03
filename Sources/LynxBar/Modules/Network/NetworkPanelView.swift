@@ -2,11 +2,17 @@ import SwiftUI
 
 struct NetworkPanelView: View {
     @ObservedObject var viewModel: NetworkViewModel
+    var remediationContextProvider: @MainActor () -> ProcessRemediationContext = { .inspectionOnly }
     @ObservedObject private var settings = Settings.shared
     @State private var interfacesExpanded = false
+    @State private var selectedProcess: NetworkProcessProvider.Usage?
 
     private var primary: NetworkProvider.Interface? {
         viewModel.snapshot.primaryInterface
+    }
+
+    private var activeVPNInterfaces: [NetworkProvider.Interface] {
+        viewModel.snapshot.activeVPNInterfaces
     }
 
     /// 基于主接口真实类别生成标题（例如 `"Wi-Fi · en0"`、`"Ethernet · en5"`、`"USB · en7"`），避免硬编码 Wi-Fi。
@@ -20,6 +26,43 @@ struct NetworkPanelView: View {
 
     private var advancedInterfaces: [NetworkProvider.Interface] {
         viewModel.snapshot.interfaces.filter { $0.name != primary?.name }
+    }
+
+    /// 将当前时间窗内的下行与上行峰值格式化为紧凑单行提示，无有效样本时返回 `nil`。
+    private var throughputPeakSummary: String? {
+        let peaks = NetworkViewModel.peakRates(
+            down: viewModel.downHistoryResult,
+            up: viewModel.upHistoryResult
+        )
+        guard peaks.download != nil || peaks.upload != nil else { return nil }
+        let downText = peaks.download.map(Formatters.rate) ?? "—"
+        let upText = peaks.upload.map(Formatters.rate) ?? "—"
+        return String(
+            format: NSLocalizedString("Peak ↓ %@ · ↑ %@", comment: ""),
+            downText,
+            upText
+        )
+    }
+
+    /// 供进程榜展示的已排序列表；正常模式直接复用 `NetworkViewModel` 在全量活跃进程上先排后截断的结果。
+    private var sortedProcessTraffic: [NetworkProcessProvider.Usage] {
+#if DEBUG
+        if let fixtureUsages = NetworkInsightsVisualQAFixture.networkUsages {
+            return NetworkProcessProvider.sorted(fixtureUsages, by: viewModel.processSortMode)
+        }
+#endif
+        return viewModel.processTraffic
+    }
+
+    /// 活跃 VPN 徽章的 VoiceOver 标签，列出当前在线的隧道接口名。
+    private var vpnBadgeAccessibilityLabel: String {
+        let names = activeVPNInterfaces.map(\.name).joined(separator: ", ")
+        return String(format: NSLocalizedString("VPN active (%@)", comment: ""), names)
+    }
+
+    /// 活跃 VPN 徽章悬停提示，补充隧道流量与物理主接口口径可能不同的说明。
+    private var vpnBadgeHelpText: String {
+        "\(vpnBadgeAccessibilityLabel)\n\(NSLocalizedString("VPN tunnel traffic may differ from physical primary-interface totals", comment: ""))"
     }
 
     var body: some View {
@@ -70,24 +113,37 @@ struct NetworkPanelView: View {
                         ) {
                             NetworkSeriesLegend()
                         }
+                        if let peakSummary = throughputPeakSummary {
+                            Text(peakSummary)
+                                .font(Theme.Font.microMono)
+                                .foregroundStyle(Theme.mutedInk)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
                         NetworkThroughputChart(
                             down: viewModel.downHistoryResult,
                             up: viewModel.upHistoryResult
                         )
                     }
                     .padding(10)
-                    .frame(height: 145)
+                    .frame(height: throughputPeakSummary == nil ? 145 : 156)
                 }
 
                 V2Card {
                     NetworkProcessTrafficCard(
-                        usages: displayedProcessTraffic,
-                        availability: displayedAttributionAvailability
+                        usages: sortedProcessTraffic,
+                        availability: displayedAttributionAvailability,
+                        sortMode: viewModel.processSortMode,
+                        onSelectSortMode: { viewModel.selectProcessSortMode($0) },
+                        onSelectUsage: { selectedProcess = $0 }
                     )
                 }
 
                 V2Card {
-                    SelectedRangeTrafficCard(totals: displayedTransferTotals)
+                    SelectedRangeTrafficCard(
+                        totals: displayedTransferTotals,
+                        primarySymbolName: primary?.kind.symbolName ?? "network"
+                    )
                 }
 
                 V2Card {
@@ -105,6 +161,21 @@ struct NetworkPanelView: View {
                                     .foregroundStyle(primary == nil ? Theme.warning : Theme.health)
                             }
                             Spacer()
+                            if !activeVPNInterfaces.isEmpty {
+                                Label("VPN", systemImage: "lock.shield")
+                                    .font(Theme.Font.micro.weight(.semibold))
+                                    .foregroundStyle(Theme.networkOutput)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Theme.networkOutput.opacity(0.12))
+                                    .clipShape(Capsule(style: .continuous))
+                                    .overlay {
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(Theme.networkOutput.opacity(0.24), lineWidth: 0.5)
+                                    }
+                                    .help(vpnBadgeHelpText)
+                                    .accessibilityLabel(vpnBadgeAccessibilityLabel)
+                            }
                         }
                         .padding(.horizontal, 11)
                         .frame(height: 34)
@@ -135,6 +206,14 @@ struct NetworkPanelView: View {
                                 value: primary?.ipv4,
                                 minHeight: 27
                             )
+                            if let ipv6 = primary?.ipv6 {
+                                Divider().overlay(Theme.divider)
+                                CopyableValueRow(
+                                    label: "IPv6",
+                                    value: ipv6,
+                                    minHeight: 27
+                                )
+                            }
                             Divider().overlay(Theme.divider)
                             CopyableValueRow(
                                 label: "MAC",
@@ -190,6 +269,41 @@ struct NetworkPanelView: View {
             .padding(.vertical, 4)
         }
         .scrollIndicators(.hidden)
+        .sheet(item: $selectedProcess) { usage in
+            let liveUsage = resolvedSheetUsage(for: usage)
+            NetworkProcessDetailSheet(
+                usage: liveUsage,
+                sessionStartedAt: viewModel.processAttributionSessionStartedAt,
+                remediationContextProvider: remediationContextProvider
+            )
+        }
+    }
+
+    /// 为打开中的详情弹窗解析最新会话读数：避免进程转为空闲或退出时倒退回点击瞬间的旧速率。
+    private func resolvedSheetUsage(
+        for selected: NetworkProcessProvider.Usage
+    ) -> NetworkProcessProvider.Usage {
+#if DEBUG
+        if let fixtureUsages = NetworkInsightsVisualQAFixture.networkUsages,
+           let matched = fixtureUsages.first(where: {
+               $0.pid == selected.pid && $0.rawProcessName == selected.rawProcessName
+           }) {
+            return matched
+        }
+#endif
+        if let live = viewModel.liveSessionUsage(for: selected) {
+            return live
+        }
+        // 进程已不在本会话追踪表中（已退出或归因重置）时，将实时速率归零而非回退展示过期的瞬时速率。
+        return NetworkProcessProvider.Usage(
+            pid: selected.pid,
+            name: selected.name,
+            rawProcessName: selected.rawProcessName,
+            downloadBytesPerSecond: 0,
+            uploadBytesPerSecond: 0,
+            sessionDownloadBytes: selected.sessionDownloadBytes,
+            sessionUploadBytes: selected.sessionUploadBytes
+        )
     }
 
     private var publicIPDetail: String? {
@@ -207,15 +321,6 @@ struct NetworkPanelView: View {
             format: NSLocalizedString("Refresh now · %@", comment: ""),
             NSLocalizedString(settings.publicIPRefreshInterval.scheduleLabelKey, comment: "")
         )
-    }
-
-    private var displayedProcessTraffic: [NetworkProcessProvider.Usage] {
-#if DEBUG
-        if let usages = NetworkInsightsVisualQAFixture.networkUsages {
-            return usages
-        }
-#endif
-        return viewModel.processTraffic
     }
 
     private var displayedAttributionAvailability: NetworkProcessAttributionAvailability {
@@ -247,6 +352,9 @@ struct NetworkPanelView: View {
 private struct NetworkProcessTrafficCard: View {
     let usages: [NetworkProcessProvider.Usage]
     let availability: NetworkProcessAttributionAvailability
+    let sortMode: NetworkProcessSortMode
+    let onSelectSortMode: (NetworkProcessSortMode) -> Void
+    let onSelectUsage: (NetworkProcessProvider.Usage) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -261,32 +369,45 @@ private struct NetworkProcessTrafficCard: View {
                         rowCount: usages.count,
                         visibleRowCount: 3
                     )
-                    Label("External traffic", systemImage: "arrow.up.right")
-                        .font(Theme.Font.micro.weight(.medium))
-                        .foregroundStyle(Theme.mutedInk)
-                        .help(
-                            NSLocalizedString(
-                                "Includes external interfaces and may differ from primary-interface totals",
-                                comment: ""
-                            )
-                        )
+                    LynxSegmentedPill(
+                        options: NetworkProcessSortMode.allCases,
+                        selection: sortMode,
+                        title: { $0.rawValue },
+                        minItemWidth: 32,
+                        itemHeight: 20,
+                        onSelect: onSelectSortMode
+                    )
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 27)
+            .frame(height: 28)
 
             HStack(spacing: 6) {
                 Text("Process")
-                Spacer()
+                Label("External traffic", systemImage: "arrow.up.right")
+                    .font(Theme.Font.micro)
+                    .foregroundStyle(Theme.mutedInk)
+                    .lineLimit(1)
+                    .help(
+                        NSLocalizedString(
+                            "Includes external interfaces and may differ from primary-interface totals",
+                            comment: ""
+                        )
+                    )
+                Spacer(minLength: 4)
                 Text("Download")
+                    .foregroundStyle(sortMode == .download ? Theme.networkInput : Theme.mutedInk)
+                    .fontWeight(sortMode == .download ? .semibold : .regular)
                     .frame(width: 65, alignment: .trailing)
                 Text("Upload")
+                    .foregroundStyle(sortMode == .upload ? Theme.networkOutput : Theme.mutedInk)
+                    .fontWeight(sortMode == .upload ? .semibold : .regular)
                     .frame(width: 65, alignment: .trailing)
             }
             .font(Theme.Font.micro)
             .foregroundStyle(Theme.mutedInk)
             .padding(.horizontal, 10)
-            .frame(height: 17)
+            .frame(height: 18)
 
             Divider().overlay(Theme.divider)
 
@@ -297,7 +418,10 @@ private struct NetworkProcessTrafficCard: View {
                     rowHeight: 25
                 ) {
                     ForEach(usages) { usage in
-                        NetworkProcessTrafficRow(usage: usage)
+                        NetworkProcessTrafficRow(
+                            usage: usage,
+                            onSelect: { onSelectUsage(usage) }
+                        )
                         Divider().overlay(Theme.divider)
                     }
                 }
@@ -311,7 +435,7 @@ private struct NetworkProcessTrafficCard: View {
                     .accessibilityLabel(emptyStateText)
             }
         }
-        .frame(height: 119, alignment: .top)
+        .frame(height: 121, alignment: .top)
     }
 
     private var emptyStateText: LocalizedStringKey {
@@ -328,6 +452,7 @@ private struct NetworkProcessTrafficCard: View {
 
 private struct SelectedRangeTrafficCard: View {
     let totals: NetworkRangeTransferTotals
+    let primarySymbolName: String
 
     var body: some View {
         V2InsetCardContent {
@@ -345,7 +470,7 @@ private struct SelectedRangeTrafficCard: View {
                         .foregroundStyle(coverageColor)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    Label("Primary interface", systemImage: "wifi")
+                    Label("Primary interface", systemImage: primarySymbolName)
                         .font(Theme.Font.micro.weight(.medium))
                         .foregroundStyle(Theme.mutedInk)
                         .help(
@@ -423,13 +548,12 @@ private struct SelectedRangeTrafficCard: View {
 
 private struct NetworkProcessTrafficRow: View {
     let usage: NetworkProcessProvider.Usage
+    let onSelect: () -> Void
     @FocusState private var isFocused: Bool
     @State private var isHovered = false
 
     var body: some View {
-        Button {
-            ActivityMonitor.open()
-        } label: {
+        Button(action: onSelect) {
             HStack(spacing: 7) {
                 ApplicationProcessIconView(pid: usage.pid, size: 16)
                 Text(usage.name)
@@ -461,7 +585,7 @@ private struct NetworkProcessTrafficRow: View {
         .buttonStyle(.plain)
         .focused($isFocused)
         .onHover { isHovered = $0 }
-        .help(NSLocalizedString("Open Activity Monitor", comment: ""))
+        .help(NSLocalizedString("Opens process network details", comment: ""))
         .accessibilityLabel(
             String(
                 format: NSLocalizedString("%@, download %@, upload %@", comment: ""),
@@ -470,7 +594,7 @@ private struct NetworkProcessTrafficRow: View {
                 Formatters.rate(usage.uploadBytesPerSecond)
             )
         )
-        .accessibilityHint(NSLocalizedString("Opens Activity Monitor", comment: ""))
+        .accessibilityHint(NSLocalizedString("Opens process network details", comment: ""))
     }
 }
 

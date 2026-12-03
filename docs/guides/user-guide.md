@@ -38,15 +38,15 @@ Choose one of three **Display mode** (`显示模式`) options:
 
 ## 2. System Monitoring Tabs
 
-- **Overview (`概览`)**: Shows system health (`Healthy` / `Attention` / `Critical` / `Collecting`), resource summary rows, a 60-second primary trend (`CPU`, `Memory`, or `Network`), the top actionable `Attention` item, top 3 processes, and a compact **AI Quota** row when one or more AI quota providers are enabled.
+- **Overview (`概览`)**: Shows system health (`Healthy` / `Attention` / `Critical` / `Collecting`), resource summary rows (including live compact Network throughput like `↓1.2M ↑84K` / `Idle` / `Unavailable` with full rates on hover), a 60-second primary trend (`CPU`, `Memory`, or `Network`), the top actionable `Attention` item, top 3 processes, and a compact **AI Quota** row with window tags (`5h` / `7d` / `CR` / `M`) and explicit stale/error indicators across 1–3 providers.
 - **CPU**: Linked `1m / 1h / 5h / 1d` range selector driving both the total CPU trend and the **Recent** (`近期大头`) top apps list (window average %, cumulative CPU time, honest coverage status, and click-to-inspect `CPUAppAttributionSheet`), paired with a **Live** (`实时`) toggle (`Apps` / `PIDs`), Apple Silicon `P-Cores` / `E-Cores` clustered core gauges (falling back to a unified grid when per-core mapping cannot be verified), compact load/uptime context, and an elevated thermal badge.
-- **Memory (`内存`)**: Event-driven macOS memory pressure (`Normal` / `Warning` / `Critical`), active/wired/compressed breakdown, swap usage, and top memory processes.
+- **Memory (`内存`)**: Event-driven macOS memory pressure (`Normal` / `Warning` / `Critical`) defaulting to the `1h` window, an always-visible 5-segment composition bar (`App / Wired / Compressed / Cached / Free`), a `Usage / Swap` (`用量 / Swap`) dual-mode trend chart backed by `.memorySwapUsed` history, `Swap used / total` and `Compressed (% of RAM)` context cards, and a pure memory-focused `Apps / PIDs` ranking (no CPU sort toggle) opening `MemoryAppDetailSheet` with app-level RAM share, active subprocesses, and guided remediation.
 - **Disk (`磁盘`)**: Root volume (`/`) usage, capacity trend (`1h` / `1d` / `1w` ranges sampled every `10 min`, `1 hour`, or `1 day`), mounted volumes under `Advanced volumes`, and **Review Files…** (`检查文件…`).
-- **Network (`网络`)**: Default-route primary physical interface with real interface-type detection (`Wi-Fi`, `Ethernet`, `USB`, `Bridge`, `VPN`), live download/upload charts, on-demand per-process attribution (`nettop`), primary private IP, MAC address, and opt-in Public IP.
+- **Network (`网络`)**: Default-route primary physical interface with real interface-type detection (`Wi-Fi`, `Ethernet`, `USB`, `Bridge`, `VPN`), live download/upload charts with in-window peak rates (`Peak ↓ … · ↑ …`), `All / Down / Up` sortable on-demand per-process attribution (`nettop`) with session cumulative totals and in-app `NetworkProcessDetailSheet` (executable path + `Inspect & Manage…`), active `VPN` tunnel badge, copyable `Private IP`, `IPv6` (when assigned), `MAC`, and opt-in `Public IP`.
 - **GPU**: Metal device details and GPU utilization trends.
 - **Battery (`电池`)**: Internal battery status, zero-polling power-source notifications updating the bottom tab's live charging bolt even when background battery polling is off, and `Accessory batteries` (`外设电量`).
 
-To hide unused tabs from the bottom bar without stopping Overview health checks or menu bar slots, toggle them under **Settings → Visible destinations** (`设置` → `可见目的地`).
+To hide unused tabs from the bottom bar without stopping Overview health checks or menu bar slots, toggle them under **Settings → Visible destinations** (`设置` → `可见目的地`). Navigating into a hidden tab from Overview automatically displays a compact `< Overview` (`已在底栏隐藏`) return bar at the top.
 
 ---
 
