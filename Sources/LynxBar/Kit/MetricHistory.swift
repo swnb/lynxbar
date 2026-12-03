@@ -1250,6 +1250,120 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         }
         return (total, duration)
     }
+
+    /// 统计当前归档中所有有界聚合桶数量及真实样本起止时间跨度，供 Settings 存储治理展示。
+    func stats(fileURL: URL?, fileSizeBytes: UInt64?) -> MetricHistoryStorageStats {
+        var seriesCount = 0
+        var oldest: Date?
+        var newest: Date?
+
+        func recordTimestamp(_ date: Date) {
+            if let currentOldest = oldest {
+                if date < currentOldest { oldest = date }
+            } else {
+                oldest = date
+            }
+            if let currentNewest = newest {
+                if date > currentNewest { newest = date }
+            } else {
+                newest = date
+            }
+        }
+
+        for archive in series.values {
+            for buckets in archive.tiers.values {
+                seriesCount += buckets.count
+                if let first = buckets.first { recordTimestamp(first.timestamp) }
+                if let last = buckets.last { recordTimestamp(last.timestamp) }
+            }
+        }
+
+        let transferCount = networkTransferBuckets.count + diskTransferBuckets.count
+        if let first = networkTransferBuckets.first { recordTimestamp(first.timestamp) }
+        if let last = networkTransferBuckets.last { recordTimestamp(last.timestamp) }
+        if let first = diskTransferBuckets.first { recordTimestamp(first.timestamp) }
+        if let last = diskTransferBuckets.last { recordTimestamp(last.timestamp) }
+
+        let attributionCount = cpuAttribution1mBuckets.count + cpuAttribution5mBuckets.count
+        if let first = cpuAttribution1mBuckets.first { recordTimestamp(first.timestamp) }
+        if let last = cpuAttribution1mBuckets.last { recordTimestamp(last.timestamp) }
+        if let first = cpuAttribution5mBuckets.first { recordTimestamp(first.timestamp) }
+        if let last = cpuAttribution5mBuckets.last { recordTimestamp(last.timestamp) }
+
+        return MetricHistoryStorageStats(
+            fileURL: fileURL,
+            fileSizeBytes: fileSizeBytes,
+            seriesBucketCount: seriesCount,
+            transferBucketCount: transferCount,
+            cpuAttributionBucketCount: attributionCount,
+            oldestSampleAt: oldest,
+            newestSampleAt: newest
+        )
+    }
+
+    /// 返回脱敏后的归档副本用于 JSON 导出：清除本机 `.app` 路径并将 `exec:` 可执行路径收缩为仅含二进制文件名，防止泄露本机目录与用户名。
+    func sanitizedForExport() -> MetricHistoryArchive {
+        var copy = self
+        copy.cpuAttribution1mBuckets = Self.sanitizeCPUAttributionBuckets(cpuAttribution1mBuckets)
+        copy.cpuAttribution5mBuckets = Self.sanitizeCPUAttributionBuckets(cpuAttribution5mBuckets)
+        return copy
+    }
+
+    /// 脱敏单组 CPU 归因持久化桶内的本机路径元数据。
+    private static func sanitizeCPUAttributionBuckets(
+        _ buckets: [CPUAttributionBucket]
+    ) -> [CPUAttributionBucket] {
+        buckets.map { bucket in
+            var sanitizedBucket = bucket
+            sanitizedBucket.entries = bucket.entries.map { entry in
+                var sanitizedKey = entry.key
+                if sanitizedKey.rawKey.hasPrefix("exec:") {
+                    let rawPath = String(sanitizedKey.rawKey.dropFirst("exec:".count))
+                    let basename = URL(fileURLWithPath: rawPath).lastPathComponent
+                    sanitizedKey = AppAttributionKey(
+                        rawKey: "exec:\(basename.isEmpty ? "unknown" : basename)",
+                        kind: sanitizedKey.kind
+                    )
+                }
+                return CPUAttributionBucketEntry(
+                    key: sanitizedKey,
+                    displayName: entry.displayName,
+                    bundlePath: nil,
+                    cpuTimeNs: entry.cpuTimeNs,
+                    peakRatio: entry.peakRatio,
+                    maxProcessCount: entry.maxProcessCount
+                )
+            }
+            return sanitizedBucket
+        }
+    }
+}
+
+/// 本地历史归档的实时存储统计摘要，供 Settings「History」治理卡展示，不暴露给外部导出载荷。
+struct MetricHistoryStorageStats: Equatable, Sendable {
+    let fileURL: URL?
+    let fileSizeBytes: UInt64?
+    let seriesBucketCount: Int
+    let transferBucketCount: Int
+    let cpuAttributionBucketCount: Int
+    let oldestSampleAt: Date?
+    let newestSampleAt: Date?
+
+    /// 全部持久化有界时间桶总数（序列聚合桶 + 读写流量桶 + 应用级 CPU 归因桶）。
+    var totalBucketCount: Int {
+        seriesBucketCount + transferBucketCount + cpuAttributionBucketCount
+    }
+}
+
+/// 面向用户手动导出的纯净 JSON 诊断快照（不含本机路径、凭据、账号邮箱或公网 IP）。
+struct MetricHistoryExportPayload: Codable, Sendable {
+    let schemaVersion: Int
+    let exportedAt: Date
+    let appVersion: String
+    let seriesBucketCount: Int
+    let transferBucketCount: Int
+    let cpuAttributionBucketCount: Int
+    let archive: MetricHistoryArchive
 }
 
 actor MetricHistoryStore {
@@ -1457,6 +1571,66 @@ actor MetricHistoryStore {
         pendingSave?.cancel()
         pendingSave = nil
         try persistIfNeeded()
+    }
+
+    /// 返回历史归档磁盘路径（仅读，不触碰隔离测试宿主的真实用户目录）。
+    nonisolated var archiveFileURL: URL? { fileURL }
+
+    /// 读取当前本地历史归档的磁盘字节体积与有界桶计数摘要（直接向文件系统查询，规避 `URL` 资源缓存陈旧值）。
+    func storageStats() -> MetricHistoryStorageStats {
+        let fileSizeBytes: UInt64?
+        if let fileURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+           let size = (attrs[.size] as? NSNumber)?.uint64Value {
+            fileSizeBytes = size
+        } else {
+            fileSizeBytes = nil
+        }
+        return archive.stats(fileURL: fileURL, fileSizeBytes: fileSizeBytes)
+    }
+
+    /// 清空全部内存与磁盘持久化历史归档（先删除磁盘文件再清空内存以保证失败时状态一致，删除不存在的文件不报错）。
+    func clearAll() throws {
+        pendingSave?.cancel()
+        pendingSave = nil
+        if let fileURL {
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+            } catch where Self.isMissingFileError(error) {
+                // File already absent on disk.
+            } catch {
+                if isDirty {
+                    scheduleSaveIfNeeded()
+                }
+                throw error
+            }
+        }
+        archive = MetricHistoryArchive()
+        isDirty = false
+        hasTransientReadFailure = false
+        isLoaded = true
+    }
+
+    /// 导出结构化、不含凭据或本机路径的纯净 JSON 历史快照字节流，供用户手动保存分析或排障。
+    func exportJSONData(
+        exportedAt: Date = Date(),
+        appVersion: String = AppInfo.versionString
+    ) throws -> Data {
+        let sanitizedArchive = archive.sanitizedForExport()
+        let summary = sanitizedArchive.stats(fileURL: nil, fileSizeBytes: nil)
+        let payload = MetricHistoryExportPayload(
+            schemaVersion: 2,
+            exportedAt: exportedAt,
+            appVersion: appVersion,
+            seriesBucketCount: summary.seriesBucketCount,
+            transferBucketCount: summary.transferBucketCount,
+            cpuAttributionBucketCount: summary.cpuAttributionBucketCount,
+            archive: sanitizedArchive
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(payload)
     }
 
     private func scheduleSaveIfNeeded() {

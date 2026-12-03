@@ -584,6 +584,41 @@ final class Settings: ObservableObject {
         aiPinnedWindowIDs = next
     }
 
+    /// 将全部偏好设置一键恢复为出厂默认值（不删除本地历史归档）；测试宿主默认跳过 `SMAppService` 同步。
+    func resetToDefaults(syncLaunchAtLogin: Bool = !AppDelegate.isRunningUnderXCTest) {
+        menuBarDisplayMode = .compact
+        menuBarSlots = MenuBarStatusSlot.recommended
+        updateInterval = 2.0
+        cpuEnabled = true
+        memoryEnabled = true
+        diskEnabled = true
+        networkEnabled = true
+        gpuEnabled = true
+        batteryEnabled = true
+        aiUsageSectionVisible = true
+        diskCapacityCadence = .tenMinutes
+        standardBLEBatteryEnabled = false
+        pairedAppleDeviceBatteryEnabled = false
+        showPublicIP = false
+        aiQuotaDisplayStyle = .remaining
+        aiPinnedWindowIDs = [:]
+        claudeUsageEnabled = false
+        codexUsageEnabled = false
+        antigravityUsageEnabled = false
+        aiUsageEnabled = false
+        aiUsageRefreshInterval = ScheduledRefreshModule.aiUsage.defaultInterval
+        publicIPRefreshInterval = .tenMinutes
+        batteryBackgroundRefreshInterval = ScheduledRefreshModule.battery.defaultInterval
+        gpuBackgroundRefreshInterval = ScheduledRefreshModule.gpu.defaultInterval
+        cpuAttributionInterval = ScheduledRefreshModule.cpuAttribution.defaultInterval
+        processTopN = 10
+        appearanceMode = .system
+        launchAtLogin = false
+        if syncLaunchAtLogin {
+            LaunchAtLogin.set(false)
+        }
+    }
+
     /// 校验持久化字典中的固定窗口 ID 映射，过滤未知 provider key 与空白窗口 ID。
     private static func validatedPinnedAIWindowIDs(
         _ raw: [String: Any]?

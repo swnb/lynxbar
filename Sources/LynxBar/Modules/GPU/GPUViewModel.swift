@@ -72,9 +72,18 @@ final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeR
         setSamplingMode(.live)
     }
 
-    /// Stops GPU sampling without clearing retained snapshot or history samples.
+    /// 停止 GPU 采样循环，保留已采集快照与历史样本。
     func stopSampling() {
         setSamplingMode(.stopped)
+    }
+
+    /// 响应用户在 Settings 中清空本地历史，立即重置 1m 内存滑窗与当前趋势展示状态。
+    func clearHistoryState() {
+        recentSamples = RecentSampleWindow()
+        rangeSelectionGeneration &+= 1
+        latestQuerySequence &+= 1
+        lastCommittedQuerySequence = latestQuerySequence
+        historyResult = .empty(selectedRange)
     }
 
     /// 切换 GPU 采样档位：前台可见时跑 `liveInterval`，仅后台定时租约存活时降档至用户配置的分钟级周期。

@@ -1,10 +1,126 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Preferences panel configuring menu bar presentation, sampling intervals, visible tabs, privacy, and appearance.
+/// 复用正式 `MenuBarStatusFormatter` 生成确定性的菜单栏实时预览，不触发额外后台采样或网络请求。
+enum SettingsMenuBarPreview {
+    /// 按当前菜单栏显示模式、槽位顺序及 AI 隐私/口径偏好构造拟真预览呈现。
+    static func presentation(
+        mode: MenuBarDisplayMode,
+        slots: [MenuBarStatusSlot],
+        aiQuotaDisplayStyle: AIQuotaDisplayStyle,
+        anyAIUsageEnabled: Bool,
+        locale: Locale = .current
+    ) -> MenuBarStatusPresentation {
+        let anchor = Date(timeIntervalSince1970: 1_760_900_000)
+        var readings: [MenuBarStatusSlot: MenuBarMetricReading] = [
+            .cpu: .numeric(0.24, observedAt: anchor, staleAfter: 60),
+            .memory: .numeric(0.62, observedAt: anchor, staleAfter: 60),
+            .disk: .numeric(0.68, observedAt: anchor, staleAfter: 3_600),
+            .network: .numeric(1_200_000, secondary: 84_000, observedAt: anchor, staleAfter: 60),
+            .gpu: .numeric(0.18, observedAt: anchor, staleAfter: 60),
+            .thermal: .observedState("nominal", observationActive: true),
+            .internalBattery: .battery(0.84, chargeState: .discharging, observedAt: anchor, staleAfter: 60),
+            .accessoryBattery: .battery(0.90, chargeState: .discharging, observedAt: anchor, staleAfter: 60),
+        ]
+        if anyAIUsageEnabled {
+            readings[.aiUsage] = .aiQuota(
+                usedRatio: 0.22,
+                resetsAt: anchor.addingTimeInterval(3 * 3_600),
+                displayStyle: aiQuotaDisplayStyle,
+                observedAt: anchor,
+                staleAfter: 900,
+                providerID: .claude
+            )
+        } else {
+            readings[.aiUsage] = .unavailable
+        }
+
+        let snapshot = MenuBarStatusSnapshot(health: .healthy, readings: readings)
+        return MenuBarStatusFormatter.format(
+            mode: mode,
+            slots: slots,
+            snapshot: snapshot,
+            locale: locale,
+            now: anchor,
+            aiQuotaDisplayStyle: aiQuotaDisplayStyle
+        )
+    }
+}
+
+/// 历史导出文件名与统计文案纯格式化辅助，便于离线单测。
+enum SettingsHistoryPresentation {
+    /// 生成带日期戳的默认 JSON 导出文件名（如 `lynxbar-history-20261203.json`）。
+    static func defaultExportFilename(
+        at date: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let year = comps.year ?? 2026
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        return String(format: "lynxbar-history-%04d%02d%02d.json", year, month, day)
+    }
+
+    /// 格式化本地历史归档的磁盘体积与桶计数摘要。
+    static func storageSummary(for stats: MetricHistoryStorageStats?) -> String {
+        guard let stats else {
+            return NSLocalizedString("Checking local history…", comment: "")
+        }
+        let buckets = stats.totalBucketCount
+        if let fileSize = stats.fileSizeBytes {
+            let bucketLabel = buckets == 1
+                ? NSLocalizedString("1 bucket", comment: "")
+                : String(format: NSLocalizedString("%lld buckets", comment: ""), Int64(buckets))
+            return String(
+                format: NSLocalizedString("history-v3.plist · %@ · %@", comment: ""),
+                Formatters.bytes(fileSize),
+                bucketLabel
+            )
+        }
+        if buckets > 0 {
+            let bucketLabel = buckets == 1
+                ? NSLocalizedString("1 bucket", comment: "")
+                : String(format: NSLocalizedString("%lld buckets", comment: ""), Int64(buckets))
+            return String(
+                format: NSLocalizedString("In memory · %@", comment: ""),
+                bucketLabel
+            )
+        }
+        return NSLocalizedString("No saved history yet", comment: "")
+    }
+}
+
+/// Preferences panel configuring menu bar presentation, sampling intervals, visible tabs, history governance, privacy, and appearance.
 struct SettingsView: View {
-    @ObservedObject private var settings = Settings.shared
-    var onOpenAbout: () -> Void = {}
-    var onQuit: () -> Void = {}
+    @ObservedObject private var settings: Settings
+    private let historyStore: MetricHistoryStore
+    private let onOpenAbout: () -> Void
+    private let onQuit: () -> Void
+    private let onHistoryCleared: () -> Void
+
+    @State private var historyStats: MetricHistoryStorageStats?
+    @State private var isExportingHistory = false
+    @State private var isClearingHistory = false
+    @State private var historyFeedback: (message: String, isError: Bool)?
+    @State private var showClearHistoryConfirmation = false
+    @State private var showResetDefaultsConfirmation = false
+    @State private var resetFeedbackVisible = false
+
+    /// 构造设置视图，支持测试注入隔离的 `Settings` 与 `MetricHistoryStore`。
+    init(
+        settings: Settings = .shared,
+        historyStore: MetricHistoryStore = .shared,
+        onOpenAbout: @escaping () -> Void = {},
+        onQuit: @escaping () -> Void = {},
+        onHistoryCleared: @escaping () -> Void = {}
+    ) {
+        self.settings = settings
+        self.historyStore = historyStore
+        self.onOpenAbout = onOpenAbout
+        self.onQuit = onQuit
+        self.onHistoryCleared = onHistoryCleared
+    }
 
     var body: some View {
         ScrollView {
@@ -14,6 +130,10 @@ struct SettingsView: View {
                     .frame(minHeight: 22)
 
                 SettingsGroup(title: "Menu bar") {
+                    menuBarLivePreviewStrip
+
+                    Divider().overlay(Theme.divider)
+
                     SettingsValueRow(
                         systemName: "menubar.rectangle",
                         color: Theme.selection,
@@ -83,9 +203,10 @@ struct SettingsView: View {
                                 Label("Add metric slot", systemImage: "plus.circle")
                                     .font(Theme.Font.caption.weight(.medium))
                                     .foregroundStyle(Theme.selection)
+                                    .padding(.vertical, 4)
+                                    .v2InteractiveSurface()
                             }
                             .buttonStyle(.plain)
-                            .padding(.vertical, 4)
                         }
                         if settings.menuBarSlots
                             .prefix(settings.menuBarDisplayMode.maximumSlotCount)
@@ -319,6 +440,71 @@ struct SettingsView: View {
                             .font(Theme.Font.caption.weight(.medium))
                             .foregroundStyle(Theme.secondaryInk)
                     }
+
+                    Divider().overlay(Theme.divider)
+
+                    HStack(spacing: 6) {
+                        Text(SettingsHistoryPresentation.storageSummary(for: historyStats))
+                            .font(Theme.Font.microMono)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        if let fileURL = historyStats?.fileURL,
+                           historyStats?.fileSizeBytes != nil {
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+                            } label: {
+                                Image(systemName: "folder")
+                                    .font(Theme.Font.micro.weight(.semibold))
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .frame(width: 22, height: 22)
+                                    .v2InteractiveSurface()
+                            }
+                            .buttonStyle(.plain)
+                            .help(NSLocalizedString("Reveal in Finder", comment: ""))
+                            .accessibilityLabel("Reveal history archive in Finder")
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
+                        LynxActionPillButton(
+                            title: isExportingHistory ? "Exporting…" : "Export JSON…",
+                            tint: Theme.selection,
+                            action: exportHistoryJSON
+                        )
+                        .disabled(isExportingHistory || isClearingHistory)
+
+                        LynxActionPillButton(
+                            title: isClearingHistory ? "Clearing…" : "Clear History…",
+                            tint: Theme.critical,
+                            action: { showClearHistoryConfirmation = true }
+                        )
+                        .disabled(
+                            isClearingHistory
+                                || isExportingHistory
+                                || ((historyStats?.totalBucketCount ?? 0) == 0 && historyStats?.fileSizeBytes == nil)
+                        )
+                    }
+                    .padding(.vertical, 2)
+
+                    if let feedback = historyFeedback {
+                        HStack(spacing: 5) {
+                            Image(systemName: feedback.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .font(Theme.Font.micro)
+                                .foregroundStyle(feedback.isError ? Theme.warning : Theme.health)
+                                .accessibilityHidden(true)
+                            Text(feedback.message)
+                                .font(Theme.Font.micro)
+                                .foregroundStyle(feedback.isError ? Theme.warning : Theme.secondaryInk)
+                                .lineLimit(2)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.top, 2)
+                    }
                 }
 
                 SettingsGroup(title: "Accessory battery") {
@@ -486,6 +672,23 @@ struct SettingsView: View {
                         )
                     }
                     .toggleStyle(SwitchToggleStyle(tint: Theme.selection))
+
+                    Divider().overlay(Theme.divider)
+
+                    SettingsValueRow(
+                        systemName: "arrow.counterclockwise",
+                        color: Theme.secondaryInk,
+                        title: "Preferences",
+                        detail: resetFeedbackVisible
+                            ? "Preferences restored to defaults"
+                            : "Restore default intervals, slots, and toggles"
+                    ) {
+                        LynxActionPillButton(
+                            title: "Reset Defaults…",
+                            tint: Theme.secondaryInk,
+                            action: { showResetDefaultsConfirmation = true }
+                        )
+                    }
                 }
 
                 SettingsGroup(title: "Application") {
@@ -518,6 +721,123 @@ struct SettingsView: View {
             .padding(.vertical, 4)
         }
         .scrollIndicators(.hidden)
+        .task {
+            await reloadHistoryStats()
+        }
+        .alert(
+            "Clear local history?",
+            isPresented: $showClearHistoryConfirmation
+        ) {
+            Button("Clear History", role: .destructive) {
+                clearLocalHistory()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes up to 1 week of saved trend and CPU app history from this Mac. Your preferences will not be changed.")
+        }
+        .alert(
+            "Reset preferences to defaults?",
+            isPresented: $showResetDefaultsConfirmation
+        ) {
+            Button("Reset Defaults", role: .destructive) {
+                settings.resetToDefaults()
+                resetFeedbackVisible = true
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Restores menu bar slots, sampling intervals, privacy switches, and appearance to defaults. Saved local history is kept.")
+        }
+    }
+
+    /// 模拟 macOS 菜单栏外观的实时预览条，直接复用 `MenuBarStatusFormatter` 展示当前模式与槽位效果。
+    private var menuBarLivePreviewStrip: some View {
+        let preview = SettingsMenuBarPreview.presentation(
+            mode: settings.menuBarDisplayMode,
+            slots: settings.menuBarSlots,
+            aiQuotaDisplayStyle: settings.aiQuotaDisplayStyle,
+            anyAIUsageEnabled: settings.anyAIUsageEnabled
+        )
+        return HStack(spacing: 8) {
+            Text("Preview")
+                .font(Theme.Font.micro.weight(.semibold))
+                .foregroundStyle(Theme.mutedInk)
+            Spacer(minLength: 4)
+            Text(preview.title)
+                .font(Theme.Font.microMono.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Theme.dockSurface)
+                .clipShape(Capsule(style: .continuous))
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(Theme.cardHairline, lineWidth: 0.5)
+                }
+        }
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(NSLocalizedString("Menu bar preview", comment: ""))
+        .accessibilityValue(preview.accessibilityLabel)
+    }
+
+    /// 异步读取本地历史存储的磁盘大小与桶计数。
+    private func reloadHistoryStats() async {
+        historyStats = await historyStore.storageStats()
+    }
+
+    /// 清空全部内存与磁盘历史归档，并通知宿主刷新各监控页曲线状态。
+    private func clearLocalHistory() {
+        guard !isClearingHistory else { return }
+        isClearingHistory = true
+        historyFeedback = nil
+        Task { @MainActor in
+            do {
+                try await historyStore.clearAll()
+                onHistoryCleared()
+                await reloadHistoryStats()
+                historyFeedback = (NSLocalizedString("Local history cleared", comment: ""), false)
+            } catch {
+                historyFeedback = (error.localizedDescription, true)
+            }
+            isClearingHistory = false
+        }
+    }
+
+    /// 导出纯净 JSON 历史快照：唤起原生 `NSSavePanel` 并在确认路径后原子写盘。
+    private func exportHistoryJSON() {
+        guard !isExportingHistory else { return }
+        isExportingHistory = true
+        historyFeedback = nil
+        Task { @MainActor in
+            defer { isExportingHistory = false }
+            do {
+                let data = try await historyStore.exportJSONData()
+                let panel = NSSavePanel()
+                panel.allowedContentTypes = [.json]
+                panel.canCreateDirectories = true
+                panel.nameFieldStringValue = SettingsHistoryPresentation.defaultExportFilename()
+                NSApp.activate(ignoringOtherApps: true)
+                let response = panel.runModal()
+                guard response == .OK, let destinationURL = panel.url else {
+                    return
+                }
+                try await Task.detached(priority: .userInitiated) {
+                    try data.write(to: destinationURL, options: .atomic)
+                }.value
+                historyFeedback = (
+                    String(
+                        format: NSLocalizedString("Exported %@", comment: ""),
+                        destinationURL.lastPathComponent
+                    ),
+                    false
+                )
+            } catch {
+                historyFeedback = (error.localizedDescription, true)
+            }
+        }
     }
 
     /// Returns a `Binding` for the menu bar slot picker at `index`, defaulting safely to `.cpu`.

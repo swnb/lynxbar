@@ -163,7 +163,8 @@ struct DashboardView: View {
                 case .settings:
                     SettingsView(
                         onOpenAbout: openAbout,
-                        onQuit: quitApp
+                        onQuit: quitApp,
+                        onHistoryCleared: handleHistoryCleared
                     )
                 }
             }
@@ -194,6 +195,18 @@ struct DashboardView: View {
             memoryPressure: memory.pressure,
             swapUsedBytes: memory.snapshot.swapUsed
         )
+    }
+
+    /// 用户在 Settings 清空本地历史后，立即同步刷新各监控模块的趋势展示，避免界面残留旧曲线。
+    private func handleHistoryCleared() {
+        cpu.selectRange(cpu.selectedRange)
+        memory.selectRange(memory.selectedRange)
+        disk.selectRange(disk.selectedRange)
+        disk.selectActivityRange(disk.selectedActivityRange)
+        network.selectRange(network.selectedRange)
+        gpu.clearHistoryState()
+        battery.selectRange(battery.selectedRange)
+        process.refreshRecentAttribution(for: process.recentAttributionRange)
     }
 
     /// 基于与 Overview 同源的实时信号计算系统整体健康严重度，驱动顶部 Header 真实状态徽章。
