@@ -26,6 +26,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
     private var menuBarPresenter: MenuBarStatusPresenter?
     private var panelHost: PanelHost?
     private var aboutWindowController: AboutWindowController?
+    private var reportIssueWindowController: ReportIssueWindowController?
+    /// 会话期面板导航与各 Tab 子视角状态，跨 `PanelHost` 开关存活而不污染 `UserDefaults`。
+    private let sessionState = DashboardSessionState()
 #if DEBUG
     private var visualQAWindow: NSWindow?
     // Debug 验收窗口不经过 PanelHost 的开关/切换生命周期,只在窗口存活期间
@@ -345,7 +348,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             demandCoordinator: demandCoordinator
         )
 
-        panelHost = PanelHost(statusItem: item, demandCoordinator: demandCoordinator) {
+        panelHost = PanelHost(
+            statusItem: item,
+            demandCoordinator: demandCoordinator,
+            initialSelectionProvider: { [weak self] in
+                guard let self else { return .overview }
+                let visible = DashboardSection.visibleSections(for: self.settings)
+                let target = self.sessionState.preferredOpeningSection(visibleSections: visible)
+                self.sessionState.select(target)
+                return target
+            },
+            onCommandShortcut: { [weak self] shortcut in
+                guard let self else { return false }
+                let visible = DashboardSection.visibleSections(for: self.settings)
+                switch shortcut {
+                case .toggleSettings:
+                    self.sessionState.toggleSettings(visibleSections: visible)
+                    return true
+                case .selectVisibleIndex(let index):
+                    return self.sessionState.selectVisibleSection(
+                        atOneBasedIndex: index,
+                        visibleSections: visible
+                    )
+                }
+            }
+        ) {
             [
                 weak self,
                 cpu,
@@ -372,9 +399,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 thermal: thermal,
                 accessoryPower: accessoryPower,
                 aiUsage: aiUsage,
+                sessionState: self?.sessionState,
                 onSelectionChange: onSelectionChange,
                 openDiskCleanup: diskCleanup.showWindow,
                 openAbout: { [weak self] in self?.openAbout() },
+                openReportIssue: { [weak self] in self?.openReportIssue() },
                 quitApp: { [weak self] in self?.quit() }
             )
             .environment(\.processRemediationCoordinator, processRemediationCoordinator))
@@ -398,19 +427,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        let about = NSMenuItem(title: NSLocalizedString("About LynxBar", comment: ""), action: #selector(openAbout), keyEquivalent: "")
+        let settingsItem = NSMenuItem(
+            title: NSLocalizedString("Settings…", comment: ""),
+            action: #selector(openSettingsFromMenu),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        settingsItem.isEnabled = isHistoryLoaded
+        menu.addItem(settingsItem)
+
+        let reportIssueItem = NSMenuItem(
+            title: NSLocalizedString("Report Issue…", comment: ""),
+            action: #selector(openReportIssue),
+            keyEquivalent: ""
+        )
+        reportIssueItem.target = self
+        menu.addItem(reportIssueItem)
+
+        menu.addItem(.separator())
+
+        let about = NSMenuItem(
+            title: NSLocalizedString("About LynxBar", comment: ""),
+            action: #selector(openAbout),
+            keyEquivalent: ""
+        )
         about.target = self
         menu.addItem(about)
         menu.addItem(.separator())
 
-        let quit = NSMenuItem(title: NSLocalizedString("Quit LynxBar", comment: ""), action: #selector(quit), keyEquivalent: "q")
+        let quit = NSMenuItem(
+            title: NSLocalizedString("Quit LynxBar", comment: ""),
+            action: #selector(quit),
+            keyEquivalent: "q"
+        )
         quit.target = self
         menu.addItem(quit)
 
         menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.maxX, y: button.bounds.minY), in: button)
     }
 
+    /// 从状态栏右键菜单直接打开主面板并定位至设置页签。
+    @objc private func openSettingsFromMenu() {
+        guard isHistoryLoaded else { return }
+        sessionState.select(.settings)
+        panelHost?.open(to: .settings)
+    }
+
+    /// 打开独立的「报告问题（GitHub Issue）」窗口，先收起状态栏弹出面板避免窗口层级遮挡。
+    @objc private func openReportIssue() {
+        panelHost?.close()
+        if reportIssueWindowController == nil {
+            reportIssueWindowController = ReportIssueWindowController(
+                settings: settings,
+                historyStore: .shared,
+                healthSeverityProvider: { [weak self] in
+                    self?.currentHealthSeverity() ?? .collecting
+                }
+            )
+        }
+        reportIssueWindowController?.show()
+    }
+
+    /// 计算当前系统整体健康严重度，供报告问题窗口的脱敏诊断摘要复用。
+    private func currentHealthSeverity() -> HealthSeverity {
+        let primary = disk.snapshot.primaryVolume
+        return SystemHealthEvaluator.evaluate(SystemHealthInput(
+            cpuHistory: cpu.recentHistory.points,
+            memoryPressure: memory.pressure,
+            diskFreeBytes: primary?.freeBytes,
+            diskTotalBytes: primary?.totalBytes,
+            hasPrimaryNetwork: network.snapshot.interfaces.isEmpty
+                ? nil
+                : network.snapshot.primaryInterface != nil,
+            now: Date(),
+            thermalState: thermal.snapshot.publicState
+        )).severity
+    }
+
     @objc private func openAbout() {
+        panelHost?.close()
         if aboutWindowController == nil {
             aboutWindowController = AboutWindowController()
         }

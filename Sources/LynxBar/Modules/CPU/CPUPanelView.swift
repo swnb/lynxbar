@@ -16,14 +16,38 @@ struct CPUPanelView: View {
     @ObservedObject var viewModel: CPUViewModel
     @ObservedObject var processViewModel: ProcessViewModel
     @ObservedObject private var settings = Settings.shared
-    var remediationContextProvider: @MainActor () -> ProcessRemediationContext = { .inspectionOnly }
-    var thermalSnapshot: ThermalSnapshot? = nil
-    var onOpenSettings: (() -> Void)? = nil
+    var remediationContextProvider: @MainActor () -> ProcessRemediationContext
+    var thermalSnapshot: ThermalSnapshot?
+    var onOpenSettings: (() -> Void)?
 
-    @State private var distributionMode: CPUDistributionMode = .recent
-    @State private var liveGrouping: CPULiveGrouping = .apps
+    @StateObject private var sessionState: DashboardSessionState
     @State private var selectedRecentApp: RecentAppCPUEntry?
     @State private var selectedLiveProcess: DisplayProcess?
+
+    /// 创建 CPU 详情页，支持注入长生命周期 `DashboardSessionState` 以跨关窗与切页保留「近期/实时」及「应用/PID」视角。
+    init(
+        viewModel: CPUViewModel,
+        processViewModel: ProcessViewModel,
+        remediationContextProvider: @escaping @MainActor () -> ProcessRemediationContext = { .inspectionOnly },
+        thermalSnapshot: ThermalSnapshot? = nil,
+        onOpenSettings: (() -> Void)? = nil,
+        sessionState: DashboardSessionState? = nil
+    ) {
+        self.viewModel = viewModel
+        self.processViewModel = processViewModel
+        self.remediationContextProvider = remediationContextProvider
+        self.thermalSnapshot = thermalSnapshot
+        self.onOpenSettings = onOpenSettings
+        _sessionState = StateObject(wrappedValue: sessionState ?? DashboardSessionState())
+    }
+
+    private var distributionMode: CPUDistributionMode {
+        sessionState.cpuDistributionMode
+    }
+
+    private var liveGrouping: CPULiveGrouping {
+        sessionState.cpuLiveGrouping
+    }
 
     /// 此刻瞬时按 PID 排序的实时进程列表（兼容 DEBUG QA fixture）。
     private var liveProcesses: [DisplayProcess] {
@@ -210,7 +234,7 @@ struct CPUPanelView: View {
                         title: { $0.rawValue },
                         minItemWidth: 46,
                         itemHeight: 20,
-                        onSelect: { distributionMode = $0 }
+                        onSelect: { sessionState.cpuDistributionMode = $0 }
                     )
                 }
                 .padding(.horizontal, 10)
@@ -299,7 +323,7 @@ struct CPUPanelView: View {
                     title: { $0.rawValue },
                     minItemWidth: 38,
                     itemHeight: 18,
-                    onSelect: { liveGrouping = $0 }
+                    onSelect: { sessionState.cpuLiveGrouping = $0 }
                 )
             }
             .padding(.horizontal, 10)

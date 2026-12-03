@@ -128,4 +128,56 @@ final class PanelHostTests: XCTestCase {
         host.toggle() // 再次关闭
         XCTAssertEqual(closeCount, 2, "每次真正的关闭都应各触发一次,不该漏计或多计")
     }
+
+    func testEscapeKeyClosesPanelAndReleasesDemand() {
+        let demandCoordinator = MonitoringDemandCoordinator()
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer { NSStatusBar.system.removeStatusItem(item) }
+        let host = PanelHost(statusItem: item, demandCoordinator: demandCoordinator) { _ in
+            NSViewController()
+        }
+
+        host.toggle()
+        XCTAssertTrue(host.isVisible)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .process), 1)
+
+        host.handleEscapeKey()
+        XCTAssertFalse(host.isVisible)
+        for module in MonitoringModule.allCases {
+            XCTAssertEqual(demandCoordinator.demandCount(for: module), 0)
+        }
+    }
+
+    func testOpenToSpecificSectionAndInitialSelectionProviderAcquireExactDemand() {
+        let demandCoordinator = MonitoringDemandCoordinator()
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer { NSStatusBar.system.removeStatusItem(item) }
+        let sessionState = DashboardSessionState(initialSelection: .disk)
+        let host = PanelHost(
+            statusItem: item,
+            demandCoordinator: demandCoordinator,
+            initialSelectionProvider: { sessionState.lastContentSection }
+        ) { _ in
+            NSViewController()
+        }
+
+        // Opening normally uses initialSelectionProvider (.disk) directly without transient .overview demand
+        host.toggle()
+        XCTAssertEqual(demandCoordinator.demandCount(for: .diskActivity), 1)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .process), 0)
+
+        // Programmatic open(to: .settings) releases disk demand cleanly
+        host.open(to: .settings)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .diskActivity), 0)
+
+        host.close()
+        XCTAssertFalse(host.isVisible)
+
+        // Programmatic open(to: .settings) while closed opens directly to settings with zero hardware panel demand
+        sessionState.select(.gpu)
+        host.open(to: .settings)
+        XCTAssertTrue(host.isVisible)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .gpu), 0)
+        host.close()
+    }
 }

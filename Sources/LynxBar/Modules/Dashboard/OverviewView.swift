@@ -113,7 +113,7 @@ enum OverviewNetworkSummaryFormatter {
 }
 
 /// Selectable metric series displayed in the Overview trend chart card.
-private enum OverviewTrend: String, CaseIterable {
+enum OverviewTrend: String, CaseIterable, Hashable, Sendable {
     case cpu = "CPU"
     case memory = "Memory"
     case network = "Network"
@@ -130,11 +130,10 @@ struct OverviewView: View {
     @ObservedObject var aiUsage: AIUsageViewModel
     @ObservedObject private var settings = Settings.shared
     var thermalState: SystemThermalState = .unknown
-    @State private var trend: OverviewTrend = .cpu
-    @State private var processMetric: ProcessListView.Metric = .cpu
+    @StateObject private var sessionState: DashboardSessionState
     @State private var selectedIssueKind: HealthIssueKind?
 
-    /// Creates an `OverviewView` with explicit module view models and an optional AI quota view model.
+    /// Creates an `OverviewView` with explicit module view models and optional AI quota / session state.
     init(
         selection: Binding<DashboardSection>,
         cpu: CPUViewModel,
@@ -143,7 +142,8 @@ struct OverviewView: View {
         network: NetworkViewModel,
         process: ProcessViewModel,
         aiUsage: AIUsageViewModel? = nil,
-        thermalState: SystemThermalState = .unknown
+        thermalState: SystemThermalState = .unknown,
+        sessionState: DashboardSessionState? = nil
     ) {
         _selection = selection
         self.cpu = cpu
@@ -153,6 +153,15 @@ struct OverviewView: View {
         self.process = process
         self.aiUsage = aiUsage ?? AIUsageViewModel(settings: .shared)
         self.thermalState = thermalState
+        _sessionState = StateObject(wrappedValue: sessionState ?? DashboardSessionState())
+    }
+
+    private var trend: OverviewTrend {
+        sessionState.overviewTrend
+    }
+
+    private var processMetric: ProcessListView.Metric {
+        sessionState.overviewProcessMetric
     }
 
     /// Reflects whether opt-in AI quota monitoring is enabled and should allocate the 36pt compact row.
@@ -326,7 +335,7 @@ struct OverviewView: View {
                         if trend == .network {
                             NetworkSeriesLegend()
                         }
-                        OverviewTrendPicker(selection: $trend)
+                        OverviewTrendPicker(selection: $sessionState.overviewTrend)
                     }
                 }
                 .padding(.horizontal, 10)
@@ -481,7 +490,7 @@ struct OverviewView: View {
                             title: { $0 == .cpu ? "CPU" : "Memory" },
                             minItemWidth: 44,
                             itemHeight: aiEnabled ? 18 : 20,
-                            onSelect: { processMetric = $0 }
+                            onSelect: { sessionState.overviewProcessMetric = $0 }
                         )
                     }
                 }

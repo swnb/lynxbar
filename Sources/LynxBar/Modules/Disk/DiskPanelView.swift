@@ -10,21 +10,28 @@ enum DiskPanelMode: String, CaseIterable, Hashable {
 struct DiskPanelView: View {
     @ObservedObject var viewModel: DiskViewModel
     @ObservedObject private var settings = Settings.shared
-    @State private var panelMode: DiskPanelMode
+    @StateObject private var sessionState: DashboardSessionState
     @State private var selectedProcess: DiskProcessProvider.Usage?
     @State private var ejectingMountPoint: String?
     @State private var volumeActionError: String?
     private let openCleanup: () -> Void
 
-    /// 构造磁盘面板，默认展示 `Storage` 空间管理视角，兼容既有调用方并支持按指定视角初始化预览或测试。
+    /// 构造磁盘面板，默认展示 `Storage` 空间管理视角，支持注入 `DashboardSessionState` 以跨关窗保留 `Storage/Activity` 选择。
     init(
         viewModel: DiskViewModel,
         openCleanup: @escaping () -> Void = {},
-        initialMode: DiskPanelMode = .storage
+        initialMode: DiskPanelMode = .storage,
+        sessionState: DashboardSessionState? = nil
     ) {
         self.viewModel = viewModel
         self.openCleanup = openCleanup
-        _panelMode = State(initialValue: initialMode)
+        _sessionState = StateObject(
+            wrappedValue: sessionState ?? DashboardSessionState(diskPanelMode: initialMode)
+        )
+    }
+
+    private var panelMode: DiskPanelMode {
+        sessionState.diskPanelMode
     }
 
     private var primary: DiskVolume? { viewModel.snapshot.primaryVolume }
@@ -108,7 +115,7 @@ struct DiskPanelView: View {
                 title: \.rawValue,
                 minItemWidth: 56,
                 itemHeight: 21,
-                onSelect: { panelMode = $0 }
+                onSelect: { sessionState.diskPanelMode = $0 }
             )
             .accessibilityLabel("Disk view mode")
             CompactRefreshButton(

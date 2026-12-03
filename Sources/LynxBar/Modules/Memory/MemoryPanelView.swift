@@ -132,25 +132,34 @@ struct MemoryPanelView: View {
     @ObservedObject var viewModel: MemoryViewModel
     @ObservedObject var processViewModel: ProcessViewModel
     var remediationContextProvider: @MainActor () -> ProcessRemediationContext
-    @State private var trendMode: MemoryTrendMode = .usage
-    @State private var grouping: MemoryDistributionGrouping = .apps
+    @StateObject private var sessionState: DashboardSessionState
     @State private var selectedApp: LiveAppMemoryEntry?
     @State private var compositionExpanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let compositionSectionID = "memory-composition"
 
-    /// 创建内存详情页，保留 `compositionInitiallyExpanded` 以兼容布局回归测试。
+    /// 创建内存详情页，保留 `compositionInitiallyExpanded` 以兼容布局回归测试，并支持注入 `DashboardSessionState` 跨关窗保留趋势与分组模式。
     init(
         viewModel: MemoryViewModel,
         processViewModel: ProcessViewModel,
         compositionInitiallyExpanded: Bool = false,
-        remediationContextProvider: @escaping @MainActor () -> ProcessRemediationContext = { .inspectionOnly }
+        remediationContextProvider: @escaping @MainActor () -> ProcessRemediationContext = { .inspectionOnly },
+        sessionState: DashboardSessionState? = nil
     ) {
         self.viewModel = viewModel
         self.processViewModel = processViewModel
         self.remediationContextProvider = remediationContextProvider
         _compositionExpanded = State(initialValue: compositionInitiallyExpanded)
+        _sessionState = StateObject(wrappedValue: sessionState ?? DashboardSessionState())
+    }
+
+    private var trendMode: MemoryTrendMode {
+        sessionState.memoryTrendMode
+    }
+
+    private var grouping: MemoryDistributionGrouping {
+        sessionState.memoryGrouping
     }
 
     /// 按内存占用降序排列的实时进程列表（兼容 DEBUG QA fixture）。
@@ -356,7 +365,7 @@ struct MemoryPanelView: View {
                             title: { $0.rawValue },
                             minItemWidth: 42,
                             itemHeight: 19,
-                            onSelect: { trendMode = $0 }
+                            onSelect: { sessionState.memoryTrendMode = $0 }
                         )
                     }
                 }
@@ -440,7 +449,7 @@ struct MemoryPanelView: View {
                             title: { $0.rawValue },
                             minItemWidth: 38,
                             itemHeight: 19,
-                            onSelect: { grouping = $0 }
+                            onSelect: { sessionState.memoryGrouping = $0 }
                         )
                     }
                 }
