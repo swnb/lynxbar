@@ -421,9 +421,9 @@ struct DashboardHeader: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(badgeTint.opacity(0.11))
-            .clipShape(Capsule(style: .continuous))
+            .clipShape(Capsule(style: .circular))
             .overlay {
-                Capsule(style: .continuous)
+                Capsule(style: .circular)
                     .strokeBorder(badgeTint.opacity(0.22), lineWidth: 0.5)
             }
 

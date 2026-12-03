@@ -121,6 +121,12 @@ struct ReportIssueDiagnosticsSnapshot: Equatable, Sendable {
         "LynxBar \(appVersion) · \(osVersionAndArch)"
     }
 
+    /// 供问题报告窗口底栏展示的紧凑版本与系统摘要，避免在 540pt 宽度下出现省略号截断。
+    var compactFooterSummary: String {
+        let shortOS = osVersionAndArch.replacingOccurrences(of: "Apple Silicon", with: "arm64")
+        return "v\(appVersion) · \(shortOS)"
+    }
+
     /// 供问题报告窗口预览及附加到 GitHub Issue 正文的纯文本脱敏诊断块。
     var formattedDiagnosticBlock: String {
         let slotsText = menuBarSlots.isEmpty ? "none" : menuBarSlots.joined(separator: ", ")

@@ -814,9 +814,9 @@ struct SettingsView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(Theme.dockSurface)
-                .clipShape(Capsule(style: .continuous))
+                .clipShape(Capsule(style: .circular))
                 .overlay {
-                    Capsule(style: .continuous)
+                    Capsule(style: .circular)
                         .strokeBorder(Theme.cardHairline, lineWidth: 0.5)
                 }
         }

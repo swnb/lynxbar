@@ -168,9 +168,9 @@ struct NetworkPanelView: View {
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(Theme.networkOutput.opacity(0.12))
-                                    .clipShape(Capsule(style: .continuous))
+                                    .clipShape(Capsule(style: .circular))
                                     .overlay {
-                                        Capsule(style: .continuous)
+                                        Capsule(style: .circular)
                                             .strokeBorder(Theme.networkOutput.opacity(0.24), lineWidth: 0.5)
                                     }
                                     .help(vpnBadgeHelpText)

@@ -441,7 +441,7 @@ struct ReportIssueView: View {
                         .lineLimit(2)
                 }
             } else {
-                Text(viewModel.draft.diagnostics.oneLineAboutSummary)
+                Text(viewModel.draft.diagnostics.compactFooterSummary)
                     .font(Theme.Font.microMono)
                     .foregroundStyle(Theme.mutedInk)
                     .lineLimit(1)

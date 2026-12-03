@@ -496,9 +496,9 @@ struct BatteryPanelView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(tint.opacity(state == .charging ? 0.14 : 0.10))
-            .clipShape(Capsule(style: .continuous))
+            .clipShape(Capsule(style: .circular))
             .overlay {
-                Capsule(style: .continuous)
+                Capsule(style: .circular)
                     .strokeBorder(tint.opacity(state == .charging ? 0.28 : 0.18), lineWidth: 0.5)
             }
             .lineLimit(1)
