@@ -163,12 +163,10 @@ struct DiskPanelView: View {
                                 Text(LocalizedStringKey(storageState))
                                     .font(Theme.Font.caption.weight(.medium))
                                     .foregroundStyle(storageColor)
-                                Image(systemName: "info.circle")
-                                    .font(Theme.Font.micro.weight(.medium))
-                                    .foregroundStyle(Theme.mutedInk)
-                                    .help(thresholdTooltip)
-                                    .accessibilityLabel("Storage thresholds")
-                                    .accessibilityValue(thresholdTooltip)
+                                MetricHelpBadge(
+                                    topic: .diskStorageThresholds,
+                                    tint: storageColor
+                                )
                             }
                         }
                         Spacer()
@@ -209,11 +207,8 @@ struct DiskPanelView: View {
 
                     if let purgeable = primary.purgeableHintBytes,
                        let importantAvailable = primary.importantUsageAvailableBytes {
-                        HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Image(systemName: "info.circle")
-                                .font(Theme.Font.micro)
-                                .foregroundStyle(Theme.mutedInk)
-                                .accessibilityHidden(true)
+                        HStack(alignment: .center, spacing: 4) {
+                            MetricHelpBadge(topic: .diskPurgeable)
                             Text(
                                 String(
                                     format: NSLocalizedString(
@@ -323,14 +318,7 @@ struct DiskPanelView: View {
                                     settings.diskCapacityCadence.scheduleLabel
                                 ))
                             )
-                        Image(systemName: "info.circle")
-                            .font(Theme.Font.caption.weight(.medium))
-                            .foregroundStyle(Theme.mutedInk)
-                            .help(NSLocalizedString(
-                                "Capacity trend · not disk I/O",
-                                comment: ""
-                            ))
-                            .accessibilityLabel("Capacity trend, not disk I/O")
+                        MetricHelpBadge(topic: .diskCapacityVsIO)
                     }
                 }
                 PercentHistoryChart(
@@ -465,7 +453,8 @@ struct DiskPanelView: View {
                     rateText: formattedActivityRate(viewModel.activitySnapshot.readBytesPerSecond),
                     iopsText: formattedActivityIOPS(viewModel.activitySnapshot.readOpsPerSecond),
                     systemName: "arrow.down.circle",
-                    color: Theme.diskRead
+                    color: Theme.diskRead,
+                    iopsHelpTopic: .diskIOPS
                 )
             }
             V2Card {
@@ -474,7 +463,8 @@ struct DiskPanelView: View {
                     rateText: formattedActivityRate(viewModel.activitySnapshot.writeBytesPerSecond),
                     iopsText: formattedActivityIOPS(viewModel.activitySnapshot.writeOpsPerSecond),
                     systemName: "arrow.up.circle",
-                    color: Theme.diskWrite
+                    color: Theme.diskWrite,
+                    iopsHelpTopic: .diskIOPS
                 )
             }
         }
@@ -570,7 +560,8 @@ struct DiskPanelView: View {
                     systemName: "internaldrive",
                     title: "Physical disks",
                     tint: Theme.disk,
-                    accessibilityLabel: "Physical disks"
+                    accessibilityLabel: "Physical disks",
+                    helpTopic: .diskPhysicalDisks
                 ) {
                     Text(physicalDiskCountLabel(physicalDisks.count))
                         .font(Theme.Font.micro)
@@ -655,12 +646,6 @@ struct DiskPanelView: View {
         case "Storage needs attention": return Theme.warning
         default: return Theme.disk
         }
-    }
-
-    private var thresholdTooltip: String {
-        let attention = NSLocalizedString("below 15% or 30 GB free", comment: "")
-        let critical = NSLocalizedString("below 5% or 10 GB free", comment: "")
-        return "\(NSLocalizedString("Attention", comment: "")): \(attention) · \(NSLocalizedString("Critical", comment: "")): \(critical)"
     }
 
     private var storageState: String {
@@ -840,12 +825,14 @@ private struct DiskVolumeRow: View {
 
 // MARK: - 磁盘活动子组件
 
+/// 磁盘实时读写速率与 IOPS 摘要卡，支持在 IOPS 读数旁附加 `?` 悬停解释。
 private struct DiskRateHero: View {
     let label: String
     let rateText: String
     let iopsText: String
     let systemName: String
     let color: Color
+    var iopsHelpTopic: MetricHelpTopic? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -858,11 +845,16 @@ private struct DiskRateHero: View {
                     .font(Theme.Font.caption.weight(.medium))
                     .foregroundStyle(Theme.secondaryInk)
                 Spacer(minLength: 2)
-                Text(iopsText)
-                    .font(Theme.Font.microMono)
-                    .foregroundStyle(Theme.mutedInk)
-                    .monospacedDigit()
-                    .lineLimit(1)
+                HStack(spacing: 3) {
+                    Text(iopsText)
+                        .font(Theme.Font.microMono)
+                        .foregroundStyle(Theme.mutedInk)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    if let iopsHelpTopic {
+                        MetricHelpBadge(topic: iopsHelpTopic, tint: color)
+                    }
+                }
             }
             Text(rateText)
                 .font(Theme.Font.statValue.weight(.bold))
@@ -876,7 +868,7 @@ private struct DiskRateHero: View {
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: 52)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: iopsHelpTopic == nil ? .combine : .contain)
     }
 }
 

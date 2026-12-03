@@ -22,8 +22,11 @@ private final class StatusBarPanel: NSPanel {
             || NSApp.windows.contains(where: { $0 is NSSavePanel && $0.isVisible })
     }
 
-    /// 仅当面板未挂载子 Sheet、Modal 或保存对话框时响应 `Esc` 关闭主面板，避免误伤内层详情 Sheet 或导出弹窗。
+    /// 优先收起打开中的指标解释浮卡；若无指标解释浮卡且面板未挂载子 Sheet、Modal 或保存对话框，则响应 `Esc` 关闭主面板。
     override func cancelOperation(_ sender: Any?) {
+        if MetricHelpCoordinator.shared.dismissIfPresented() {
+            return
+        }
         guard !hasBlockingModalOrSheet else {
             super.cancelOperation(sender)
             return
@@ -153,6 +156,7 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
     }
 
     func close() {
+        MetricHelpCoordinator.shared.dismiss()
         let wasVisible = panel != nil
         panel?.orderOut(nil)
         panel = nil
@@ -315,6 +319,7 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
     private func updateSelection(_ section: DashboardSection) {
         guard panel != nil else { return }
         guard section != currentSelection else { return }
+        MetricHelpCoordinator.shared.dismiss()
         currentSelection = section
         acquireSectionTokens(for: section)
     }

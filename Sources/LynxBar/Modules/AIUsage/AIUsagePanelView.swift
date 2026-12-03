@@ -420,6 +420,7 @@ struct AIUsagePanelView: View {
                         .foregroundStyle(badge.color)
                         .monospacedDigit()
                         .lineLimit(1)
+                    MetricHelpBadge(topic: .aiQuotaPace, tint: accent)
                 }
             }
         }

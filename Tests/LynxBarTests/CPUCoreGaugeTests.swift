@@ -181,11 +181,11 @@ final class CPUCoreGaugeTests: XCTestCase {
             .deletingLastPathComponent()   // LynxBarTests
             .deletingLastPathComponent()   // Tests
             .deletingLastPathComponent()   // 仓库根
-            .appendingPathComponent("Sources/LynxBar/Modules/CPU/CPUPanelView.swift")
+            .appendingPathComponent("Sources/LynxBar/Modules/CPU/CPUCoreDistributionView.swift")
 
         XCTAssertTrue(
             FileManager.default.fileExists(atPath: source.path),
-            "#filePath 推出的 CPUPanelView.swift 不存在：\(source.path)——路径解析异常时，"
+            "#filePath 推出的 CPUCoreDistributionView.swift 不存在：\(source.path)——路径解析异常时，"
                 + "下面的「未发现违规」不可信。"
         )
 
