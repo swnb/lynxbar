@@ -50,12 +50,20 @@ enum SettingsMenuBarPreview {
 
 /// 历史导出文件名与统计文案纯格式化辅助，便于离线单测。
 enum SettingsHistoryPresentation {
-    /// 生成带日期戳的默认 JSON 导出文件名（如 `lynxbar-history-20261203.json`）。
+    /// 使用公历 + 本地时区生成稳定的日期戳默认 JSON 导出文件名（如 `lynxbar-history-20261203.json`），避免非公历系统日历年份漂移。
     static func defaultExportFilename(
         at date: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar? = nil
     ) -> String {
-        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let resolvedCalendar: Calendar
+        if let calendar {
+            resolvedCalendar = calendar
+        } else {
+            var gregorian = Calendar(identifier: .gregorian)
+            gregorian.timeZone = .current
+            resolvedCalendar = gregorian
+        }
+        let comps = resolvedCalendar.dateComponents([.year, .month, .day], from: date)
         let year = comps.year ?? 2026
         let month = comps.month ?? 1
         let day = comps.day ?? 1
@@ -106,6 +114,8 @@ struct SettingsView: View {
     @State private var showClearHistoryConfirmation = false
     @State private var showResetDefaultsConfirmation = false
     @State private var resetFeedbackVisible = false
+    @State private var isRevealHistoryHovered = false
+    @FocusState private var isRevealHistoryFocused: Bool
 
     /// 构造设置视图，支持测试注入隔离的 `Settings` 与 `MetricHistoryStore`。
     init(
@@ -458,11 +468,23 @@ struct SettingsView: View {
                             } label: {
                                 Image(systemName: "folder")
                                     .font(Theme.Font.micro.weight(.semibold))
-                                    .foregroundStyle(Theme.secondaryInk)
+                                    .foregroundStyle(isRevealHistoryHovered ? Theme.ink : Theme.secondaryInk)
                                     .frame(width: 22, height: 22)
                                     .v2InteractiveSurface()
+                                    .background(
+                                        RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                                            .fill(isRevealHistoryHovered ? Theme.hoverFill : Color.clear)
+                                    )
+                                    .overlay {
+                                        if isRevealHistoryFocused {
+                                            RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                                                .stroke(Theme.focusRingColor(isSelected: false), lineWidth: 2)
+                                        }
+                                    }
                             }
                             .buttonStyle(.plain)
+                            .focused($isRevealHistoryFocused)
+                            .onHover { isRevealHistoryHovered = $0 }
                             .help(NSLocalizedString("Reveal in Finder", comment: ""))
                             .accessibilityLabel("Reveal history archive in Finder")
                         }
@@ -722,7 +744,10 @@ struct SettingsView: View {
         }
         .scrollIndicators(.hidden)
         .task {
-            await reloadHistoryStats()
+            while !Task.isCancelled {
+                await reloadHistoryStats()
+                try? await Task.sleep(for: .seconds(10))
+            }
         }
         .alert(
             "Clear local history?",
@@ -806,7 +831,7 @@ struct SettingsView: View {
         }
     }
 
-    /// 导出纯净 JSON 历史快照：唤起原生 `NSSavePanel` 并在确认路径后原子写盘。
+    /// 导出纯净 JSON 历史快照：先以非阻塞方式弹出高于状态栏层级的原生 `NSSavePanel`，用户确认目标路径后再序列化并原子写盘。
     private func exportHistoryJSON() {
         guard !isExportingHistory else { return }
         isExportingHistory = true
@@ -814,16 +839,17 @@ struct SettingsView: View {
         Task { @MainActor in
             defer { isExportingHistory = false }
             do {
-                let data = try await historyStore.exportJSONData()
                 let panel = NSSavePanel()
                 panel.allowedContentTypes = [.json]
                 panel.canCreateDirectories = true
                 panel.nameFieldStringValue = SettingsHistoryPresentation.defaultExportFilename()
+                panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
                 NSApp.activate(ignoringOtherApps: true)
-                let response = panel.runModal()
+                let response = await panel.begin()
                 guard response == .OK, let destinationURL = panel.url else {
                     return
                 }
+                let data = try await historyStore.exportJSONData()
                 try await Task.detached(priority: .userInitiated) {
                     try data.write(to: destinationURL, options: .atomic)
                 }.value

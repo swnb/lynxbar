@@ -239,6 +239,7 @@ struct LynxActionPillButton: View {
     var isProminent: Bool = false
     let action: () -> Void
 
+    @Environment(\.isEnabled) private var isEnabled
     @FocusState private var isFocused: Bool
     @State private var isHovered = false
 
@@ -259,19 +260,22 @@ struct LynxActionPillButton: View {
                         .strokeBorder(tint.opacity(isProminent ? 0.42 : 0.28), lineWidth: 0.5)
                 }
                 .overlay {
-                    if isFocused {
+                    if isFocused && isEnabled {
                         Capsule(style: .continuous)
                             .stroke(Theme.focusRingColor(isSelected: false), lineWidth: 2)
                     }
                 }
+                .opacity(isEnabled ? 1.0 : 0.45)
         }
         .buttonStyle(.plain)
         .focused($isFocused)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            isHovered = isEnabled && hovering
+        }
     }
 
     private var fillOpacity: Double {
-        if isHovered {
+        if isHovered && isEnabled {
             return isProminent ? 0.28 : 0.20
         }
         return isProminent ? 0.18 : 0.12

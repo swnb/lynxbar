@@ -173,7 +173,7 @@ enum AIQuotaPaceAssessment: Equatable, Sendable {
     case burning(ratePerHour: Double)
 }
 
-/// 纯函数 AI 配额消耗节奏估算器：自动识别周期重置、过滤抖动噪声，样本不足或静止时不编造预测。
+/// 纯函数 AI 配额消耗节奏估算器：自动识别周期重置、过滤抖动噪声，样本不足、过旧或静止时不编造预测。
 enum AIQuotaBurnRate {
     static let maxRetainedSamplesPerWindow = 12
     static let minimumSpanSeconds: TimeInterval = 120
@@ -181,8 +181,11 @@ enum AIQuotaBurnRate {
     static let resetDropThreshold: Double = 0.02
     static let resetDateJumpThreshold: TimeInterval = 300
     static let maxProjectedRemainingSeconds: TimeInterval = 30 * 86_400
+    /// 超过 1 小时未刷新样本视为陈旧轨迹，不再继续外推预计耗尽时间。
+    static let maxSampleAgeSeconds: TimeInterval = 3_600
+    private static let floatTolerance: Double = 1e-9
 
-    /// 追加最新观测点并保持单调有界；若检测到跨周期重置则清空旧周期样本，避免将重置回落算成负斜率。
+    /// 追加最新观测点并保持单调有界；若检测到跨周期重置则清空旧周期样本，避免将重置回落或静置基线算进新周期斜率。
     static func appending(
         _ sample: AIQuotaWindowSample,
         to existing: [AIQuotaWindowSample]
@@ -204,12 +207,24 @@ enum AIQuotaBurnRate {
         return updated
     }
 
-    /// 基于同周期观测轨迹估算当前窗口消耗速率与预计可撑时长；跨度不足 2 分钟或增量不足 1% 返回 `nil`。
+    /// 基于同周期观测轨迹估算当前窗口消耗速率与预计可撑时长；已过期重置窗、样本过旧、跨度不足 2 分钟或增量不足 1% 返回 `nil`。
     static func estimate(
         samples: [AIQuotaWindowSample],
         currentWindow: AIQuotaWindow,
         now: Date
     ) -> AIQuotaPaceAssessment? {
+        let untilReset: TimeInterval?
+        if let resetsAt = currentWindow.resetsAt {
+            let remaining = resetsAt.timeIntervalSince(now)
+            // 若已知重置时间已过期（例如陈旧快照跨过重置点），不再误报已耗尽或正在消耗。
+            guard remaining.isFinite, remaining > 0 else {
+                return nil
+            }
+            untilReset = remaining
+        } else {
+            untilReset = nil
+        }
+
         if currentWindow.remainingRatio <= 0.0001 {
             return .exhausted
         }
@@ -226,6 +241,10 @@ enum AIQuotaBurnRate {
             }
         }
         if let last = cycle.last {
+            let sampleAge = now.timeIntervalSince(last.observedAt)
+            guard sampleAge.isFinite, sampleAge >= 0, sampleAge <= maxSampleAgeSeconds else {
+                return nil
+            }
             let currentSample = AIQuotaWindowSample(
                 observedAt: now,
                 usedRatio: currentWindow.usedRatio,
@@ -246,7 +265,7 @@ enum AIQuotaBurnRate {
         guard span.isFinite,
               span >= minimumSpanSeconds,
               deltaUsed.isFinite,
-              deltaUsed >= minimumUsedDelta else {
+              deltaUsed + floatTolerance >= minimumUsedDelta else {
             return nil
         }
 
@@ -261,35 +280,41 @@ enum AIQuotaBurnRate {
             return nil
         }
 
-        if let resetsAt = currentWindow.resetsAt {
-            let untilReset = resetsAt.timeIntervalSince(now)
-            if untilReset.isFinite, untilReset > 0 {
-                if timeToExhaustion < untilReset,
-                   timeToExhaustion <= maxProjectedRemainingSeconds {
+        if let untilReset {
+            if timeToExhaustion < untilReset {
+                if timeToExhaustion <= maxProjectedRemainingSeconds {
                     return .runsOutBeforeReset(
                         estimatedRemaining: timeToExhaustion,
                         ratePerHour: ratePerHour
                     )
                 }
-                return .lastsUntilReset(ratePerHour: ratePerHour)
+                return .burning(ratePerHour: ratePerHour)
             }
+            return .lastsUntilReset(ratePerHour: ratePerHour)
         }
 
         return .burning(ratePerHour: ratePerHour)
     }
 
-    /// 判定两个相邻观测点之间是否发生了配额周期重置（使用率明显回落或重置时间向前跳变超过 5 分钟）。
+    /// 判定两个相邻观测点之间是否发生了配额周期重置（使用率明显回落、`resetsAt` 空/非空切换、跨过上一周期重置点或重置时间跳变超过 5 分钟）。
     private static func didReset(
         from previous: AIQuotaWindowSample,
         to next: AIQuotaWindowSample
     ) -> Bool {
-        if next.usedRatio + resetDropThreshold < previous.usedRatio {
+        if next.usedRatio + resetDropThreshold < previous.usedRatio - floatTolerance {
             return true
         }
-        if let prevReset = previous.resetsAt,
-           let nextReset = next.resetsAt,
-           nextReset.timeIntervalSince(prevReset) > resetDateJumpThreshold {
+        if (previous.resetsAt == nil) != (next.resetsAt == nil) {
             return true
+        }
+        if let prevReset = previous.resetsAt {
+            if next.observedAt >= prevReset {
+                return true
+            }
+            if let nextReset = next.resetsAt,
+               abs(nextReset.timeIntervalSince(prevReset)) > resetDateJumpThreshold {
+                return true
+            }
         }
         return false
     }

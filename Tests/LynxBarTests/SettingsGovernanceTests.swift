@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 import XCTest
@@ -227,5 +228,181 @@ final class SettingsGovernanceTests: XCTestCase {
         hosting.layoutSubtreeIfNeeded()
         XCTAssertEqual(hosting.frame.width, 420)
         XCTAssertEqual(hosting.frame.height, 496)
+    }
+
+    func testExportJSONSanitizesAppPathsEmptyExecMergesCollidingBasenamesAndUsesMachineVersion() async throws {
+        let store = MetricHistoryStore(fileURL: nil)
+        let anchor = Date(timeIntervalSince1970: 1_760_960_000)
+
+        await store.recordCPUAttribution(CPUAttributionDelta(
+            start: anchor.addingTimeInterval(-30),
+            end: anchor,
+            logicalCores: 8,
+            contributions: [
+                AppCPUDeltaContribution(
+                    key: AppAttributionKey(rawKey: "app:/users/alice/projects/client-x/build/Tool.app", kind: .application),
+                    displayName: "./secret/Tool.app",
+                    bundlePath: "/Users/alice/projects/client-x/build/Tool.app",
+                    cpuTimeNs: 5_000_000_000,
+                    instantRatio: 0.15,
+                    processCount: 1
+                ),
+                AppCPUDeltaContribution(
+                    key: AppAttributionKey(rawKey: "exec:/Users/alice/.venv/bin/python3", kind: .commandLine),
+                    displayName: "python3",
+                    bundlePath: nil,
+                    cpuTimeNs: 3_000_000_000,
+                    instantRatio: 0.10,
+                    processCount: 1
+                ),
+                AppCPUDeltaContribution(
+                    key: AppAttributionKey(rawKey: "exec:/usr/bin/python3", kind: .commandLine),
+                    displayName: "python3",
+                    bundlePath: nil,
+                    cpuTimeNs: 4_000_000_000,
+                    instantRatio: 0.20,
+                    processCount: 2
+                ),
+                AppCPUDeltaContribution(
+                    key: AppAttributionKey(rawKey: "exec:", kind: .commandLine),
+                    displayName: "anon",
+                    bundlePath: nil,
+                    cpuTimeNs: 1_000_000_000,
+                    instantRatio: 0.05,
+                    processCount: 1
+                ),
+            ],
+            totalTrackedCPUTimeNs: 13_000_000_000
+        ))
+
+        let jsonData = try await store.exportJSONData(exportedAt: anchor)
+        let jsonText = try XCTUnwrap(String(data: jsonData, encoding: .utf8))
+        XCTAssertFalse(jsonText.lowercased().contains("alice"), "Exported JSON must strip usernames from app:/exec:/bundlePath")
+        XCTAssertFalse(jsonText.contains("client-x"))
+        XCTAssertFalse(jsonText.contains("./secret"))
+        XCTAssertFalse(jsonText.contains("bundlePath"))
+        XCTAssertTrue(jsonText.contains("app:Tool.app"))
+        XCTAssertTrue(jsonText.contains("exec:unknown"))
+
+        // Verify machine-readable version (no localized "Version" / "版本" prefix)
+        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+        let exportedVersion = try XCTUnwrap(parsed["appVersion"] as? String)
+        XCTAssertEqual(exportedVersion, AppInfo.machineVersionString)
+        XCTAssertFalse(exportedVersion.contains("Version"))
+        XCTAssertFalse(exportedVersion.contains("版本"))
+
+        // Verify colliding sanitized exec:python3 entries were merged cleanly without duplicate keys
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(MetricHistoryExportPayload.self, from: jsonData)
+        let exportedRanking = decoded.archive.queryCPUAttribution(range: .hour, now: anchor, limit: 10)
+        let pythonEntries = exportedRanking.entries.filter { $0.key.rawKey == "exec:python3" }
+        XCTAssertEqual(pythonEntries.count, 1)
+        XCTAssertEqual(try XCTUnwrap(pythonEntries.first).cpuSeconds, 7.0, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(pythonEntries.first).maxProcessCount, 2)
+    }
+
+    func testSettingsResetToDefaultsDisablesPrivacyAndReplacesSlotsBeforeExpandingDisplayMode() {
+        let defaults = makeIsolatedDefaults()
+        let settings = Settings(defaults: defaults)
+        settings.menuBarDisplayMode = .minimal
+        settings.menuBarSlots = [.cpu, .accessoryBattery, .aiUsage]
+        settings.standardBLEBatteryEnabled = true
+        settings.pairedAppleDeviceBatteryEnabled = true
+        settings.claudeUsageEnabled = true
+
+        var observedForbiddenVisibleSlot = false
+        var observedPrivacyStillOnWhenModeExpanded = false
+
+        let c1 = settings.$menuBarDisplayMode.dropFirst().sink { mode in
+            let visible = MenuBarConfiguration(mode: mode, slots: settings.menuBarSlots).visibleSlots
+            if visible.contains(.accessoryBattery) || visible.contains(.aiUsage) {
+                observedForbiddenVisibleSlot = true
+            }
+            if mode == .compact,
+               settings.standardBLEBatteryEnabled || settings.pairedAppleDeviceBatteryEnabled || settings.anyAIUsageEnabled {
+                observedPrivacyStillOnWhenModeExpanded = true
+            }
+        }
+        let c2 = settings.$menuBarSlots.dropFirst().sink { slots in
+            let visible = MenuBarConfiguration(mode: settings.menuBarDisplayMode, slots: slots).visibleSlots
+            if visible.contains(.accessoryBattery) || visible.contains(.aiUsage) {
+                observedForbiddenVisibleSlot = true
+            }
+        }
+        defer {
+            c1.cancel()
+            c2.cancel()
+        }
+
+        settings.resetToDefaults(syncLaunchAtLogin: false)
+
+        XCTAssertFalse(observedForbiddenVisibleSlot, "Resetting defaults must never transiently expose disabled accessory/AI slots")
+        XCTAssertFalse(observedPrivacyStillOnWhenModeExpanded, "Opt-in privacy toggles must be turned off before expanding display mode")
+    }
+
+    func testViewModelsClearHistoryStateSynchronouslyClearsOverviewAndDetailHistories() async {
+        let defaults = makeIsolatedDefaults()
+        let settings = Settings(defaults: defaults)
+        let store = MetricHistoryStore(fileURL: nil)
+        let anchor = Date(timeIntervalSince1970: 1_760_970_000)
+
+        await store.record(.cpuUsage, value: 0.40, at: anchor)
+        await store.record(.memoryUsage, value: 0.55, at: anchor)
+        await store.record(.memorySwapUsed, value: 1_048_576, at: anchor)
+        await store.record(.networkDownload, value: 500_000, at: anchor)
+        await store.record(.networkUpload, value: 100_000, at: anchor)
+        await store.record(.diskCapacityUsage, value: 0.60, at: anchor)
+        await store.record(.gpuUsage, value: 0.30, at: anchor)
+        await store.record(.batteryLevel, value: 0.80, at: anchor)
+
+        let cpu = CPUViewModel(settings: settings, historyStore: store)
+        let memory = MemoryViewModel(settings: settings, historyStore: store, now: { anchor })
+        let network = NetworkViewModel(settings: settings, historyStore: store, now: { anchor })
+        let disk = DiskViewModel(settings: settings, historyStore: store, now: { anchor })
+        let gpu = GPUViewModel(settings: settings, historyStore: store, now: { anchor })
+        let battery = BatteryViewModel(settings: settings, historyStore: store, now: { anchor })
+        let process = ProcessViewModel(settings: settings, now: { anchor }, historyStore: store)
+
+        gpu.apply(
+            GPUSnapshot(
+                availability: .available,
+                devices: [
+                    GPUDeviceSnapshot(
+                        id: 1,
+                        name: "Apple M3",
+                        hasUnifiedMemory: true,
+                        recommendedMaxWorkingSetBytes: 8_000_000_000
+                    ),
+                ],
+                usage: 0.30
+            ),
+            at: anchor
+        )
+        battery.apply(BatterySnapshot(availability: .available, level: 0.80), at: anchor)
+
+        cpu.clearHistoryState()
+        memory.clearHistoryState()
+        network.clearHistoryState()
+        disk.clearHistoryState()
+        gpu.clearHistoryState()
+        battery.clearHistoryState()
+        process.clearHistoryState()
+
+        XCTAssertTrue(cpu.historyResult.points.isEmpty)
+        XCTAssertTrue(cpu.recentHistory.points.isEmpty)
+        XCTAssertTrue(memory.historyResult.points.isEmpty)
+        XCTAssertTrue(memory.swapHistoryResult.points.isEmpty)
+        XCTAssertTrue(memory.recentHistory.points.isEmpty)
+        XCTAssertTrue(network.downHistoryResult.points.isEmpty)
+        XCTAssertTrue(network.upHistoryResult.points.isEmpty)
+        XCTAssertTrue(network.downRecentHistory.points.isEmpty)
+        XCTAssertTrue(network.upRecentHistory.points.isEmpty)
+        XCTAssertTrue(disk.historyResult.points.isEmpty)
+        XCTAssertTrue(disk.readHistoryResult.points.isEmpty)
+        XCTAssertTrue(disk.writeHistoryResult.points.isEmpty)
+        XCTAssertTrue(gpu.historyResult.points.isEmpty)
+        XCTAssertTrue(battery.historyResult.points.isEmpty)
+        XCTAssertTrue(process.recentAppsRanking.entries.isEmpty)
     }
 }

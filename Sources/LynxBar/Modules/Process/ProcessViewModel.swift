@@ -91,6 +91,8 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
     private var attributionIntervalObservation: AnyCancellable?
     private var samplingGeneration: UInt64 = 0
     private var recentQueryGeneration: UInt64 = 0
+    /// 仅由 `clearHistoryState()` 递增的清空代次，阻止清空前已启动的后台/前台采样把旧周期 CPU 归因写回清空后的归档。
+    private var attributionClearGeneration: UInt64 = 0
     private var task: Task<Void, Never>?
 
     init(
@@ -241,6 +243,15 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         }
     }
 
+    /// 响应 Settings 清空本地历史，立即清空近期大头排行并重置归因时间锚点，防止清空前累计的 CPU 增量在下一帧被写回。
+    func clearHistoryState() {
+        attributionClearGeneration &+= 1
+        recentQueryGeneration &+= 1
+        lastAttributionSampledAt = nil
+        lastAttributionStepInterval = nil
+        recentAppsRanking = .empty(recentAttributionRange)
+    }
+
     /// 计算给定档位下允许计入历史归因的单步最大有效时间跨度，超限视为休眠或中断空白期。
     static func maxValidAttributionStep(for interval: TimeInterval) -> TimeInterval {
         max(interval * 2.5, 90.0)
@@ -282,6 +293,7 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
                 let previous = self.cpuTimes
                 let cores = ProcessProvider.logicalCores
                 let activeInterval = self.sleepInterval(for: mode)
+                let clearGenBeforeSample = self.attributionClearGeneration
 
                 let result: (raw: [ProcessProvider.RawProcess], cpuTimes: [ProcessProvider.ProcessIdentity: UInt64])
                 if mode == .live {
@@ -295,8 +307,9 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
                 self.cpuTimes = result.cpuTimes
                 let sampledAt = self.now()
 
-                // 1. 记录近期大头应用历史增量：结合上一锚点档位周期判断合法上限，休眠或长停机跨度只重建基线。
-                if let prevAttrAt = self.lastAttributionSampledAt {
+                // 1. 记录近期大头应用历史增量：若采样期间用户刚清空历史，则跳过本轮旧增量写入，仅重建最新锚点。
+                if self.attributionClearGeneration == clearGenBeforeSample,
+                   let prevAttrAt = self.lastAttributionSampledAt {
                     let attrElapsed = sampledAt.timeIntervalSince(prevAttrAt)
                     let referenceInterval = max(activeInterval, self.lastAttributionStepInterval ?? activeInterval)
                     let maxValidStep = Self.maxValidAttributionStep(for: referenceInterval)

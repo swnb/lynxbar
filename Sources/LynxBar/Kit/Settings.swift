@@ -584,36 +584,52 @@ final class Settings: ObservableObject {
         aiPinnedWindowIDs = next
     }
 
-    /// 将全部偏好设置一键恢复为出厂默认值（不删除本地历史归档）；测试宿主默认跳过 `SMAppService` 同步。
+    /// 将全部偏好设置一键恢复为出厂默认值（不删除本地历史归档）；先关闭所有 opt-in 隐私开关并重置槽位再恢复显示模式，避免瞬态触发外设/AI 采样。
     func resetToDefaults(syncLaunchAtLogin: Bool = !AppDelegate.isRunningUnderXCTest) {
-        menuBarDisplayMode = .compact
-        menuBarSlots = MenuBarStatusSlot.recommended
-        updateInterval = 2.0
-        cpuEnabled = true
-        memoryEnabled = true
-        diskEnabled = true
-        networkEnabled = true
-        gpuEnabled = true
-        batteryEnabled = true
-        aiUsageSectionVisible = true
-        diskCapacityCadence = .tenMinutes
-        standardBLEBatteryEnabled = false
-        pairedAppleDeviceBatteryEnabled = false
-        showPublicIP = false
-        aiQuotaDisplayStyle = .remaining
-        aiPinnedWindowIDs = [:]
-        claudeUsageEnabled = false
-        codexUsageEnabled = false
-        antigravityUsageEnabled = false
-        aiUsageEnabled = false
-        aiUsageRefreshInterval = ScheduledRefreshModule.aiUsage.defaultInterval
-        publicIPRefreshInterval = .tenMinutes
-        batteryBackgroundRefreshInterval = ScheduledRefreshModule.battery.defaultInterval
-        gpuBackgroundRefreshInterval = ScheduledRefreshModule.gpu.defaultInterval
-        cpuAttributionInterval = ScheduledRefreshModule.cpuAttribution.defaultInterval
-        processTopN = 10
-        appearanceMode = .system
-        launchAtLogin = false
+        // 1. 先关闭全部 opt-in 隐私与 AI 开关，防止后续恢复菜单栏槽位/模式期间瞬态拉起蓝牙、MobileDevice 或 AI 轮询。
+        if standardBLEBatteryEnabled { standardBLEBatteryEnabled = false }
+        if pairedAppleDeviceBatteryEnabled { pairedAppleDeviceBatteryEnabled = false }
+        if showPublicIP { showPublicIP = false }
+        if !aiPinnedWindowIDs.isEmpty { aiPinnedWindowIDs = [:] }
+        if aiUsageEnabled || claudeUsageEnabled || codexUsageEnabled || antigravityUsageEnabled {
+            aiUsageEnabled = false
+        }
+        if aiQuotaDisplayStyle != .remaining { aiQuotaDisplayStyle = .remaining }
+
+        // 2. 先将 menuBarSlots 恢复为推荐三槽，再恢复 menuBarDisplayMode，避免 `.minimal -> .compact` 瞬间暴露旧的 `.accessoryBattery`/`.aiUsage` 槽位。
+        if menuBarSlots != MenuBarStatusSlot.recommended {
+            menuBarSlots = MenuBarStatusSlot.recommended
+        }
+        if menuBarDisplayMode != .compact {
+            menuBarDisplayMode = .compact
+        }
+
+        // 3. 恢复采样周期、可见页签、进程上限、外观与开机自启（仅写入有差异的字段以避免无谓通知风暴）。
+        if updateInterval != 2.0 { updateInterval = 2.0 }
+        if !cpuEnabled { cpuEnabled = true }
+        if !memoryEnabled { memoryEnabled = true }
+        if !diskEnabled { diskEnabled = true }
+        if !networkEnabled { networkEnabled = true }
+        if !gpuEnabled { gpuEnabled = true }
+        if !batteryEnabled { batteryEnabled = true }
+        if !aiUsageSectionVisible { aiUsageSectionVisible = true }
+        if diskCapacityCadence != .tenMinutes { diskCapacityCadence = .tenMinutes }
+        if aiUsageRefreshInterval != ScheduledRefreshModule.aiUsage.defaultInterval {
+            aiUsageRefreshInterval = ScheduledRefreshModule.aiUsage.defaultInterval
+        }
+        if publicIPRefreshInterval != .tenMinutes { publicIPRefreshInterval = .tenMinutes }
+        if batteryBackgroundRefreshInterval != ScheduledRefreshModule.battery.defaultInterval {
+            batteryBackgroundRefreshInterval = ScheduledRefreshModule.battery.defaultInterval
+        }
+        if gpuBackgroundRefreshInterval != ScheduledRefreshModule.gpu.defaultInterval {
+            gpuBackgroundRefreshInterval = ScheduledRefreshModule.gpu.defaultInterval
+        }
+        if cpuAttributionInterval != ScheduledRefreshModule.cpuAttribution.defaultInterval {
+            cpuAttributionInterval = ScheduledRefreshModule.cpuAttribution.defaultInterval
+        }
+        if processTopN != 10 { processTopN = 10 }
+        if appearanceMode != .system { appearanceMode = .system }
+        if launchAtLogin { launchAtLogin = false }
         if syncLaunchAtLogin {
             LaunchAtLogin.set(false)
         }

@@ -314,7 +314,7 @@ protocol AIUsageProvider: Sendable {
   - 顶部标题行与紧凑开关条：展示整体最新更新时间戳与全部刷新按钮，并通过顶部三枚独立开关胶囊随时勾选/取消任一服务商。
   - 每个已启用服务商渲染一张独立 `V2Card`：服务商名称/图标、`planLabel` / `accountLabel`（若有）、单卡更新时间与独立刷新按钮、全部配额窗口（`LynxProgressBar` + 语义色 + 倒计时）、Anthropic `extraUsage` 或 Codex `credits` 摘要。
   - **多窗口固定（Per-Provider Pinned Window）**：当某服务商返回 `≥ 2` 个配额窗口时，每行左侧提供紧凑图钉按钮（`WindowPinButton`），点击即可将该窗口固定为 `Overview` 与菜单栏 `AI` 槽位的代表窗口（持久化在 `Settings.aiPinnedWindowIDs`，再次点击取消固定恢复默认主窗口；若固定窗口在新快照中消失则自动回退 `primaryWindow`）。
-  - **纯内存消耗速率与耗尽估算（`AIQuotaBurnRate` / `AIQuotaPaceAssessment`）**：`AIUsageViewModel` 在内存中按 `(providerID, windowID)` 有界保留最近 12 条真实拉取样本（不落盘、不发额外请求）。遇到 `resetsAt` 跳变或 `usedRatio` 回落（`> 0.05`）即视为周期重置并自动重建轨迹基线。仅当真实观测跨度 `≥ 120s` 且累计用量上升 `≥ 1%` 时，在进度条下方渲染紧凑单行节奏微标：`Quota exhausted until reset`、`~<duration> left at <rate>/h`（预计早于重置耗尽，琥珀警告）、`On track until reset · <rate>/h` 或 `<rate>/h pace`（无重置时间戳时）；数据不足或完全静置时诚实隐藏，绝不编造数字。
+  - **纯内存消耗速率与耗尽估算（`AIQuotaBurnRate` / `AIQuotaPaceAssessment`）**：`AIUsageViewModel` 在内存中按 `(providerID, windowID)` 有界保留最近 12 条真实拉取样本（不落盘、不发额外请求）。遇到 `resetsAt` 空/非空切换、跨过上一周期重置点、重置时间跳变超过 5 分钟或 `usedRatio` 回落（`> 0.02`）即视为周期重置并自动重建轨迹基线。仅当重置时间尚未过期、最近样本未超过 1 小时、真实观测跨度 `≥ 120s` 且累计用量上升 `≥ 1%` 时，在进度条下方渲染紧凑单行节奏微标：`Quota exhausted until reset`、`~<duration> left at <rate>/h`（预计早于重置耗尽，琥珀警告）、`On track until reset · <rate>/h` 或 `<rate>/h pace`（无重置时间戳或超 30 天长窗）；数据不足、陈旧或完全静置时诚实隐藏，绝不编造数字。
   - **独立错误 / 引导态**：单卡凭据缺失/过期显示可一键复制的对应终端命令（`claude /login` / `codex login` / `agy login`）与 `Retry` 按钮；遇到 `429` 或网络异常若有旧快照则卡内顶部展示黄色提示条并保留旧数据，且互不干扰同屏其他服务商状态。
   - **底部信息条**：内嵌 `LynxSegmentedPill` 直接切换 `Left` / `Used` 显示口径，附 `Settings` 快捷跳转与只读隐私说明。
 

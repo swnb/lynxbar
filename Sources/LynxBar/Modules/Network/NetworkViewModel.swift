@@ -113,6 +113,10 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     private var processAttributionTracker = NetworkProcessAttributionTracker()
     private var task: Task<Void, Never>?
     private var showPublicIPObservation: AnyCancellable?
+    /// 仅由 `clearHistoryState()` 递增的清空代次，阻止清空前在途采样或选窗查询覆写已清空的曲线。
+    private var historyClearGeneration: UInt64 = 0
+    /// 仅由 `selectRange(_:)` / `clearHistoryState()` 递增的选窗代次，防止并发 `selectRange` 乱序回写。
+    private var rangeSelectionGeneration: UInt64 = 0
     private var publicIPRefreshObservation: AnyCancellable?
     /// networkProcessAttribution 是独立于 network 本身的 demand（只有 Network
     /// 面板打开才 acquire）；network 常驻于 overviewHealth，因此 nettop 归因
@@ -341,6 +345,7 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     /// `NetworkViewModelTests.testRefreshHistoryViewsLocksRangeAgainstMidFlightSelectRange`。
     private func refreshHistoryViews(at timestamp: Date) async {
         let range = selectedRange
+        let clearGen = historyClearGeneration
         let down = await historyStore.query(
             .networkDownload,
             range: range,
@@ -361,6 +366,7 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
             range: range,
             now: timestamp
         )
+        guard historyClearGeneration == clearGen else { return }
         downHistoryResult = down
         upHistoryResult = up
         selectedTransferTotals = presentableTransferTotals(transferTotals)
@@ -368,16 +374,19 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
             downRecentHistory = down
             upRecentHistory = up
         } else {
-            downRecentHistory = await historyStore.query(
+            let downRecent = await historyStore.query(
                 .networkDownload,
                 range: .minute,
                 now: timestamp
             )
-            upRecentHistory = await historyStore.query(
+            let upRecent = await historyStore.query(
                 .networkUpload,
                 range: .minute,
                 now: timestamp
             )
+            guard historyClearGeneration == clearGen else { return }
+            downRecentHistory = downRecent
+            upRecentHistory = upRecent
         }
     }
 
@@ -479,6 +488,9 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     func selectRange(_ range: HistoryRange) {
         guard Self.allowedRanges.contains(range) else { return }
         selectedRange = range
+        rangeSelectionGeneration &+= 1
+        let selectionGen = rangeSelectionGeneration
+        let clearGen = historyClearGeneration
         Task { [weak self] in
             guard let self else { return }
             let timestamp = self.now()
@@ -496,10 +508,29 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
                 range: range,
                 now: timestamp
             )
-            self.downHistoryResult = await down
-            self.upHistoryResult = await up
-            self.selectedTransferTotals = self.presentableTransferTotals(await totals)
+            let resolvedDown = await down
+            let resolvedUp = await up
+            let resolvedTotals = await totals
+            guard self.historyClearGeneration == clearGen,
+                  self.rangeSelectionGeneration == selectionGen,
+                  self.selectedRange == range else {
+                return
+            }
+            self.downHistoryResult = resolvedDown
+            self.upHistoryResult = resolvedUp
+            self.selectedTransferTotals = self.presentableTransferTotals(resolvedTotals)
         }
+    }
+
+    /// 响应 Settings 清空本地历史，立即重置上下行趋势、Overview 60 秒网络曲线与窗口累计流量，并使在途旧查询失效。
+    func clearHistoryState() {
+        historyClearGeneration &+= 1
+        rangeSelectionGeneration &+= 1
+        downHistoryResult = .empty(selectedRange)
+        upHistoryResult = .empty(selectedRange)
+        downRecentHistory = .empty(.minute)
+        upRecentHistory = .empty(.minute)
+        selectedTransferTotals = presentableTransferTotals(.empty(selectedRange))
     }
 
     func stopSampling() {

@@ -362,7 +362,7 @@ struct AIUsagePanelView: View {
         let displayed = window.displayedRatio(style: style)
         let tint = quotaColor(for: window)
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
+            HStack(alignment: .center, spacing: 5) {
                 if showPinControl {
                     WindowPinButton(
                         isPinned: isPinned,
@@ -615,14 +615,26 @@ struct AIUsagePanelView: View {
         )
     }
 
-    /// 将每小时配额消耗斜率（`0...9.99`，支持高于 `100%/h` 的高强度消耗）格式化为紧凑文本，如 `8.5%/h` 或 `150%/h`。
+    /// 将每小时配额消耗斜率格式化为紧凑文本（`<0.1%/h`、`8.5%/h`、`150%/h`、`999+%/h`），避免低速截断为 `0.0%/h` 或高速静默封顶。
     nonisolated static func formattedHourlyRate(_ ratePerHour: Double) -> String {
         guard ratePerHour.isFinite, ratePerHour > 0 else { return "0%/h" }
-        let percent = min(999.0, ratePerHour * 100.0)
-        if percent < 10.0 {
+        let percent = ratePerHour * 100.0
+        if percent < 0.1 {
+            return "<0.1%/h"
+        }
+        if percent > 999.0 {
+            return "999+%/h"
+        }
+        if percent < 9.95 {
             return String(format: "%.1f%%/h", percent)
         }
         return String(format: "%.0f%%/h", percent.rounded())
+    }
+
+    /// 格式化预计耗尽剩余时长；不足 1 分钟时显示 `<1m` 避免出现 `~0m left`。
+    nonisolated static func formattedPaceDuration(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds >= 60 else { return "<1m" }
+        return Formatters.duration(seconds)
     }
 
     /// 生成配额消耗节奏微标的图标、语义色与本地化文案，供视图与单元测试共用。
@@ -639,7 +651,7 @@ struct AIUsagePanelView: View {
         case let .runsOutBeforeReset(estimatedRemaining, ratePerHour):
             let text = String(
                 format: NSLocalizedString("~%@ left at %@", comment: ""),
-                Formatters.duration(estimatedRemaining),
+                formattedPaceDuration(estimatedRemaining),
                 formattedHourlyRate(ratePerHour)
             )
             return (text, "flame.fill", Theme.warning)
@@ -874,7 +886,7 @@ private struct WindowPinButton: View {
             Image(systemName: isPinned ? "pin.fill" : "pin")
                 .font(Theme.Font.micro.weight(.semibold))
                 .foregroundStyle(isPinned ? tint : (isHovered ? Theme.ink : Theme.mutedInk))
-                .frame(width: 18, height: 18)
+                .frame(width: 20, height: 20)
                 .v2InteractiveSurface()
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)

@@ -77,8 +77,10 @@ final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeR
         setSamplingMode(.stopped)
     }
 
-    /// 响应用户在 Settings 中清空本地历史，立即重置 1m 内存滑窗与当前趋势展示状态。
+    /// 响应用户在 Settings 中清空本地历史，取消未执行的排队写盘并立即重置 1m 内存滑窗与当前趋势展示状态。
     func clearHistoryState() {
+        pendingHistoryTask?.cancel()
+        pendingHistoryTask = nil
         recentSamples = RecentSampleWindow()
         rangeSelectionGeneration &+= 1
         latestQuerySequence &+= 1
@@ -196,11 +198,11 @@ final class GPUViewModel: ObservableObject, DualRateDemandModule, ScheduledWakeR
         let previousTask = pendingHistoryTask
         pendingHistoryTask = Task { [weak self] in
             await previousTask?.value
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             if let validUsage {
                 await self.historyStore.record(.gpuUsage, value: validUsage, at: timestamp)
             }
-            guard range != .minute else { return }
+            guard !Task.isCancelled, range != .minute else { return }
             let queried = await self.historyStore.query(
                 .gpuUsage,
                 range: range,

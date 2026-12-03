@@ -19,6 +19,10 @@ final class CPUViewModel: ObservableObject, DemandDrivenModule {
     private let settings: Settings
     private let historyStore: MetricHistoryStore
     private var task: Task<Void, Never>?
+    /// 历史清空/切窗代次，防止在途历史查询把清空前或旧窗口的曲线回写到界面。
+    private var historyGeneration: UInt64 = 0
+    /// 仅由 `clearHistoryState()` 递增的清空代次，用于保护 `recentHistory` 不被清空前的在途采样覆写。
+    private var historyClearGeneration: UInt64 = 0
 
     init(
         settings: Settings,
@@ -37,20 +41,29 @@ final class CPUViewModel: ObservableObject, DemandDrivenModule {
                 let next = await Task.detached {
                     CPUProvider.sample(previous: previous)
                 }.value
+                guard !Task.isCancelled else { return }
                 let timestamp = Date()
+                let range = self.selectedRange
+                let historyGen = self.historyGeneration
+                let clearGen = self.historyClearGeneration
                 await self.historyStore.record(.cpuUsage, value: next.usage, at: timestamp)
                 let history = await self.historyStore.query(
                     .cpuUsage,
-                    range: self.selectedRange,
+                    range: range,
                     now: timestamp
                 )
-                let recent = self.selectedRange == .minute
+                let recent = range == .minute
                     ? history
                     : await self.historyStore.query(.cpuUsage, range: .minute, now: timestamp)
+                guard !Task.isCancelled else { return }
                 self.snapshot = next
                 self.lastNumericSampleAt = timestamp
-                self.historyResult = history
-                self.recentHistory = recent
+                if self.historyClearGeneration == clearGen {
+                    self.recentHistory = recent
+                    if self.historyGeneration == historyGen, self.selectedRange == range {
+                        self.historyResult = history
+                    }
+                }
                 try? await Task.sleep(
                     for: .seconds(SamplingPolicy.liveInterval(self.settings.updateInterval))
                 )
@@ -61,10 +74,27 @@ final class CPUViewModel: ObservableObject, DemandDrivenModule {
     func selectRange(_ range: HistoryRange) {
         guard Self.allowedRanges.contains(range) else { return }
         selectedRange = range
+        historyGeneration &+= 1
+        let historyGen = historyGeneration
+        let clearGen = historyClearGeneration
         Task { [weak self] in
             guard let self else { return }
-            self.historyResult = await self.historyStore.query(.cpuUsage, range: range)
+            let queried = await self.historyStore.query(.cpuUsage, range: range)
+            guard self.historyClearGeneration == clearGen,
+                  self.historyGeneration == historyGen,
+                  self.selectedRange == range else {
+                return
+            }
+            self.historyResult = queried
         }
+    }
+
+    /// 响应 Settings 清空本地历史，立即重置 CPU 详情曲线与 Overview 60 秒趋势并使在途旧查询失效。
+    func clearHistoryState() {
+        historyClearGeneration &+= 1
+        historyGeneration &+= 1
+        historyResult = .empty(selectedRange)
+        recentHistory = .empty(.minute)
     }
 
     func stopSampling() {

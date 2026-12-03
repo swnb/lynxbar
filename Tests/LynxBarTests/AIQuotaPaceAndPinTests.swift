@@ -337,6 +337,137 @@ final class AIQuotaPaceAndPinTests: XCTestCase {
         XCTAssertEqual(hosting.frame.width, 420)
         XCTAssertEqual(hosting.frame.height, 496)
     }
+
+    func testBurnRateAuditEdgeCasesNilResetTransitionElapsedResetStalenessLongWindowAndIEEE754Drift() throws {
+        let t0 = Date(timeIntervalSince1970: 1_760_900_000)
+        let activeReset = t0.addingTimeInterval(5 * 3_600)
+
+        // 1. Pre-session idle polls (resetsAt == nil) followed by first active sample (resetsAt != nil) MUST reset cycle -> nil
+        var idleThenActive: [AIQuotaWindowSample] = []
+        idleThenActive = AIQuotaBurnRate.appending(
+            AIQuotaWindowSample(observedAt: t0, usedRatio: 0.0, resetsAt: nil),
+            to: idleThenActive
+        )
+        idleThenActive = AIQuotaBurnRate.appending(
+            AIQuotaWindowSample(observedAt: t0.addingTimeInterval(1_800), usedRatio: 0.0, resetsAt: nil),
+            to: idleThenActive
+        )
+        let firstActiveAt = t0.addingTimeInterval(2_100)
+        idleThenActive = AIQuotaBurnRate.appending(
+            AIQuotaWindowSample(observedAt: firstActiveAt, usedRatio: 0.25, resetsAt: activeReset),
+            to: idleThenActive
+        )
+        XCTAssertEqual(idleThenActive.count, 1)
+        let activeWindow = AIQuotaWindow(
+            id: "session5h",
+            kind: .session5h,
+            title: "5-hour session",
+            usedRatio: 0.25,
+            resetsAt: activeReset
+        )
+        XCTAssertNil(AIQuotaBurnRate.estimate(samples: idleThenActive, currentWindow: activeWindow, now: firstActiveAt))
+
+        // 2. Elapsed resetsAt (<= now) MUST return nil even when exhausted or previously burning
+        let elapsedSamples = [
+            AIQuotaWindowSample(observedAt: t0, usedRatio: 0.40, resetsAt: t0.addingTimeInterval(600)),
+            AIQuotaWindowSample(observedAt: t0.addingTimeInterval(300), usedRatio: 0.60, resetsAt: t0.addingTimeInterval(600)),
+        ]
+        let elapsedExhaustedWindow = AIQuotaWindow(
+            id: "session5h",
+            kind: .session5h,
+            title: "5-hour session",
+            usedRatio: 1.0,
+            resetsAt: t0.addingTimeInterval(600)
+        )
+        let elapsedBurningWindow = AIQuotaWindow(
+            id: "session5h",
+            kind: .session5h,
+            title: "5-hour session",
+            usedRatio: 0.60,
+            resetsAt: t0.addingTimeInterval(600)
+        )
+        let afterReset = t0.addingTimeInterval(700)
+        XCTAssertNil(AIQuotaBurnRate.estimate(samples: elapsedSamples, currentWindow: elapsedExhaustedWindow, now: afterReset))
+        XCTAssertNil(AIQuotaBurnRate.estimate(samples: elapsedSamples, currentWindow: elapsedBurningWindow, now: afterReset))
+
+        // 3. Stale trajectory (> 1 hour old relative to now) MUST return nil
+        let staleWindow = AIQuotaWindow(
+            id: "weekly7d",
+            kind: .weekly7d,
+            title: "7-day weekly",
+            usedRatio: 0.50,
+            resetsAt: t0.addingTimeInterval(5 * 86_400)
+        )
+        let staleSamples = [
+            AIQuotaWindowSample(observedAt: t0, usedRatio: 0.30, resetsAt: staleWindow.resetsAt),
+            AIQuotaWindowSample(observedAt: t0.addingTimeInterval(600), usedRatio: 0.50, resetsAt: staleWindow.resetsAt),
+        ]
+        XCTAssertNil(
+            AIQuotaBurnRate.estimate(
+                samples: staleSamples,
+                currentWindow: staleWindow,
+                now: t0.addingTimeInterval(600 + AIQuotaBurnRate.maxSampleAgeSeconds + 60)
+            )
+        )
+
+        // 4. Long >30d window where timeToExhaustion < untilReset but > 30d MUST NOT claim .lastsUntilReset
+        let longReset = t0.addingTimeInterval(90 * 86_400)
+        let longWindow = AIQuotaWindow(
+            id: "quarterly",
+            kind: .modelQuota,
+            title: "Quarterly",
+            usedRatio: 0.11,
+            resetsAt: longReset
+        )
+        // +1% in 12 hours => ~2%/day => 89% remaining => ~44.5 days (>30d, <90d)
+        let longSamples = [
+            AIQuotaWindowSample(observedAt: t0, usedRatio: 0.10, resetsAt: longReset),
+            AIQuotaWindowSample(observedAt: t0.addingTimeInterval(12 * 3_600), usedRatio: 0.11, resetsAt: longReset),
+        ]
+        let longPace = try XCTUnwrap(
+            AIQuotaBurnRate.estimate(
+                samples: longSamples,
+                currentWindow: longWindow,
+                now: t0.addingTimeInterval(12 * 3_600)
+            )
+        )
+        if case .burning = longPace {
+            // Expected: never misclassified as .lastsUntilReset
+        } else {
+            XCTFail("Expected .burning for >30d projected exhaustion before reset, got \(longPace)")
+        }
+
+        // 5. IEEE 754 binary64 exact 1% increment (0.21 - 0.20 == 0.009999999999999981) MUST pass
+        let ieeeWindow = AIQuotaWindow(
+            id: "session5h",
+            kind: .session5h,
+            title: "5-hour session",
+            usedRatio: 0.21,
+            resetsAt: activeReset
+        )
+        let ieeeSamples = [
+            AIQuotaWindowSample(observedAt: t0, usedRatio: 0.20, resetsAt: activeReset),
+            AIQuotaWindowSample(observedAt: t0.addingTimeInterval(300), usedRatio: 0.21, resetsAt: activeReset),
+        ]
+        XCTAssertNotNil(
+            AIQuotaBurnRate.estimate(
+                samples: ieeeSamples,
+                currentWindow: ieeeWindow,
+                now: t0.addingTimeInterval(300)
+            )
+        )
+
+        // 6. Rate & sub-minute duration formatting edge cases
+        XCTAssertEqual(AIUsagePanelView.formattedHourlyRate(0.0004), "<0.1%/h")
+        XCTAssertEqual(AIUsagePanelView.formattedHourlyRate(0.0996), "10%/h")
+        XCTAssertEqual(AIUsagePanelView.formattedHourlyRate(15.0), "999+%/h")
+        XCTAssertEqual(AIUsagePanelView.formattedPaceDuration(36), "<1m")
+        let subMinuteBadge = AIUsagePanelView.paceBadge(
+            for: .runsOutBeforeReset(estimatedRemaining: 36, ratePerHour: 1.0)
+        )
+        XCTAssertTrue(subMinuteBadge.text.contains("<1m"))
+        XCTAssertFalse(subMinuteBadge.text.contains("0m"))
+    }
 }
 
 private struct ScriptedAIQuotaProvider: AIUsageProvider {
