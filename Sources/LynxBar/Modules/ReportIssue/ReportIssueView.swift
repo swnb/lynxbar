@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 报告问题窗口状态管理器，支持注入剪贴板与浏览器打开闭包以实现离线单元测试。
 @MainActor
@@ -10,9 +11,13 @@ final class ReportIssueViewModel: ObservableObject {
 
     private let settings: Settings
     private let historyStore: MetricHistoryStore
+    private let diagnosticsCoordinator: AppDiagnosticsCoordinator
     private let healthSeverityProvider: @MainActor () -> HealthSeverity
+    private let activeModulesProvider: @MainActor () -> [String]
+    private let recentErrorLogsProvider: @Sendable () -> [String]
     private let openURLHandler: @MainActor (URL) -> Bool
     private let copyToClipboardHandler: @MainActor (String) -> Bool
+    private let exportDiagnosticsHandler: @MainActor (String) -> Bool
     private var feedbackClearTask: Task<Void, Never>?
     private var diagnosticsRefreshTask: Task<Void, Never>?
 
@@ -20,20 +25,36 @@ final class ReportIssueViewModel: ObservableObject {
     init(
         settings: Settings = .shared,
         historyStore: MetricHistoryStore = .shared,
+        diagnosticsCoordinator: AppDiagnosticsCoordinator = .shared,
         bundlePath: String = Bundle.main.bundlePath,
         healthSeverityProvider: @escaping @MainActor () -> HealthSeverity = { .healthy },
+        activeModulesProvider: @escaping @MainActor () -> [String] = { [] },
+        recentErrorLogsProvider: @escaping @Sendable () -> [String] = {
+            OSLogRecentErrorReader.readRecentErrors()
+        },
         openURLHandler: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) },
-        copyToClipboardHandler: @escaping @MainActor (String) -> Bool = { ClipboardAction.copyToPasteboard($0) }
+        copyToClipboardHandler: @escaping @MainActor (String) -> Bool = { ClipboardAction.copyToPasteboard($0) },
+        exportDiagnosticsHandler: (@MainActor (String) -> Bool)? = nil
     ) {
         self.settings = settings
         self.historyStore = historyStore
+        self.diagnosticsCoordinator = diagnosticsCoordinator
         self.healthSeverityProvider = healthSeverityProvider
+        self.activeModulesProvider = activeModulesProvider
+        self.recentErrorLogsProvider = recentErrorLogsProvider
         self.openURLHandler = openURLHandler
         self.copyToClipboardHandler = copyToClipboardHandler
+        self.exportDiagnosticsHandler = exportDiagnosticsHandler ?? { content in
+            Self.saveDiagnosticsBundleToFile(content)
+        }
+        let memory = diagnosticsCoordinator.currentMemorySnapshot()
         let initialDiagnostics = ReportIssueDiagnosticsSnapshot.capture(
             settings: settings,
             historyBucketCount: nil,
-            healthSeverity: healthSeverityProvider()
+            healthSeverity: healthSeverityProvider(),
+            selfMemorySummary: memory.formattedSummary,
+            uptimeSummary: memory.formattedUptime,
+            activeModules: activeModulesProvider()
         )
         self.draft = ReportIssueDraft(
             installMethod: ReportIssueInstallMethod.inferred(bundlePath: bundlePath),
@@ -41,21 +62,68 @@ final class ReportIssueViewModel: ObservableObject {
         )
     }
 
-    /// 异步刷新最新脱敏运行诊断摘要（含本地历史桶总数与当前健康严重度），并自动取消旧的并发刷新任务。
+    /// 异步刷新最新脱敏运行诊断摘要（含本地历史桶数、自身内存水位、本地异常记录与近期错误日志），并自动取消旧的并发刷新任务。
     func refreshDiagnostics() async {
         diagnosticsRefreshTask?.cancel()
+        let logsProvider = recentErrorLogsProvider
+        let store = diagnosticsCoordinator.store
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            let stats = await self.historyStore.storageStats()
+            async let stats = self.historyStore.storageStats()
+            async let incidents = store.recentIncidents()
+            let errorLogs = await Task.detached(priority: .utility) {
+                logsProvider()
+            }.value
+            let resolvedStats = await stats
+            let resolvedIncidents = await incidents
             guard !Task.isCancelled else { return }
+            let memory = self.diagnosticsCoordinator.currentMemorySnapshot()
             self.draft.diagnostics = ReportIssueDiagnosticsSnapshot.capture(
                 settings: self.settings,
-                historyBucketCount: stats.totalBucketCount,
-                healthSeverity: self.healthSeverityProvider()
+                historyBucketCount: resolvedStats.totalBucketCount,
+                healthSeverity: self.healthSeverityProvider(),
+                selfMemorySummary: memory.formattedSummary,
+                uptimeSummary: memory.formattedUptime,
+                activeModules: self.activeModulesProvider(),
+                recentIncidents: resolvedIncidents,
+                recentErrorLogs: errorLogs
             )
         }
         diagnosticsRefreshTask = task
         await task.value
+    }
+
+    /// 导出完整脱敏诊断文本（含本地异常记录、近期错误日志与版本化 JSON 负载）到本地文件。
+    @discardableResult
+    func exportDiagnostics() -> Bool {
+        let bundle = draft.diagnostics.formattedExportBundle()
+        if exportDiagnosticsHandler(bundle) {
+            showFeedback(NSLocalizedString("Diagnostic report exported", comment: ""), isWarning: false)
+            return true
+        }
+        return false
+    }
+
+    /// 使用原生保存面板将脱敏诊断包写入用户选定的 `.txt` 文件。
+    private static func saveDiagnosticsBundleToFile(_ content: String) -> Bool {
+        let panel = NSSavePanel()
+        panel.title = NSLocalizedString("Export Sanitized Diagnostics", comment: "")
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        panel.nameFieldStringValue = "LynxBar-diagnostics-\(formatter.string(from: Date())).txt"
+        panel.allowedContentTypes = [.plainText]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return false
+        }
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            Log.app.error("Failed to export diagnostics file: \(error.localizedDescription, privacy: .private)")
+            return false
+        }
     }
 
     /// 窗口关闭时取消所有后台计时与刷新任务，并清理临时反馈条，避免下次打开残留旧提示。
@@ -361,7 +429,7 @@ struct ReportIssueView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Include sanitized diagnostics")
                                 .font(Theme.Font.caption.weight(.semibold))
-                            Text("App version, macOS & architecture, menu bar slots, and cadence · zero paths, IPs, or tokens")
+                            Text("App version, macOS, self memory, recent local incidents & error summary · zero paths, IPs, or tokens")
                                 .font(Theme.Font.micro)
                                 .foregroundStyle(Theme.mutedInk)
                                 .lineLimit(2)
@@ -371,6 +439,12 @@ struct ReportIssueView: View {
                     .controlSize(.small)
 
                     Spacer(minLength: 4)
+
+                    LynxActionPillButton(
+                        title: "Export…",
+                        tint: Theme.secondaryInk,
+                        action: { _ = viewModel.exportDiagnostics() }
+                    )
 
                     Button {
                         viewModel.isDiagnosticPreviewExpanded.toggle()

@@ -289,6 +289,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             // 用 SMAppService 的实际状态同步设置开关；测试宿主从 DerivedData 启动且
             // 不得把用户的 `general.launchAtLogin` 偏好覆写为 false。
             settings.launchAtLogin = LaunchAtLogin.isEnabled
+            AppDiagnosticsCoordinator.shared.start(
+                onMemoryPressureEviction: { [weak self] in
+                    self?.diskCleanup.releaseCachedDataIfHidden()
+                }
+            )
         }
     }
 
@@ -521,16 +526,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
     /// 打开独立的「报告问题（GitHub Issue）」窗口，先收起状态栏弹出面板避免窗口层级遮挡。
     @objc private func openReportIssue() {
         panelHost?.close()
+        AppDiagnosticsCoordinator.shared.acknowledgeIncident()
         if reportIssueWindowController == nil {
             reportIssueWindowController = ReportIssueWindowController(
                 settings: settings,
                 historyStore: .shared,
+                diagnosticsCoordinator: .shared,
                 healthSeverityProvider: { [weak self] in
                     self?.currentHealthSeverity() ?? .collecting
+                },
+                activeModulesProvider: { [weak self] in
+                    self?.activeMonitoringModuleSummary() ?? []
                 }
             )
         }
         reportIssueWindowController?.show()
+    }
+
+    /// 返回当前处于活跃采样状态的模块摘要（纯枚举名与档位，无 PII），供脱敏诊断快照使用。
+    private func activeMonitoringModuleSummary() -> [String] {
+        MonitoringModule.allCases.compactMap { module in
+            switch demandCoordinator.samplingMode(for: module) {
+            case .live: return "\(module.rawValue):live"
+            case .scheduled: return "\(module.rawValue):bg"
+            case .stopped: return nil
+            }
+        }
     }
 
     /// 计算当前系统整体健康严重度，供报告问题窗口的脱敏诊断摘要复用，与 Overview / 菜单栏同源。
@@ -659,6 +680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 async let shutdown: Void = CodexBarUsageProvider.shutdownPersistentSessions()
+                async let diagnosticsShutdown: Void = AppDiagnosticsCoordinator.shared.shutdownCleanly()
                 async let flush: Void = {
                     do {
                         try await MetricHistoryStore.shared.flush()
@@ -668,7 +690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                         )
                     }
                 }()
-                _ = await (shutdown, flush)
+                _ = await (shutdown, diagnosticsShutdown, flush)
             }
             group.addTask {
                 try? await Task.sleep(for: SamplingPolicy.terminationFlushTimeout)

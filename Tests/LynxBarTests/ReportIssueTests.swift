@@ -274,4 +274,121 @@ final class ReportIssueTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(window.contentRect(forFrameRect: window.frame).width, 539)
         XCTAssertGreaterThanOrEqual(window.contentRect(forFrameRect: window.frame).height, 639)
     }
+
+    func testDiagnosticSanitizerRedactsPathsUsernamesIPsAndTokens() {
+        let raw = "Error for alice at /Users/alice/Documents/secret.txt from 192.168.1.42 Authorization: Bearer abc123456 key sk-proj_1234567890abcdef"
+        let sanitized = DiagnosticSanitizer.sanitize(
+            raw,
+            username: "alice",
+            homePath: "/Users/alice"
+        )
+        XCTAssertFalse(sanitized.contains("alice"))
+        XCTAssertFalse(sanitized.contains("192.168.1.42"))
+        XCTAssertFalse(sanitized.contains("abc123456"))
+        XCTAssertFalse(sanitized.contains("sk-proj_1234567890abcdef"))
+        XCTAssertTrue(sanitized.contains("<ip>"))
+        XCTAssertTrue(sanitized.contains("<redacted>"))
+        XCTAssertTrue(sanitized.contains("<redacted-token>"))
+    }
+
+    func testLocalDiagnosticsStoreDetectsUncleanExitAndParsesIPSReport() async throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LynxBarDiagTest-\(UUID().uuidString)", isDirectory: true)
+        let storeDir = baseDir.appendingPathComponent("Store", isDirectory: true)
+        let reportsDir = baseDir.appendingPathComponent("Reports", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: reportsDir, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: baseDir)
+        }
+
+        let store = LocalDiagnosticsStore(directoryURL: storeDir, diagnosticReportsURL: reportsDir)
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        // First launch starts cleanly with no prior abnormal exit.
+        let first = await store.recordLaunch(appVersion: "0.3.0 (3)", pid: 1001, now: t0)
+        XCTAssertNil(first)
+        await store.updateSessionPeakFootprintMB(512.4)
+
+        // Simulate crash without recordCleanExit() and write a synthetic Apple .ips v2 report.
+        let ipsURL = reportsDir.appendingPathComponent("LynxBar-2026-12-04-120000.ips")
+        let ipsText = """
+        {"app_name":"LynxBar","app_version":"0.3.0","bug_type":"309"}
+        {"exception":{"type":"EXC_BAD_ACCESS","signal":"SIGSEGV"},"termination":{"indicator":"Segmentation fault: 11"}}
+        """
+        try ipsText.write(to: ipsURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.modificationDate: t0.addingTimeInterval(30)],
+            ofItemAtPath: ipsURL.path
+        )
+
+        let detected = await store.recordLaunch(appVersion: "0.3.0 (3)", pid: 1002, now: t0.addingTimeInterval(60))
+        let incident = try XCTUnwrap(detected)
+        XCTAssertEqual(incident.kind, .ipsCrashReport)
+        XCTAssertTrue(incident.summary.contains("EXC_BAD_ACCESS"))
+        XCTAssertTrue(incident.summary.contains("SIGSEGV"))
+
+        // Clean exit followed by next launch produces no new incident.
+        await store.recordCleanExit()
+        let afterClean = await store.recordLaunch(appVersion: "0.3.0 (3)", pid: 1003, now: t0.addingTimeInterval(120))
+        XCTAssertNil(afterClean)
+
+        // Ring buffer caps stored incidents at maxStoredIncidents.
+        for idx in 0..<15 {
+            await store.recordIncident(DiagnosticIncidentRecord(
+                id: "cap:\(idx)",
+                kind: .memoryHighWater,
+                recordedAt: t0.addingTimeInterval(Double(idx + 200)),
+                appVersion: "0.3.0 (3)",
+                summary: "Sample \(idx)"
+            ))
+        }
+        let stored = await store.recentIncidents()
+        XCTAssertEqual(stored.count, LocalDiagnosticsStore.maxStoredIncidents)
+    }
+
+    func testRefreshAndExportDiagnosticsIncludesMemoryModulesAndStructuredJSON() async throws {
+        let defaults = makeIsolatedDefaults()
+        let settings = Settings(defaults: defaults)
+        let diagDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LynxBarExportTest-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: diagDir)
+        }
+        let store = LocalDiagnosticsStore(directoryURL: diagDir, diagnosticReportsURL: diagDir)
+        await store.recordIncident(DiagnosticIncidentRecord(
+            id: "test-inc",
+            kind: .memoryHighWater,
+            recordedAt: Date(timeIntervalSince1970: 1_750_000_500),
+            appVersion: "0.3.0 (3)",
+            summary: "Self footprint reached 600.0 MB"
+        ))
+        let coordinator = AppDiagnosticsCoordinator(store: store)
+        var exportedText: String?
+
+        let vm = ReportIssueViewModel(
+            settings: settings,
+            historyStore: MetricHistoryStore(fileURL: nil),
+            diagnosticsCoordinator: coordinator,
+            activeModulesProvider: { ["cpu:live", "memory:live"] },
+            recentErrorLogsProvider: { ["[12:00:00] ERROR app: Sample sanitized error"] },
+            exportDiagnosticsHandler: { content in
+                exportedText = content
+                return true
+            }
+        )
+
+        await vm.refreshDiagnostics()
+        XCTAssertNotNil(vm.draft.diagnostics.selfMemorySummary)
+        XCTAssertEqual(vm.draft.diagnostics.activeModules, ["cpu:live", "memory:live"])
+        XCTAssertEqual(vm.draft.diagnostics.recentIncidents.count, 1)
+        XCTAssertEqual(vm.draft.diagnostics.recentErrorLogs.count, 1)
+
+        XCTAssertTrue(vm.exportDiagnostics())
+        let exported = try XCTUnwrap(exportedText)
+        XCTAssertTrue(exported.contains("Self memory:"))
+        XCTAssertTrue(exported.contains("Active modules: cpu:live, memory:live"))
+        XCTAssertTrue(exported.contains("Structured JSON Payload (schema v1)"))
+        XCTAssertTrue(exported.contains("Self footprint reached 600.0 MB"))
+    }
 }

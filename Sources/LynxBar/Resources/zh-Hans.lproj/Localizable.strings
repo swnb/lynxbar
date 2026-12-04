@@ -1402,3 +1402,9 @@
 "Permission denied while opening this folder." = "打开该目录时权限被拒绝。";
 "The target path is not a folder." = "目标路径不是文件夹。";
 "Symbolic links are not followed during scanning." = "扫描不会跟随符号链接。";
+"More actions" = "更多操作";
+"Report Issue… (Recent Crash Detected)" = "报告问题…（检测到近期异常退出）";
+"Export…" = "导出…";
+"Diagnostic report exported" = "脱敏诊断报告已导出";
+"Export Sanitized Diagnostics" = "导出脱敏诊断报告";
+"App version, macOS, self memory, recent local incidents & error summary · zero paths, IPs, or tokens" = "应用版本、macOS、自身内存水位、本地异常记录与近期错误摘要 · 不含路径、IP 或凭据";

@@ -12,12 +12,16 @@ final class ReportIssueWindowController: NSWindowController, NSWindowDelegate {
     init(
         settings: Settings = .shared,
         historyStore: MetricHistoryStore = .shared,
-        healthSeverityProvider: @escaping @MainActor () -> HealthSeverity = { .healthy }
+        diagnosticsCoordinator: AppDiagnosticsCoordinator = .shared,
+        healthSeverityProvider: @escaping @MainActor () -> HealthSeverity = { .healthy },
+        activeModulesProvider: @escaping @MainActor () -> [String] = { [] }
     ) {
         let vm = ReportIssueViewModel(
             settings: settings,
             historyStore: historyStore,
-            healthSeverityProvider: healthSeverityProvider
+            diagnosticsCoordinator: diagnosticsCoordinator,
+            healthSeverityProvider: healthSeverityProvider,
+            activeModulesProvider: activeModulesProvider
         )
         self.viewModel = vm
 

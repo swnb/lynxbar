@@ -45,7 +45,7 @@
 
 下拉面板由 `PanelHost` 管理的无边框 `NSPanel`（圆角 `14pt`，`Theme.Radius.panel`）承载，尺寸固定为 `420 × 600` points，配合 `DashboardSessionState` 在会话期保留用户最近查看的业务页签与各页签子视角（`Overview` 趋势/进程排序、`CPU` 近期/实时、`Memory` 用量/Swap、`Disk` 空间/读写），并支持 `Esc` 关闭主面板（不拦截内层 Sheet/Alert）、`⌘,` 切换设置及 `⌘1–⌘8` 直达可见页签；由三层组成：
 
-1. **顶部品牌与设备状态（`DashboardHeader`，高 `42pt`）**：展示应用名称、当前设备名、与 `SystemHealthEvaluator` 同源的动态健康状态徽章（`Collecting` / `Live` / `Attention` / `Critical`）与 `Settings` 齿轮按钮。
+1. **顶部品牌与设备状态（`DashboardHeader`，高 `42pt`）**：展示应用名称、当前设备名、与 `SystemHealthEvaluator` 同源的动态健康状态徽章（`Collecting` / `Live` / `Attention` / `Critical`）、`Settings` 齿轮按钮以及 `⋯` 更多操作菜单（直达 `About LynxBar`、`Report Issue…` 与 `Quit LynxBar`，检测到上次异常退出时附带轻量提示点）。本地诊断由 `Kit/AppDiagnostics.swift` 统一收敛（`MetricKit` + 正常退出标记 + 本机 `.ips` 摘要 + `OSLogStore` 近期错误日志 + 512 MB 自身内存高水位看门狗，全程零遥测、零外联，支持在 `Report Issue…` 中一键脱敏导出 `.txt`）。
 2. **中间工作区（自适应剩余高度）**：承载当前选中的页面（`Overview`、各已启用资源详情、`AI` 或 `Settings`）；内容超出可视高度时仅此区域纵向滚动。当用户从 `Overview` 或异常横幅进入已在底栏隐藏的详情页时，顶部自动呈现 `26pt` 返回条（`< Overview · Hidden in bottom bar`）。
 3. **底部固定导航（`BottomNavigation`，高 `62pt`）**：展示 `Overview`、已启用的资源标签页与 `AI`（`Settings` 通过顶部 `DashboardHeader` 齿轮按钮进入）。在设置中关闭某资源或隐藏 `AI` 入口会即时移除对应导航目的地，不破坏其余路径。
 
