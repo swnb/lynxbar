@@ -387,6 +387,37 @@ final class NetworkInsightsRedesignTests: XCTestCase {
         )
         XCTAssertEqual(unreadableMemory.executablePath, "/Applications/Safari.app/Contents/MacOS/Safari")
         XCTAssertNil(unreadableMemory.actionProcess)
+        XCTAssertEqual(unreadableMemory.directTarget?.identity, matchingIdentity)
+        XCTAssertNil(reusedPID.directTarget)
+
+        // 3b. 命令行进程无 GUI 句柄时仍可生成 directTarget 供就地 SIGTERM/SIGKILL 终止。
+        let cliUsage = NetworkProcessProvider.Usage(
+            pid: 513,
+            name: "curl",
+            rawProcessName: "curl",
+            downloadBytesPerSecond: 100_000,
+            uploadBytesPerSecond: 0,
+            sessionDownloadBytes: 500_000,
+            sessionUploadBytes: 0
+        )
+        let cliIdentity = ProcessKernelIdentity(
+            pid: 513,
+            startTime: ProcessStartTime(seconds: 1_700_000_001, microseconds: 456),
+            ownerUID: getuid(),
+            parentPID: 1,
+            name: "curl"
+        )
+        let cliResult = NetworkProcessDetailSheet.inspectProcess(
+            for: cliUsage,
+            applicationLookup: { _ in nil },
+            identityLookup: { _ in cliIdentity },
+            executablePathLookup: { _ in "/usr/bin/curl" },
+            memoryBytesLookup: { _ in nil }
+        )
+        XCTAssertNil(cliResult.actionProcess)
+        XCTAssertEqual(cliResult.directTarget?.identity, cliIdentity)
+        XCTAssertEqual(cliResult.directTarget?.executablePath, "/usr/bin/curl")
+        XCTAssertEqual(cliResult.directTarget?.isGUIApplication, false)
 
         // 4. 宿主渲染布局检查。
         let sheet = NetworkProcessDetailSheet(

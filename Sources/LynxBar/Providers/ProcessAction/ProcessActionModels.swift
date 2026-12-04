@@ -58,6 +58,88 @@ struct ProcessActionTarget: Hashable, Codable, Sendable {
     }
 }
 
+/// 面向用户主动退出/强制终止的统一目标身份：同时覆盖 GUI 应用与当前用户命令行/Helper 子进程，
+/// 并绑定精确的内核 `(pid, startTime, ownerUID, name)` 以杜绝 PID 复用误杀。
+struct DirectProcessTarget: Identifiable, Hashable, Sendable {
+    let identity: ProcessKernelIdentity
+    let displayName: String
+    let application: RunningApplicationSnapshot?
+    let executablePath: String?
+
+    var id: String {
+        "\(identity.pid):\(identity.startTime.seconds).\(identity.startTime.microseconds)"
+    }
+
+    /// 指示目标是否为可通过 `NSRunningApplication` 优雅退出/强退的 GUI 应用。
+    var isGUIApplication: Bool {
+        guard let application, application.stableIdentifier != nil else { return false }
+        return application.activationPolicy == .regular
+            || application.activationPolicy == .accessory
+    }
+
+    /// 核验新鲜读取的内核身份与可选应用快照是否仍指向同一个未复用的进程实例。
+    func matchesFreshIdentity(
+        _ other: ProcessKernelIdentity,
+        application otherApp: RunningApplicationSnapshot?
+    ) -> Bool {
+        guard identity.sampleKey == other.sampleKey,
+              identity.ownerUID == other.ownerUID,
+              identity.name == other.name else {
+            return false
+        }
+        if let app = application {
+            return otherApp?.pid == app.pid
+                && otherApp?.stableIdentifier == app.stableIdentifier
+        }
+        return true
+    }
+
+    /// 按严格 TOCTOU 顺序从当前进程表解析精确目标：先采 GUI 应用快照，再读 `libproc` 内核身份与可执行路径。
+    @MainActor
+    static func resolve(
+        pid: Int32,
+        fallbackName: String? = nil,
+        applicationLookup: @MainActor (Int32) -> RunningApplicationSnapshot? = {
+            SystemRunningApplicationController().snapshot(for: $0)
+        },
+        identityLookup: (Int32) -> ProcessKernelIdentity? = { ProcessProvider.identity(for: $0) },
+        executablePathLookup: (Int32) -> String? = { ProcessProvider.executablePath(for: $0) }
+    ) -> DirectProcessTarget? {
+        guard pid > 0 else { return nil }
+        let application = applicationLookup(pid)
+        guard let kernelIdentity = identityLookup(pid) else { return nil }
+        let path = executablePathLookup(pid) ?? application?.executableURL?.standardizedFileURL.path
+        let resolvedName: String
+        if let fallbackName, !fallbackName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedName = fallbackName
+        } else if let localized = application?.localizedName, !localized.isEmpty {
+            resolvedName = localized
+        } else {
+            resolvedName = kernelIdentity.name
+        }
+        return DirectProcessTarget(
+            identity: kernelIdentity,
+            displayName: resolvedName,
+            application: application,
+            executablePath: path
+        )
+    }
+
+    /// 从 `DisplayProcess` 构造直接终止目标；优先复用已有 `actionTarget`，缺失时按 PID 实时解析以覆盖 CLI/Helper 进程。
+    @MainActor
+    static func from(_ process: DisplayProcess) -> DirectProcessTarget? {
+        if let target = process.actionTarget {
+            return DirectProcessTarget(
+                identity: target.process,
+                displayName: process.name,
+                application: target.application,
+                executablePath: target.application.executableURL?.standardizedFileURL.path
+            )
+        }
+        return resolve(pid: process.pid, fallbackName: process.name)
+    }
+}
+
 enum ProcessActionIneligibilityReason: String, Codable, Sendable {
     case selfProcess, rootOwned, otherUser, commandLineOnly, identityIncomplete
     case protectedSystemRole, applicationTerminated, applicationIdentityChanged

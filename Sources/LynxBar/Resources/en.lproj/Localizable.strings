@@ -1408,3 +1408,36 @@
 "Diagnostic report exported" = "Diagnostic report exported";
 "Export Sanitized Diagnostics" = "Export Sanitized Diagnostics";
 "App version, macOS, self memory, recent local incidents & error summary · zero paths, IPs, or tokens" = "App version, macOS, self memory, recent local incidents & error summary · zero paths, IPs, or tokens";
+
+/* Inline Copy & Direct Process Termination */
+"Copy" = "Copy";
+"Quit" = "Quit";
+"Stopping…" = "Stopping…";
+"Process actions" = "Process actions";
+"Quit process" = "Quit process";
+"Force Quit process" = "Force Quit process";
+"Quit %@ (PID %@)?" = "Quit %@ (PID %@)?";
+"Force Quit %@ (PID %@)?" = "Force Quit %@ (PID %@)?";
+"Force Quit terminates this exact process immediately and may discard unsaved data." = "Force Quit terminates this exact process immediately and may discard unsaved data.";
+"LynxBar will ask the application to quit cleanly and verify this exact process exits." = "LynxBar will ask the application to quit cleanly and verify this exact process exits.";
+"LynxBar will send SIGTERM to this exact process instance and verify it exits." = "LynxBar will send SIGTERM to this exact process instance and verify it exits.";
+"Application exited." = "Application exited.";
+"Process terminated." = "Process terminated.";
+"Normal quit was refused. You can Force Quit this process." = "Normal quit was refused. You can Force Quit this process.";
+"The system refused to terminate this process." = "The system refused to terminate this process.";
+"Did not exit within 3 seconds. You can Force Quit it now." = "Did not exit within 3 seconds. You can Force Quit it now.";
+"Process still appears running after Force Quit." = "Process still appears running after Force Quit.";
+"Process identity could not be read. Exit is unverified." = "Process identity could not be read. Exit is unverified.";
+"Force Quit could not be authorized." = "Force Quit could not be authorized.";
+"Use the top-bar menu to quit LynxBar." = "Use the top-bar menu to quit LynxBar.";
+"Root-owned process · inspection only." = "Root-owned process · inspection only.";
+"Owned by another user · inspection only." = "Owned by another user · inspection only.";
+"Command-line process · inspection only." = "Command-line process · inspection only.";
+"Process identity unavailable · inspection only." = "Process identity unavailable · inspection only.";
+"Protected macOS system process · inspection only." = "Protected macOS system process · inspection only.";
+"This process has already exited." = "This process has already exited.";
+"Process identity changed." = "Process identity changed.";
+"Current live snapshot of this process." = "Current live snapshot of this process.";
+"Repeated contribution under active system pressure · quitting is recommended." = "Repeated contribution under active system pressure · quitting is recommended.";
+"Quit asks the application to close cleanly. Force Quit terminates it immediately." = "Quit asks the application to close cleanly. Force Quit terminates it immediately.";
+"Quit sends SIGTERM to this process. Force Quit sends SIGKILL immediately." = "Quit sends SIGTERM to this process. Force Quit sends SIGKILL immediately.";

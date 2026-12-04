@@ -10,6 +10,7 @@ struct ProcessActionEligibilityPolicy: Sendable {
     private let protectedBundleIdentifiers: Set<String> = [
         "com.apple.controlcenter",
         "com.apple.dock",
+        "com.apple.finder",
         "com.apple.loginwindow",
         "com.apple.notificationcenterui",
         "com.apple.systemuiserver",
@@ -21,8 +22,20 @@ struct ProcessActionEligibilityPolicy: Sendable {
         "Dock",
         "Finder",
         "WindowServer",
+        "WindowManager",
         "loginwindow",
         "SystemUIServer",
+        "launchd",
+        "kernel_task",
+        "UserNotificationCenter",
+        "NotificationCenter",
+        "cfprefsd",
+        "distnoted",
+        "lsd",
+        "trustd",
+        "secd",
+        "securityd",
+        "pboard",
     ]
 
     init(
@@ -68,6 +81,46 @@ struct ProcessActionEligibilityPolicy: Sendable {
         }
         if protectedProcessNames.contains(target.process.name)
             || protectedProcessNames.contains(target.application.localizedName ?? "") {
+            return .ineligible(.protectedSystemRole)
+        }
+        return .eligible
+    }
+
+    /// 评估用户主动发起的就地退出/强制终止资格：允许当前用户自己的 GUI 应用与非受保护 CLI/Helper 进程，
+    /// 始终硬拒绝自身进程、`root`、其他用户及 macOS 核心系统/桌面会话进程。
+    func evaluateDirect(_ target: DirectProcessTarget) -> ProcessActionEligibility {
+        if target.identity.pid == lynxBarPID
+            || target.application?.bundleIdentifier == lynxBarBundleIdentifier {
+            return .ineligible(.selfProcess)
+        }
+        if target.identity.ownerUID == 0 {
+            return .ineligible(.rootOwned)
+        }
+        if target.identity.ownerUID != currentUID {
+            return .ineligible(.otherUser)
+        }
+        if target.application?.isTerminated == true {
+            return .ineligible(.applicationTerminated)
+        }
+        guard target.identity.pid > 1,
+              target.identity.startTime.seconds > 0,
+              target.identity.startTime.microseconds < 1_000_000 else {
+            return .ineligible(.identityIncomplete)
+        }
+        if let app = target.application, app.pid != target.identity.pid {
+            return .ineligible(.identityIncomplete)
+        }
+        if let bundleIdentifier = target.application?.bundleIdentifier?.lowercased(),
+           protectedBundleIdentifiers.contains(bundleIdentifier) {
+            return .ineligible(.protectedSystemRole)
+        }
+        if protectedProcessNames.contains(target.identity.name)
+            || protectedProcessNames.contains(target.displayName)
+            || protectedProcessNames.contains(target.application?.localizedName ?? "") {
+            return .ineligible(.protectedSystemRole)
+        }
+        if let path = target.executablePath,
+           path.hasPrefix("/System/Library/CoreServices/") {
             return .ineligible(.protectedSystemRole)
         }
         return .eligible

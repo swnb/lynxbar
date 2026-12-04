@@ -5,6 +5,17 @@ import SwiftUI
 struct NetworkProcessInspectionResult: Sendable {
     let executablePath: String?
     let actionProcess: DisplayProcess?
+    let directTarget: DirectProcessTarget?
+
+    init(
+        executablePath: String?,
+        actionProcess: DisplayProcess?,
+        directTarget: DirectProcessTarget? = nil
+    ) {
+        self.executablePath = executablePath
+        self.actionProcess = actionProcess
+        self.directTarget = directTarget
+    }
 }
 
 /// 绑定 `(pid, rawProcessName)` 的检查触发键，防止同 PID 被新进程复用后继续沿用旧进程的路径与身份。
@@ -13,7 +24,8 @@ private struct NetworkProcessInspectionKey: Hashable {
     let rawProcessName: String
 }
 
-/// 网络进程详情弹窗：展示当前实时上下行速率、本次观测会话累计流量、按需核验后的可执行路径，并支持无缝进入安全处置流程。
+/// 网络进程详情弹窗：展示实时上下行速率、会话累计流量、按需核验的可执行路径，
+/// 并支持内联复制名称/PID/路径与就地「退出 / 强制终止」。
 struct NetworkProcessDetailSheet: View {
     let usage: NetworkProcessProvider.Usage
     let sessionStartedAt: Date?
@@ -21,14 +33,7 @@ struct NetworkProcessDetailSheet: View {
     private let inspector: @MainActor (NetworkProcessProvider.Usage) -> NetworkProcessInspectionResult
     private let now: () -> Date
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var inspectionResult = NetworkProcessInspectionResult(
-        executablePath: nil,
-        actionProcess: nil
-    )
-    @State private var highWaterDownloadBytes: UInt64 = 0
-    @State private var highWaterUploadBytes: UInt64 = 0
-    @State private var selectedProcessForRemediation: DisplayProcess?
+    @Environment(\.processRemediationCoordinator) private var coordinator
 
     /// 构造网络进程详情弹窗；默认仅在展示时按需执行单次身份核验、`proc_pidpath` 与常驻内存读取，无后台轮询。
     init(
@@ -43,8 +48,16 @@ struct NetworkProcessDetailSheet: View {
         self.remediationContextProvider = remediationContextProvider
         self.inspector = inspector ?? { Self.inspectProcess(for: $0) }
         self.now = now ?? { Date() }
-        _highWaterDownloadBytes = State(initialValue: usage.sessionDownloadBytes)
-        _highWaterUploadBytes = State(initialValue: usage.sessionUploadBytes)
+    }
+
+    var body: some View {
+        NetworkProcessDetailContentView(
+            usage: usage,
+            sessionStartedAt: sessionStartedAt,
+            inspector: inspector,
+            now: now,
+            coordinator: coordinator ?? RemediationCoordinator()
+        )
     }
 
     /// 核验内核进程名、应用本地化名或可执行文件名是否与 `nettop` 原始进程名一致（兼容 `nettop` / `pbi_name` 截断），防止 PID 复用错绑。
@@ -93,7 +106,7 @@ struct NetworkProcessDetailSheet: View {
         // 严格先采集 GUI 应用快照再读内核身份，与 SystemRunningApplicationController 保持一致顺序。
         let application = applicationLookup(usage.pid)
         guard let kernelIdentity = identityLookup(usage.pid) else {
-            return NetworkProcessInspectionResult(executablePath: nil, actionProcess: nil)
+            return NetworkProcessInspectionResult(executablePath: nil, actionProcess: nil, directTarget: nil)
         }
         let path = executablePathLookup(usage.pid)
         guard matchesProcessIdentity(
@@ -102,12 +115,23 @@ struct NetworkProcessDetailSheet: View {
             application: application,
             executablePath: path
         ) else {
-            return NetworkProcessInspectionResult(executablePath: nil, actionProcess: nil)
+            return NetworkProcessInspectionResult(executablePath: nil, actionProcess: nil, directTarget: nil)
         }
 
-        // 仅在能够读取真实常驻内存时才构造用于 ProcessRemediationSheet 的 DisplayProcess，绝不伪造 0 B 内存。
+        let directTarget = DirectProcessTarget(
+            identity: kernelIdentity,
+            displayName: usage.name,
+            application: application,
+            executablePath: path ?? application?.executableURL?.standardizedFileURL.path
+        )
+
+        // 仅在能够读取真实常驻内存时才构造 DisplayProcess，绝不伪造 0 B 内存；但 CLI/GUI 直接终止目标不依赖常驻内存读数。
         guard let residentBytes = memoryBytesLookup(usage.pid) else {
-            return NetworkProcessInspectionResult(executablePath: path, actionProcess: nil)
+            return NetworkProcessInspectionResult(
+                executablePath: path,
+                actionProcess: nil,
+                directTarget: directTarget
+            )
         }
 
         let identity = ProcessProvider.ProcessIdentity(
@@ -125,7 +149,48 @@ struct NetworkProcessDetailSheet: View {
             identity: identity,
             actionTarget: actionTarget
         )
-        return NetworkProcessInspectionResult(executablePath: path, actionProcess: displayProcess)
+        return NetworkProcessInspectionResult(
+            executablePath: path,
+            actionProcess: displayProcess,
+            directTarget: directTarget
+        )
+    }
+}
+
+/// 网络进程详情内部内容视图，持有与宿主共享 `RemediationCoordinator` 的就地进程控制状态机。
+private struct NetworkProcessDetailContentView: View {
+    let usage: NetworkProcessProvider.Usage
+    let sessionStartedAt: Date?
+    let inspector: @MainActor (NetworkProcessProvider.Usage) -> NetworkProcessInspectionResult
+    let now: () -> Date
+
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var actionController: DirectProcessActionController
+    @State private var inspectionResult = NetworkProcessInspectionResult(
+        executablePath: nil,
+        actionProcess: nil,
+        directTarget: nil
+    )
+    @State private var highWaterDownloadBytes: UInt64
+    @State private var highWaterUploadBytes: UInt64
+
+    @MainActor
+    init(
+        usage: NetworkProcessProvider.Usage,
+        sessionStartedAt: Date?,
+        inspector: @escaping @MainActor (NetworkProcessProvider.Usage) -> NetworkProcessInspectionResult,
+        now: @escaping () -> Date,
+        coordinator: RemediationCoordinator
+    ) {
+        self.usage = usage
+        self.sessionStartedAt = sessionStartedAt
+        self.inspector = inspector
+        self.now = now
+        _actionController = StateObject(
+            wrappedValue: DirectProcessActionController(coordinator: coordinator)
+        )
+        _highWaterDownloadBytes = State(initialValue: usage.sessionDownloadBytes)
+        _highWaterUploadBytes = State(initialValue: usage.sessionUploadBytes)
     }
 
     private var inspectionKey: NetworkProcessInspectionKey {
@@ -151,12 +216,11 @@ struct NetworkProcessDetailSheet: View {
                     if let executablePath = inspectionResult.executablePath {
                         executablePathCard(executablePath)
                     }
-                    actionsCard
                 }
                 .padding(16)
             }
         }
-        .frame(width: 460, height: 420)
+        .frame(width: 460, height: 390)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
         .task(id: inspectionKey) {
@@ -174,51 +238,64 @@ struct NetworkProcessDetailSheet: View {
                 highWaterUploadBytes = newValue
             }
         }
-        .sheet(item: $selectedProcessForRemediation) { process in
-            ProcessRemediationSheet(
-                process: process,
-                contextProvider: remediationContextProvider
-            )
-        }
+        .directProcessConfirmationDialog(controller: actionController)
     }
 
-    /// 顶部进程图标、名称、PID 与关闭按钮。
+    /// 顶部进程图标、名称（带内联复制）、PID（带内联复制）、活动监视器快捷图标与关闭按钮。
     private var header: some View {
         HStack(spacing: 10) {
             ApplicationProcessIconView(pid: usage.pid, size: 28)
             VStack(alignment: .leading, spacing: 2) {
-                Text(usage.name)
-                    .font(Theme.Font.title3.weight(.semibold))
-                    .lineLimit(1)
-                Text("PID \(usage.pid)")
-                    .font(Theme.Font.microMono)
-                    .foregroundStyle(Theme.secondaryInk)
+                HStack(spacing: 4) {
+                    Text(usage.name)
+                        .font(Theme.Font.title3.weight(.semibold))
+                        .lineLimit(1)
+                    InlineCopyIconButton(
+                        value: usage.name,
+                        helpKey: "Copy Name",
+                        accessibilityLabelKey: "Copy Name"
+                    )
+                }
+                HStack(spacing: 4) {
+                    Text("PID \(String(usage.pid))")
+                        .font(Theme.Font.microMono)
+                        .foregroundStyle(Theme.secondaryInk)
+                    InlineCopyIconButton(
+                        value: String(usage.pid),
+                        helpKey: "Copy PID",
+                        accessibilityLabelKey: "Copy PID"
+                    )
+                }
             }
-            Spacer()
+            Spacer(minLength: 6)
+            ActivityMonitorIconButton()
             Button("Close") { dismiss() }
                 .keyboardShortcut(.cancelAction)
         }
         .padding(16)
     }
 
-    /// 实时下载/上传速率汇总卡片，并在通过身份核验与真实内存读取后衔接 `Inspect & Manage…` 入口。
+    /// 实时下载/上传速率汇总卡片，并在通过身份核验后直接提供「退出 / 强制终止」操作。
     private var activityCard: some View {
         V2Card {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
+                HStack(spacing: 8) {
                     Text("Network activity")
                         .font(Theme.Font.subheadline.weight(.semibold))
-                    Spacer()
-                    if let actionProcess = inspectionResult.actionProcess {
-                        LynxActionPillButton(
-                            title: "Inspect & Manage…",
-                            tint: Theme.networkInput,
-                            isProminent: true
-                        ) {
-                            selectedProcessForRemediation = actionProcess
-                        }
-                    }
+                    Spacer(minLength: 4)
+                    DirectProcessActionButtons(
+                        target: inspectionResult.directTarget,
+                        controller: actionController
+                    )
                 }
+
+                DirectProcessIneligibilityNote(
+                    target: inspectionResult.directTarget,
+                    controller: actionController
+                )
+
+                DirectProcessStatusBanner(controller: actionController)
+
                 HStack(spacing: 8) {
                     metricColumn(
                         title: "Download",
@@ -265,41 +342,29 @@ struct NetworkProcessDetailSheet: View {
         }
     }
 
-    /// 按需读取并通过身份核验的进程可执行文件绝对路径（支持选中复制）。
+    /// 按需读取并通过身份核验的进程可执行文件绝对路径（附带内联复制与访达定位图标）。
     private func executablePathCard(_ path: String) -> some View {
         V2Card {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Executable path")
-                    .font(Theme.Font.subheadline.weight(.semibold))
+                HStack(spacing: 4) {
+                    Text("Executable path")
+                        .font(Theme.Font.subheadline.weight(.semibold))
+                    Spacer(minLength: 4)
+                    InlineCopyIconButton(
+                        value: path,
+                        helpKey: "Copy path",
+                        accessibilityLabelKey: "Copy path"
+                    )
+                    if path.hasPrefix("/") {
+                        InlineRevealIconButton(path: path)
+                    }
+                }
                 Text(path)
                     .font(Theme.Font.microMono)
                     .foregroundStyle(Theme.secondaryInk)
                     .textSelection(.enabled)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-        }
-    }
-
-    /// 只读复制与系统 Activity Monitor 跳转卡片。
-    private var actionsCard: some View {
-        V2Card {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Inspect without changing the process")
-                    .font(Theme.Font.subheadline.weight(.semibold))
-                HStack(spacing: 8) {
-                    Button("Copy Name") {
-                        _ = ClipboardAction.copyToPasteboard(usage.name)
-                    }
-                    Button("Copy PID") {
-                        _ = ClipboardAction.copyToPasteboard(String(usage.pid))
-                    }
-                    Button("Open Activity Monitor") {
-                        ActivityMonitor.open()
-                    }
-                }
-            }
-            .font(Theme.Font.caption)
             .padding(12)
         }
     }

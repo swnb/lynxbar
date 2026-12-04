@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 /// nil 的 libproc 读数不能证明退出：无权限/短暂失败也可能返回 nil。
@@ -99,6 +100,34 @@ struct SystemRunningApplicationController: RunningApplicationControlling {
     }
 }
 
+/// POSIX 信号投递结果（用于当前用户的命令行与 Helper 子进程安全终止边界）。
+enum ProcessSignalDelivery: Equatable, Sendable {
+    case delivered
+    case alreadyExited
+    case permissionDenied
+    case failed
+}
+
+/// 可注入的 POSIX 信号发送边界，便于单元测试离线验证 `SIGTERM` / `SIGKILL` 而不误杀宿主机真实进程。
+protocol ProcessSignalSending: Sendable {
+    func sendSignal(_ signal: Int32, to pid: Int32) -> ProcessSignalDelivery
+}
+
+/// 生产环境 POSIX `kill(2)` 实现，仅在完成内核身份复验与资格检查后调用。
+struct POSIXProcessSignalSender: ProcessSignalSending {
+    func sendSignal(_ signal: Int32, to pid: Int32) -> ProcessSignalDelivery {
+        guard pid > 1 else { return .failed }
+        if Darwin.kill(pid, signal) == 0 {
+            return .delivered
+        }
+        switch errno {
+        case ESRCH: return .alreadyExited
+        case EPERM: return .permissionDenied
+        default: return .failed
+        }
+    }
+}
+
 protocol ProcessActionWaiting: Sendable { func wait(for interval: Duration) async }
 struct SystemProcessActionWaiter: ProcessActionWaiting {
     func wait(for interval: Duration) async { try? await Task.sleep(for: interval) }
@@ -111,6 +140,7 @@ protocol ProcessActionExecuting: Sendable {
                            evidenceIsCurrent: @escaping @MainActor @Sendable () -> Bool) async -> ProcessActionResult
     func requestForceQuit(_ preparedTarget: ProcessActionTarget, permit: ProcessForceQuitPermit,
                           evidenceIsCurrent: @escaping @MainActor @Sendable () -> Bool) async -> ProcessActionResult
+    func requestDirectTermination(_ target: DirectProcessTarget, kind: ProcessActionKind) async -> ProcessActionResult
 }
 extension ProcessActionExecuting {
     func requestNormalQuit(_ target: ProcessActionTarget,
@@ -127,6 +157,9 @@ extension ProcessActionExecuting {
         }
         return await requestForceQuit(target, permit: permit)
     }
+    func requestDirectTermination(_ target: DirectProcessTarget, kind: ProcessActionKind) async -> ProcessActionResult {
+        ProcessActionResult(kind: kind, outcome: .ineligible(.identityIncomplete), requestAccepted: nil, forceQuitPermit: nil)
+    }
 }
 
 /// 仅响应显式确认后的动作；持有失败后短期 force permit，独立验证实例消失。
@@ -134,6 +167,7 @@ extension ProcessActionExecuting {
 actor ProcessActionProvider: ProcessActionExecuting {
     private let identityReader: any ProcessIdentityReading
     private let applicationController: any RunningApplicationControlling
+    private let signalSender: any ProcessSignalSending
     private let waiter: any ProcessActionWaiting
     private let eligibilityPolicy: ProcessActionEligibilityPolicy
     private let pollInterval: Duration
@@ -143,6 +177,7 @@ actor ProcessActionProvider: ProcessActionExecuting {
     private var forcePermits: [UUID: ForceRegistration] = [:]
     init(identityReader: any ProcessIdentityReading = LibprocProcessIdentityReader(),
          applicationController: (any RunningApplicationControlling)? = nil,
+         signalSender: any ProcessSignalSending = POSIXProcessSignalSender(),
          waiter: any ProcessActionWaiting = SystemProcessActionWaiter(),
          eligibilityPolicy: ProcessActionEligibilityPolicy = ProcessActionEligibilityPolicy(),
          pollInterval: Duration = .milliseconds(200), maximumPollCount: Int = 15,
@@ -150,6 +185,7 @@ actor ProcessActionProvider: ProcessActionExecuting {
         self.identityReader = identityReader
         // Construction is actor-safe: the native controller is resolved once on MainActor below.
         self.applicationController = applicationController ?? LazySystemRunningApplicationController()
+        self.signalSender = signalSender
         self.waiter = waiter
         self.eligibilityPolicy = eligibilityPolicy
         self.pollInterval = pollInterval
@@ -196,13 +232,79 @@ actor ProcessActionProvider: ProcessActionExecuting {
         case .accepted(true): return result(.forceQuit, await waitForExit(target), accepted: true)
         }
     }
+    /// 执行用户显式确认后的就地退出或强制终止：GUI 应用走 `NSRunningApplication`，当前用户非受保护 CLI/Helper 走 `SIGTERM`/`SIGKILL`，
+    /// 发送前均重新校验精确 `(pid, startTime, ownerUID, name)` 与硬安全策略，发送后轮询确认进程真实退出。
+    func requestDirectTermination(
+        _ target: DirectProcessTarget,
+        kind: ProcessActionKind
+    ) async -> ProcessActionResult {
+        if case let .ineligible(reason) = eligibilityPolicy.evaluateDirect(target) {
+            return result(kind, .ineligible(reason))
+        }
+
+        if target.isGUIApplication, let application = target.application {
+            let guiTarget = ProcessActionTarget(process: target.identity, application: application)
+            switch await applicationController.requestQuit(
+                target: guiTarget,
+                kind: kind,
+                policy: eligibilityPolicy
+            ) {
+            case .stale:
+                return result(kind, .stale)
+            case let .ineligible(reason):
+                return result(kind, .ineligible(reason))
+            case .accepted(false):
+                return result(kind, .refused, accepted: false)
+            case .accepted(true):
+                let outcome = await waitForExit(sampleKey: target.identity.sampleKey)
+                return result(kind, outcome, accepted: true)
+            }
+        }
+
+        // CLI / Helper 子进程路径：发送 POSIX 信号前先重读内核身份与可选应用快照防 PID 复用。
+        let freshApp = await applicationController.snapshot(for: target.identity.pid)
+        guard let freshIdentity = await identityReader.identity(for: target.identity.pid) else {
+            let status = await identityReader.status(for: target.identity.pid)
+            return result(kind, status == .exited ? .exited : .stale)
+        }
+        guard target.matchesFreshIdentity(freshIdentity, application: freshApp) else {
+            return result(kind, .stale)
+        }
+        let freshTarget = DirectProcessTarget(
+            identity: freshIdentity,
+            displayName: target.displayName,
+            application: freshApp,
+            executablePath: target.executablePath
+        )
+        if case let .ineligible(reason) = eligibilityPolicy.evaluateDirect(freshTarget) {
+            return result(kind, .ineligible(reason))
+        }
+
+        let sig: Int32 = kind == .forceQuit ? SIGKILL : SIGTERM
+        switch signalSender.sendSignal(sig, to: freshIdentity.pid) {
+        case .alreadyExited:
+            return result(kind, .exited, accepted: true)
+        case .permissionDenied:
+            return result(kind, .refused, accepted: false)
+        case .failed:
+            return result(kind, .unknown, accepted: false)
+        case .delivered:
+            let outcome = await waitForExit(sampleKey: target.identity.sampleKey)
+            return result(kind, outcome, accepted: true)
+        }
+    }
+
     private func waitForExit(_ target: ProcessActionTarget) async -> ProcessActionOutcome {
+        await waitForExit(sampleKey: target.process.sampleKey)
+    }
+
+    private func waitForExit(sampleKey: ProcessSampleKey) async -> ProcessActionOutcome {
         var sawUnavailable = false
         for index in 0...maximumPollCount {
-            switch await identityReader.status(for: target.process.pid) {
+            switch await identityReader.status(for: sampleKey.pid) {
             case .exited: return .exited
             case let .identified(identity):
-                if identity.sampleKey != target.process.sampleKey { return .exited }
+                if identity.sampleKey != sampleKey { return .exited }
             case .unavailable: sawUnavailable = true
             }
             if index < maximumPollCount { await waiter.wait(for: pollInterval) }

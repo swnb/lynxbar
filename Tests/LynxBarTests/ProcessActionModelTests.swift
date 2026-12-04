@@ -95,6 +95,70 @@ final class ProcessActionModelTests: XCTestCase {
         XCTAssertEqual(display.contribution, contribution)
         XCTAssertNil(display.cpuUsage)
     }
+
+    func testDirectEligibilityAllowsUserGUIAndCLIWhileRejectingSelfRootOtherUserAndSystemRoles() {
+        let policy = ProcessActionEligibilityPolicy(
+            currentUID: 501,
+            lynxBarPID: 12,
+            lynxBarBundleIdentifier: "test.stats"
+        )
+        let guiTarget = directProcessTestTarget(pid: 4010, name: "TextEdit", bundle: "com.example.textedit", policy: .regular)
+        let helperTarget = directProcessTestTarget(pid: 4011, name: "Chrome Helper", bundle: "com.google.Chrome.helper", policy: .prohibited)
+        let cliTarget = directProcessTestTarget(pid: 4012, name: "node", bundle: nil, policy: nil, executablePath: "/opt/homebrew/bin/node")
+
+        XCTAssertEqual(policy.evaluateDirect(guiTarget), .eligible)
+        XCTAssertEqual(policy.evaluateDirect(helperTarget), .eligible)
+        XCTAssertEqual(policy.evaluateDirect(cliTarget), .eligible)
+        XCTAssertTrue(guiTarget.isGUIApplication)
+        XCTAssertFalse(helperTarget.isGUIApplication)
+        XCTAssertFalse(cliTarget.isGUIApplication)
+
+        XCTAssertEqual(policy.evaluateDirect(directProcessTestTarget(pid: 12, name: "LynxBar", bundle: "test.stats", policy: .accessory)), .ineligible(.selfProcess))
+        XCTAssertEqual(policy.evaluateDirect(directProcessTestTarget(pid: 4013, name: "LynxBar", bundle: "test.stats", policy: .accessory)), .ineligible(.selfProcess))
+        XCTAssertEqual(policy.evaluateDirect(directProcessTestTarget(pid: 4014, uid: 0, name: "daemon", bundle: nil, policy: nil)), .ineligible(.rootOwned))
+        XCTAssertEqual(policy.evaluateDirect(directProcessTestTarget(pid: 4015, uid: 502, name: "other", bundle: nil, policy: nil)), .ineligible(.otherUser))
+        XCTAssertEqual(policy.evaluateDirect(directProcessTestTarget(pid: 4016, name: "Finder", bundle: "com.apple.finder", policy: .regular)), .ineligible(.protectedSystemRole))
+        XCTAssertEqual(policy.evaluateDirect(directProcessTestTarget(pid: 4017, name: "cfprefsd", bundle: nil, policy: nil)), .ineligible(.protectedSystemRole))
+        XCTAssertEqual(policy.evaluateDirect(directProcessTestTarget(pid: 4018, name: "CoreTool", bundle: nil, policy: nil, executablePath: "/System/Library/CoreServices/CoreTool")), .ineligible(.protectedSystemRole))
+        XCTAssertEqual(policy.evaluateDirect(directProcessTestTarget(pid: 1, name: "custom", bundle: nil, policy: nil)), .ineligible(.identityIncomplete))
+        XCTAssertEqual(policy.evaluateDirect(directProcessTestTarget(pid: 4019, name: "DeadApp", bundle: "com.example.dead", policy: .regular, isTerminated: true)), .ineligible(.applicationTerminated))
+    }
+}
+
+func directProcessTestTarget(
+    pid: Int32 = 4001,
+    microseconds: UInt64 = 1,
+    uid: UInt32 = 501,
+    name: String = "worker",
+    bundle: String? = nil,
+    policy: RunningApplicationActivationPolicy? = nil,
+    executablePath: String? = "/usr/local/bin/worker",
+    isTerminated: Bool = false
+) -> DirectProcessTarget {
+    let identity = ProcessKernelIdentity(
+        pid: pid,
+        startTime: .init(seconds: 1000, microseconds: microseconds),
+        ownerUID: uid,
+        parentPID: 1,
+        name: name
+    )
+    let app: RunningApplicationSnapshot? = policy.map { activationPolicy in
+        RunningApplicationSnapshot(
+            pid: pid,
+            bundleIdentifier: bundle,
+            localizedName: name,
+            bundleURL: bundle.map { _ in URL(fileURLWithPath: "/tmp/\(name).app") },
+            executableURL: executablePath.map { URL(fileURLWithPath: $0) },
+            activationPolicy: activationPolicy,
+            isTerminated: isTerminated
+        )
+    }
+    return DirectProcessTarget(
+        identity: identity,
+        displayName: name,
+        application: app,
+        executablePath: executablePath
+    )
 }
 
 func processTestTarget(pid: Int32 = 4001, microseconds: UInt64 = 1, uid: UInt32 = 501,
