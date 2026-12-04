@@ -1408,3 +1408,36 @@
 "Diagnostic report exported" = "脱敏诊断报告已导出";
 "Export Sanitized Diagnostics" = "导出脱敏诊断报告";
 "App version, macOS, self memory, recent local incidents & error summary · zero paths, IPs, or tokens" = "应用版本、macOS、自身内存水位、本地异常记录与近期错误摘要 · 不含路径、IP 或凭据";
+
+/* 行内复制与就地进程终止 */
+"Copy" = "复制";
+"Quit" = "退出";
+"Stopping…" = "正在结束…";
+"Process actions" = "进程操作";
+"Quit process" = "退出此进程";
+"Force Quit process" = "强制终止此进程";
+"Quit %@ (PID %@)?" = "退出 %@（PID %@）？";
+"Force Quit %@ (PID %@)?" = "强制终止 %@（PID %@）？";
+"Force Quit terminates this exact process immediately and may discard unsaved data." = "强制终止会立即结束该精确进程实例，可能导致未保存数据丢失。";
+"LynxBar will ask the application to quit cleanly and verify this exact process exits." = "LynxBar 将请求该应用正常退出，并核验该精确进程已结束。";
+"LynxBar will send SIGTERM to this exact process instance and verify it exits." = "LynxBar 将向该精确进程实例发送 SIGTERM 信号，并核验其已退出。";
+"Application exited." = "应用已退出。";
+"Process terminated." = "进程已终止。";
+"Normal quit was refused. You can Force Quit this process." = "常规退出被拒绝，可直接强制终止该进程。";
+"The system refused to terminate this process." = "系统拒绝终止该进程。";
+"Did not exit within 3 seconds. You can Force Quit it now." = "3 秒内未退出，现在可以直接强制终止。";
+"Process still appears running after Force Quit." = "强制终止后该进程似乎仍在运行。";
+"Process identity could not be read. Exit is unverified." = "无法读取进程身份，退出状态未经核验。";
+"Force Quit could not be authorized." = "无法为强制终止获取授权。";
+"Use the top-bar menu to quit LynxBar." = "请使用顶栏更多菜单退出 LynxBar。";
+"Root-owned process · inspection only." = "root 所属进程 · 仅支持查看。";
+"Owned by another user · inspection only." = "其他用户所属进程 · 仅支持查看。";
+"Command-line process · inspection only." = "命令行进程 · 仅支持查看。";
+"Process identity unavailable · inspection only." = "进程身份不可用 · 仅支持查看。";
+"Protected macOS system process · inspection only." = "受保护的 macOS 系统进程 · 仅支持查看。";
+"This process has already exited." = "该进程已退出。";
+"Process identity changed." = "进程身份已变更。";
+"Current live snapshot of this process." = "当前进程的实时快照。";
+"Repeated contribution under active system pressure · quitting is recommended." = "系统处于持续压力下且该进程反复高占用 · 建议退出。";
+"Quit asks the application to close cleanly. Force Quit terminates it immediately." = "退出会请求应用正常关闭；强制终止会立即结束进程。";
+"Quit sends SIGTERM to this process. Force Quit sends SIGKILL immediately." = "退出将发送 SIGTERM；强制终止将立即发送 SIGKILL。";

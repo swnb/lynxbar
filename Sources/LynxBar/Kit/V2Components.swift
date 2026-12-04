@@ -756,3 +756,110 @@ private func shortDuration(_ duration: TimeInterval) -> String {
     if duration < 86_400 { return "\(Int(duration / 3_600))h" }
     return "\(Int(duration / 86_400))d"
 }
+
+/// 紧凑的内联复制图标按钮：紧邻名称、PID 或路径放置，点击复制后在 1.5 秒内展示绿色勾选反馈。
+struct InlineCopyIconButton: View {
+    let value: String
+    var helpKey: String = "Copy"
+    var accessibilityLabelKey: String = "Copy"
+
+    @State private var isCopied = false
+    @State private var isHovered = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            guard ClipboardAction.copyToPasteboard(value) else { return }
+            resetTask?.cancel()
+            isCopied = true
+            resetTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1_500))
+                guard !Task.isCancelled else { return }
+                isCopied = false
+            }
+        } label: {
+            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                .font(Theme.Font.micro.weight(.semibold))
+                .foregroundStyle(isCopied ? Theme.health : (isHovered ? Theme.ink : Theme.mutedInk))
+                .frame(width: 20, height: 20)
+                .v2InteractiveSurface()
+                .background(
+                    RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                        .fill(isHovered ? Theme.hoverFill : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(NSLocalizedString(isCopied ? "Copied" : helpKey, comment: ""))
+        .accessibilityLabel(LocalizedStringKey(isCopied ? "Copied" : accessibilityLabelKey))
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
+    }
+}
+
+/// 紧凑的内联访达定位图标按钮：用于本地应用包或可执行文件路径旁，一键在 Finder 中选中目标（已删除时回退父目录）。
+struct InlineRevealIconButton: View {
+    let path: String
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button {
+            revealPathInFinder(path)
+        } label: {
+            Image(systemName: "arrow.up.forward.square")
+                .font(Theme.Font.micro.weight(.semibold))
+                .foregroundStyle(isHovered ? Theme.ink : Theme.mutedInk)
+                .frame(width: 20, height: 20)
+                .v2InteractiveSurface()
+                .background(
+                    RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                        .fill(isHovered ? Theme.hoverFill : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(NSLocalizedString("Reveal in Finder", comment: ""))
+        .accessibilityLabel(LocalizedStringKey("Reveal in Finder"))
+    }
+
+    private func revealPathInFinder(_ targetPath: String) {
+        let fm = FileManager.default
+        let targetURL = URL(fileURLWithPath: targetPath)
+        if fm.fileExists(atPath: targetPath) {
+            NSWorkspace.shared.activateFileViewerSelecting([targetURL])
+            return
+        }
+        let parentURL = targetURL.deletingLastPathComponent()
+        if fm.fileExists(atPath: parentURL.path) {
+            NSWorkspace.shared.open(parentURL)
+        }
+    }
+}
+
+/// 顶栏低调的活动监视器快捷图标按钮，替代原先占满底部的独立大卡片入口。
+struct ActivityMonitorIconButton: View {
+    @State private var isHovered = false
+
+    var body: some View {
+        Button {
+            ActivityMonitor.open()
+        } label: {
+            Image(systemName: "gauge.medium")
+                .font(Theme.Font.caption.weight(.semibold))
+                .foregroundStyle(isHovered ? Theme.ink : Theme.secondaryInk)
+                .frame(width: 26, height: 26)
+                .v2InteractiveSurface()
+                .background(
+                    RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                        .fill(isHovered ? Theme.hoverFill : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(NSLocalizedString("Open Activity Monitor", comment: ""))
+        .accessibilityLabel(LocalizedStringKey("Open Activity Monitor"))
+    }
+}

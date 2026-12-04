@@ -50,7 +50,8 @@ struct AppAttributionIconView: View {
     }
 }
 
-/// 近期大头应用详情弹窗：展示窗口累计 CPU 消耗、占比、观测覆盖说明及在线子进程列表，并可安全衔接 `ProcessRemediationSheet`。
+/// 近期大头应用详情弹窗：展示窗口累计 CPU 消耗、占比、观测覆盖说明与在线子进程，
+/// 并支持内联复制及就地应用级/子进程级「退出 / 强制终止」。
 struct CPUAppAttributionSheet: View {
     let entry: RecentAppCPUEntry
     let range: HistoryRange
@@ -58,8 +59,51 @@ struct CPUAppAttributionSheet: View {
     let remediationContextProvider: @MainActor () -> ProcessRemediationContext
     var resolveActionProcess: @MainActor ([DisplayProcess]) -> DisplayProcess? = { $0.first }
 
+    @Environment(\.processRemediationCoordinator) private var coordinator
+
+    var body: some View {
+        CPUAppAttributionContentView(
+            entry: entry,
+            range: range,
+            observedDuration: observedDuration,
+            resolveActionProcess: resolveActionProcess,
+            coordinator: coordinator ?? RemediationCoordinator()
+        )
+    }
+}
+
+/// CPU 应用归因详情内部内容视图，持有与宿主共享 `RemediationCoordinator` 的就地进程控制状态机。
+private struct CPUAppAttributionContentView: View {
+    let entry: RecentAppCPUEntry
+    let range: HistoryRange
+    let observedDuration: TimeInterval
+    let resolveActionProcess: @MainActor ([DisplayProcess]) -> DisplayProcess?
+
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedProcessForRemediation: DisplayProcess?
+    @StateObject private var actionController: DirectProcessActionController
+    @State private var primaryTarget: DirectProcessTarget?
+    @State private var rowTargets: [Int32: DirectProcessTarget] = [:]
+
+    @MainActor
+    init(
+        entry: RecentAppCPUEntry,
+        range: HistoryRange,
+        observedDuration: TimeInterval,
+        resolveActionProcess: @escaping @MainActor ([DisplayProcess]) -> DisplayProcess?,
+        coordinator: RemediationCoordinator
+    ) {
+        self.entry = entry
+        self.range = range
+        self.observedDuration = observedDuration
+        self.resolveActionProcess = resolveActionProcess
+        _actionController = StateObject(
+            wrappedValue: DirectProcessActionController(coordinator: coordinator)
+        )
+    }
+
+    private var processResolutionKey: [Int32] {
+        entry.activeProcesses.prefix(8).map(\.pid)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -69,23 +113,20 @@ struct CPUAppAttributionSheet: View {
                 VStack(alignment: .leading, spacing: 12) {
                     summaryCard
                     activeProcessesCard
-                    actionsCard
                 }
                 .padding(16)
             }
         }
-        .frame(width: 480, height: 460)
+        .frame(width: 480, height: 440)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
-        .sheet(item: $selectedProcessForRemediation) { process in
-            ProcessRemediationSheet(
-                process: process,
-                contextProvider: remediationContextProvider
-            )
+        .task(id: processResolutionKey) {
+            resolveTargets()
         }
+        .directProcessConfirmationDialog(controller: actionController)
     }
 
-    /// 顶部应用名称、分类与运行状态摘要栏。
+    /// 顶部应用名称（带内联复制）、分类与运行状态摘要栏。
     private var header: some View {
         HStack(spacing: 10) {
             AppAttributionIconView(
@@ -95,9 +136,16 @@ struct CPUAppAttributionSheet: View {
                 size: 28
             )
             VStack(alignment: .leading, spacing: 2) {
-                Text(entry.displayName)
-                    .font(Theme.Font.title3.weight(.semibold))
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(entry.displayName)
+                        .font(Theme.Font.title3.weight(.semibold))
+                        .lineLimit(1)
+                    InlineCopyIconButton(
+                        value: entry.displayName,
+                        helpKey: "Copy Name",
+                        accessibilityLabelKey: "Copy Name"
+                    )
+                }
                 HStack(spacing: 6) {
                     Text(LocalizedStringKey(kindLabelKey))
                         .font(Theme.Font.micro.weight(.medium))
@@ -110,14 +158,15 @@ struct CPUAppAttributionSheet: View {
                         .foregroundStyle(entry.isRunningNow ? Theme.health : Theme.mutedInk)
                 }
             }
-            Spacer()
+            Spacer(minLength: 6)
+            ActivityMonitorIconButton()
             Button("Close") { dismiss() }
                 .keyboardShortcut(.cancelAction)
         }
         .padding(16)
     }
 
-    /// 窗口累计 CPU 时间、平均整机占比、总消耗占比、峰值及观测覆盖度证据卡片。
+    /// 窗口累计 CPU 时间、平均整机占比、总消耗占比、峰值及带内联复制/定位的身份路径卡片。
     private var summaryCard: some View {
         V2Card {
             VStack(alignment: .leading, spacing: 10) {
@@ -150,21 +199,34 @@ struct CPUAppAttributionSheet: View {
                 .font(Theme.Font.caption)
                 .foregroundStyle(Theme.secondaryInk)
 
-                Text(identityDisplayText)
-                    .font(Theme.Font.microMono)
-                    .foregroundStyle(Theme.mutedInk)
-                    .textSelection(.enabled)
+                HStack(spacing: 4) {
+                    Text(identityDisplayText)
+                        .font(Theme.Font.microMono)
+                        .foregroundStyle(Theme.mutedInk)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    InlineCopyIconButton(
+                        value: identityDisplayText,
+                        helpKey: "Copy Identifier",
+                        accessibilityLabelKey: "Copy Identifier"
+                    )
+                    if identityDisplayText.hasPrefix("/") {
+                        InlineRevealIconButton(path: identityDisplayText)
+                    }
+                }
             }
             .padding(12)
         }
     }
 
-    /// 在线活跃进程明细与安全处置入口，或已退出应用的只读说明。
+    /// 在线活跃进程明细与就地「退出 / 强制终止」操作，或已退出应用的只读说明。
     private var activeProcessesCard: some View {
         V2Card {
             VStack(alignment: .leading, spacing: 8) {
                 if entry.isRunningNow {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text(
                             String(
                                 format: NSLocalizedString("Active processes (%lld)", comment: ""),
@@ -172,50 +234,53 @@ struct CPUAppAttributionSheet: View {
                             )
                         )
                         .font(Theme.Font.subheadline.weight(.semibold))
-                        Spacer()
-                        if entry.primaryActionProcess != nil || !entry.activeProcesses.isEmpty {
-                            LynxActionPillButton(
-                                title: "Inspect & Manage…",
-                                tint: Theme.cpu,
-                                isProminent: true
-                            ) {
-                                selectedProcessForRemediation = resolveActionProcess(entry.activeProcesses)
-                                    ?? entry.primaryActionProcess
-                                    ?? entry.activeProcesses.first
-                            }
-                        }
+                        Spacer(minLength: 4)
+                        DirectProcessActionButtons(
+                            target: primaryTarget,
+                            controller: actionController
+                        )
                     }
 
+                    DirectProcessIneligibilityNote(
+                        target: primaryTarget,
+                        controller: actionController
+                    )
+
+                    DirectProcessStatusBanner(controller: actionController)
+
                     VStack(spacing: 0) {
-                        ForEach(Array(entry.activeProcesses.prefix(8))) { process in
-                            Button {
-                                selectedProcessForRemediation = resolveActionProcess([process]) ?? process
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(process.name)
-                                        .font(Theme.Font.caption.weight(.medium))
-                                        .foregroundStyle(Theme.ink)
-                                        .lineLimit(1)
-                                    Text("PID \(process.pid)")
-                                        .font(Theme.Font.microMono)
-                                        .foregroundStyle(Theme.mutedInk)
-                                    Spacer(minLength: 4)
-                                    Text(ProcessRowFormatter.cpuText(for: process))
-                                        .font(Theme.Font.caption)
-                                        .foregroundStyle(Theme.secondaryInk)
-                                        .monospacedDigit()
-                                    Text(Formatters.bytes(process.memoryBytes))
-                                        .font(Theme.Font.caption)
-                                        .foregroundStyle(Theme.mutedInk)
-                                        .monospacedDigit()
-                                        .frame(width: 64, alignment: .trailing)
-                                }
-                                .padding(.vertical, 5)
-                                .padding(.horizontal, 6)
-                                .v2InteractiveSurface()
+                        let visible = Array(entry.activeProcesses.prefix(8))
+                        ForEach(Array(visible.enumerated()), id: \.element.id) { index, process in
+                            HStack(spacing: 6) {
+                                Text(process.name)
+                                    .font(Theme.Font.caption.weight(.medium))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                                Text("PID \(String(process.pid))")
+                                    .font(Theme.Font.microMono)
+                                    .foregroundStyle(Theme.mutedInk)
+                                Spacer(minLength: 4)
+                                Text(ProcessRowFormatter.cpuText(for: process))
+                                    .font(Theme.Font.caption)
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .monospacedDigit()
+                                Text(Formatters.bytes(process.memoryBytes))
+                                    .font(Theme.Font.caption)
+                                    .foregroundStyle(Theme.mutedInk)
+                                    .monospacedDigit()
+                                    .frame(width: 58, alignment: .trailing)
+                                DirectProcessRowActions(
+                                    pid: process.pid,
+                                    target: rowTargets[process.pid],
+                                    controller: actionController
+                                )
                             }
-                            .buttonStyle(.plain)
-                            Divider().overlay(Theme.divider)
+                            .padding(.vertical, 5)
+                            .padding(.horizontal, 4)
+
+                            if index < visible.count - 1 {
+                                Divider().overlay(Theme.divider)
+                            }
                         }
                     }
                 } else {
@@ -230,26 +295,28 @@ struct CPUAppAttributionSheet: View {
         }
     }
 
-    /// 只读复制与系统 Activity Monitor 兜底操作卡片。
-    private var actionsCard: some View {
-        V2Card {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Inspect without changing the application")
-                    .font(Theme.Font.subheadline.weight(.semibold))
-                HStack(spacing: 8) {
-                    Button("Copy Name") {
-                        _ = ClipboardAction.copyToPasteboard(entry.displayName)
-                    }
-                    Button("Copy Identifier") {
-                        _ = ClipboardAction.copyToPasteboard(identityDisplayText)
-                    }
-                    Button("Open Activity Monitor") {
-                        ActivityMonitor.open()
-                    }
-                }
+    /// 一次性按需解析主应用与前 8 个活跃子进程的精确 `DirectProcessTarget`。
+    private func resolveTargets() {
+        guard entry.isRunningNow else {
+            primaryTarget = nil
+            rowTargets = [:]
+            return
+        }
+        var resolved: [Int32: DirectProcessTarget] = [:]
+        for process in entry.activeProcesses.prefix(8) {
+            if let target = DirectProcessTarget.from(process) {
+                resolved[process.pid] = target
             }
-            .font(Theme.Font.caption)
-            .padding(12)
+        }
+        rowTargets = resolved
+
+        let preferred = resolveActionProcess(entry.activeProcesses)
+            ?? entry.primaryActionProcess
+            ?? entry.activeProcesses.first
+        if let preferred {
+            primaryTarget = resolved[preferred.pid] ?? DirectProcessTarget.from(preferred)
+        } else {
+            primaryTarget = nil
         }
     }
 

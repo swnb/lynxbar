@@ -114,26 +114,55 @@ final class DiskProcessWriteTargetsViewModel: ObservableObject {
     }
 }
 
-/// 进程磁盘写入目标检查弹窗，展示实时速率、本次会话单调累计读写总量、工作目录与当前打开的可写常规文件句柄。
+/// 进程磁盘写入目标检查弹窗，展示实时速率、本次会话单调累计读写总量、工作目录、可写文件句柄以及就地退出/强制终止操作。
 struct DiskProcessWriteTargetsSheet: View {
     let process: DiskProcessProvider.Usage
     let sessionStartedAt: Date?
 
-    @StateObject private var viewModel: DiskProcessWriteTargetsViewModel
-    @State private var highWaterReadBytes: UInt64
-    @State private var highWaterWriteBytes: UInt64
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.processRemediationCoordinator) private var coordinator
 
     /// 为选中的磁盘读写进程构造写入目标检查弹窗，并同步支持传入实时会话累计字节与起始时间。
-    @MainActor
     init(
         process: DiskProcessProvider.Usage,
         sessionStartedAt: Date? = nil
     ) {
         self.process = process
         self.sessionStartedAt = sessionStartedAt
+    }
+
+    var body: some View {
+        DiskProcessWriteTargetsSheetContent(
+            process: process,
+            sessionStartedAt: sessionStartedAt,
+            coordinator: coordinator ?? RemediationCoordinator()
+        )
+    }
+}
+
+private struct DiskProcessWriteTargetsSheetContent: View {
+    let process: DiskProcessProvider.Usage
+    let sessionStartedAt: Date?
+
+    @StateObject private var viewModel: DiskProcessWriteTargetsViewModel
+    @StateObject private var actionController: DirectProcessActionController
+    @State private var directTarget: DirectProcessTarget?
+    @State private var highWaterReadBytes: UInt64
+    @State private var highWaterWriteBytes: UInt64
+    @Environment(\.dismiss) private var dismiss
+
+    @MainActor
+    init(
+        process: DiskProcessProvider.Usage,
+        sessionStartedAt: Date?,
+        coordinator: RemediationCoordinator
+    ) {
+        self.process = process
+        self.sessionStartedAt = sessionStartedAt
         _viewModel = StateObject(
             wrappedValue: DiskProcessWriteTargetsViewModel(process: process)
+        )
+        _actionController = StateObject(
+            wrappedValue: DirectProcessActionController(coordinator: coordinator)
         )
         _highWaterReadBytes = State(initialValue: process.sessionReadBytes)
         _highWaterWriteBytes = State(initialValue: process.sessionWriteBytes)
@@ -153,6 +182,7 @@ struct DiskProcessWriteTargetsSheet: View {
             Divider().overlay(Theme.divider)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    DirectProcessStatusBanner(controller: actionController)
                     if displayedSessionReadBytes > 0 || displayedSessionWriteBytes > 0 || sessionStartedAt != nil {
                         sessionTotalsCard
                     }
@@ -170,12 +200,16 @@ struct DiskProcessWriteTargetsSheet: View {
         .frame(width: 460, height: 460)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
+        .task(id: process.identity) {
+            directTarget = DirectProcessTarget.resolve(pid: process.pid, fallbackName: process.name)
+        }
         .onAppear { viewModel.start() }
         .onDisappear { viewModel.stop() }
         .onChange(of: process.identity) { _, _ in
             highWaterReadBytes = process.sessionReadBytes
             highWaterWriteBytes = process.sessionWriteBytes
             viewModel.retarget(to: process)
+            directTarget = DirectProcessTarget.resolve(pid: process.pid, fallbackName: process.name)
         }
         .onChange(of: process.sessionReadBytes) { _, next in
             highWaterReadBytes = max(highWaterReadBytes, next)
@@ -183,19 +217,30 @@ struct DiskProcessWriteTargetsSheet: View {
         .onChange(of: process.sessionWriteBytes) { _, next in
             highWaterWriteBytes = max(highWaterWriteBytes, next)
         }
+        .directProcessConfirmationDialog(controller: actionController)
     }
 
     private var header: some View {
         HStack(spacing: 10) {
             ApplicationProcessIconView(pid: process.pid, size: 28)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     Text(process.name)
                         .font(Theme.Font.title3.weight(.semibold))
                         .lineLimit(1)
-                    Text("PID \(process.pid)")
+                    InlineCopyIconButton(
+                        value: process.name,
+                        helpKey: "Copy Name",
+                        accessibilityLabelKey: "Copy Name"
+                    )
+                    Text("PID \(String(process.pid))")
                         .font(Theme.Font.microMono)
                         .foregroundStyle(Theme.mutedInk)
+                    InlineCopyIconButton(
+                        value: String(process.pid),
+                        helpKey: "Copy PID",
+                        accessibilityLabelKey: "Copy PID"
+                    )
                 }
                 HStack(spacing: 10) {
                     Label(
@@ -212,7 +257,8 @@ struct DiskProcessWriteTargetsSheet: View {
                 .font(Theme.Font.captionMono)
                 .monospacedDigit()
             }
-            Spacer()
+            Spacer(minLength: 6)
+            ActivityMonitorIconButton()
             Button("Close") { dismiss() }
                 .keyboardShortcut(.cancelAction)
         }
@@ -384,7 +430,7 @@ struct DiskProcessWriteTargetsSheet: View {
     }
 
     private var footer: some View {
-        HStack {
+        HStack(spacing: 8) {
             if let sampledAt = viewModel.snapshot?.sampledAt {
                 Text(
                     String(
@@ -395,9 +441,18 @@ struct DiskProcessWriteTargetsSheet: View {
                 .font(Theme.Font.microMono)
                 .foregroundStyle(Theme.mutedInk)
             }
-            Spacer()
-            Button("Open Activity Monitor") {
-                ActivityMonitor.open()
+            Spacer(minLength: 4)
+            if actionController.eligibility(for: directTarget).isEligible
+                || directTarget.map({ actionController.isTerminated($0) }) == true {
+                DirectProcessActionButtons(
+                    target: directTarget,
+                    controller: actionController
+                )
+            } else {
+                DirectProcessIneligibilityNote(
+                    target: directTarget,
+                    controller: actionController
+                )
             }
         }
         .padding(.horizontal, 14)
