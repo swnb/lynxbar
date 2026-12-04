@@ -70,7 +70,7 @@ struct DashboardView: View {
     @ObservedObject private var settings = Settings.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var sessionState: DashboardSessionState
-    private let onSelectionChange: (DashboardSection) -> Void
+    private let onContextChange: (PanelDemandContext) -> Void
     private let openDiskCleanup: () -> Void
     private let openAbout: () -> Void
     private let openReportIssue: () -> Void
@@ -90,7 +90,7 @@ struct DashboardView: View {
         aiUsage: AIUsageViewModel? = nil,
         sessionState: DashboardSessionState? = nil,
         initialSelection: DashboardSection = .overview,
-        onSelectionChange: @escaping (DashboardSection) -> Void = { _ in },
+        onContextChange: @escaping (PanelDemandContext) -> Void = { _ in },
         openDiskCleanup: @escaping () -> Void = {},
         openAbout: @escaping () -> Void = {},
         openReportIssue: @escaping () -> Void = {},
@@ -106,7 +106,7 @@ struct DashboardView: View {
         self.thermal = thermal ?? ThermalViewModel(settings: .shared)
         self.accessoryPower = accessoryPower ?? AccessoryPowerViewModel(settings: .shared)
         self.aiUsage = aiUsage ?? AIUsageViewModel(settings: .shared)
-        self.onSelectionChange = onSelectionChange
+        self.onContextChange = onContextChange
         self.openDiskCleanup = openDiskCleanup
         self.openAbout = openAbout
         self.openReportIssue = openReportIssue
@@ -218,8 +218,15 @@ struct DashboardView: View {
             )
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selection)
-        .onChange(of: sessionState.selectedSection) { _, newValue in
-            onSelectionChange(newValue)
+        .onChange(of: sessionState.selectedSection) { _, newSection in
+            onContextChange(
+                PanelDemandContext(section: newSection, diskMode: sessionState.diskPanelMode)
+            )
+        }
+        .onChange(of: sessionState.diskPanelMode) { _, newDiskMode in
+            onContextChange(
+                PanelDemandContext(section: sessionState.selectedSection, diskMode: newDiskMode)
+            )
         }
         .frame(width: 420, height: 600)
         .background(VisualEffectBackdrop())

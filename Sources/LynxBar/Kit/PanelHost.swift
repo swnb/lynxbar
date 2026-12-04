@@ -77,8 +77,8 @@ private final class StatusBarPanel: NSPanel {
 @MainActor
 final class PanelHost: NSObject, MonitoringDemandOwner {
     private weak var statusItem: NSStatusItem?
-    private let makeContent: @MainActor (@escaping (DashboardSection) -> Void) -> NSViewController
-    private let initialSelectionProvider: @MainActor () -> DashboardSection
+    private let makeContent: @MainActor (@escaping (PanelDemandContext) -> Void) -> NSViewController
+    private let initialContextProvider: @MainActor () -> PanelDemandContext
     private let onCommandShortcut: @MainActor (PanelCommandShortcut) -> Bool
     private var panel: StatusBarPanel?
     private var globalMonitor: Any?
@@ -89,9 +89,9 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
     private let cornerRadius: CGFloat = Theme.Radius.panel
 
     private let demandCoordinator: MonitoringDemandCoordinator
-    private var sectionTokens: [DemandToken] = []
-    private var currentSelection: DashboardSection = .overview
-    private var pendingOpenSection: DashboardSection?
+    private var panelTokens: [MonitoringModule: DemandToken] = [:]
+    private var currentContext = PanelDemandContext(section: .overview)
+    private var pendingOpenContext: PanelDemandContext?
 
     /// 面板从可见变为关闭时触发一次。Task C.2 用它在历史落盘的 5 分钟节流
     /// 之外补一次低成本 flush；默认 nil，不设置时行为与之前完全一致。
@@ -102,16 +102,19 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
         panel?.isVisible == true
     }
 
+    /// 构造菜单栏弹出面板宿主，按 `PanelDemandContext`（顶层页签 + 磁盘子视角）差量对账采样需求。
     init(
         statusItem: NSStatusItem,
         demandCoordinator: MonitoringDemandCoordinator,
-        initialSelectionProvider: @escaping @MainActor () -> DashboardSection = { .overview },
+        initialContextProvider: @escaping @MainActor () -> PanelDemandContext = {
+            PanelDemandContext(section: .overview)
+        },
         onCommandShortcut: @escaping @MainActor (PanelCommandShortcut) -> Bool = { _ in false },
-        content: @escaping @MainActor (@escaping (DashboardSection) -> Void) -> NSViewController
+        content: @escaping @MainActor (@escaping (PanelDemandContext) -> Void) -> NSViewController
     ) {
         self.statusItem = statusItem
         self.demandCoordinator = demandCoordinator
-        self.initialSelectionProvider = initialSelectionProvider
+        self.initialContextProvider = initialContextProvider
         self.onCommandShortcut = onCommandShortcut
         self.makeContent = content
         super.init()
@@ -125,18 +128,23 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
         }
     }
 
-    /// 直接打开或切换主面板至指定 `section`（供状态栏右键菜单「设置…」等入口使用），精确申请对应 demand 并激活键盘焦点。
-    func open(to section: DashboardSection) {
+    /// 直接打开或切换主面板至指定 `PanelDemandContext`，精确对账对应 demand 并激活键盘焦点。
+    func open(to context: PanelDemandContext) {
         if panel?.isVisible == true {
-            updateSelection(section)
+            updateContext(context)
             if !AppDelegate.isRunningUnderXCTest {
                 NSApp.activate(ignoringOtherApps: true)
             }
             panel?.makeKeyAndOrderFront(nil)
         } else {
-            pendingOpenSection = section
+            pendingOpenContext = context
             show()
         }
+    }
+
+    /// 直接打开或切换主面板至指定 `section`（供状态栏右键菜单「设置…」等入口使用），保留当前磁盘子视角或默认 `.storage`。
+    func open(to section: DashboardSection) {
+        open(to: PanelDemandContext(section: section, diskMode: currentContext.diskMode))
     }
 
     /// 供测试或宿主显式触发与 `Esc` 同路径的取消关闭逻辑。
@@ -166,23 +174,23 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
             globalMonitor = nil
         }
         appearanceObservation = nil
-        releaseSectionTokens()
-        currentSelection = .overview
-        pendingOpenSection = nil
+        releasePanelTokens()
+        currentContext = PanelDemandContext(section: .overview)
+        pendingOpenContext = nil
         if wasVisible {
             onClose?()
         }
     }
 
     private func show() {
-        defer { pendingOpenSection = nil }
+        defer { pendingOpenContext = nil }
         guard let button = statusItem?.button, let buttonWindow = button.window else { return }
 
-        let openingSection = pendingOpenSection ?? initialSelectionProvider()
-        currentSelection = openingSection
-        acquireSectionTokens(for: openingSection)
-        let viewController = makeContent { [weak self] section in
-            self?.updateSelection(section)
+        let openingContext = pendingOpenContext ?? initialContextProvider()
+        currentContext = openingContext
+        reconcilePanelTokens(for: openingContext)
+        let viewController = makeContent { [weak self] context in
+            self?.updateContext(context)
         }
         let size = measureSize(for: viewController)
 
@@ -308,31 +316,42 @@ final class PanelHost: NSObject, MonitoringDemandOwner {
         }
     }
 
-    /// DashboardView 上报 section 切换时的回调。SwiftUI 可能为同一个可见
-    /// section 反复重建 view 并重复上报（这也是不能用 View 结构体做 owner
-    /// 的原因），因此这里对未变化的 section 直接短路，不做无意义的
-    /// 释放再 acquire（那会触发一次不必要的 stop+restart）。
+    /// DashboardView 上报路由上下文切换时的回调。SwiftUI 可能为同一个可见
+    /// 上下文反复重建 view 并重复上报（这也是不能用 View 结构体做 owner
+    /// 的原因），因此这里对未变化的上下文直接短路，不做无意义的释放再申请。
     ///
-    /// 面板已经关闭（`panel == nil`）时也直接忽略：一个已关闭面板对应的
-    /// 旧 DashboardView 理论上不应该还能回调到这里，但防御性地拦一次，
-    /// 避免任何时序缝隙让已关闭面板重新产生 demand。
-    private func updateSelection(_ section: DashboardSection) {
+    /// 面板已经关闭（`panel == nil`）时也直接忽略，避免任何时序缝隙让已关闭面板重新产生 demand。
+    private func updateContext(_ context: PanelDemandContext) {
         guard panel != nil else { return }
-        guard section != currentSelection else { return }
+        guard context != currentContext else { return }
         MetricHelpCoordinator.shared.dismiss()
-        currentSelection = section
-        acquireSectionTokens(for: section)
+        currentContext = context
+        reconcilePanelTokens(for: context)
     }
 
-    private func acquireSectionTokens(for section: DashboardSection) {
-        releaseSectionTokens()
-        sectionTokens = MonitoringDemandBinding.modules(for: section).map { module in
-            demandCoordinator.acquire(module: module, reason: .panel(section), owner: self)
+    /// 差量对账面板当前上下文对应的模块 token：先为新增模块申请 token，再释放退出模块，
+    /// 保持交集模块（如 `Storage <-> Activity` 切换时的 `.disk`）既有 token 不动，消除 `1 -> 0 -> 1` 假重启。
+    private func reconcilePanelTokens(for context: PanelDemandContext) {
+        let targetModules = MonitoringDemandBinding.modules(for: context)
+        let targetSet = Set(targetModules)
+        let existingSet = Set(panelTokens.keys)
+
+        for module in targetModules where !existingSet.contains(module) {
+            panelTokens[module] = demandCoordinator.acquire(
+                module: module,
+                reason: .panel(context.section),
+                owner: self
+            )
+        }
+
+        for module in existingSet.subtracting(targetSet) {
+            panelTokens.removeValue(forKey: module)?.cancel()
         }
     }
 
-    private func releaseSectionTokens() {
-        sectionTokens.forEach { $0.cancel() }
-        sectionTokens = []
+    /// 释放面板当前持有的全部按需采样 token。
+    private func releasePanelTokens() {
+        panelTokens.values.forEach { $0.cancel() }
+        panelTokens.removeAll()
     }
 }

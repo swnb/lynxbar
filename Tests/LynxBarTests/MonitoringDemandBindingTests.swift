@@ -36,17 +36,36 @@ final class MonitoringDemandBindingTests: XCTestCase {
         }
     }
 
-    func testOnlyDiskPanelDemandsDiskActivityAndProcessAttribution() {
+    /// 验证 `.disk` 页签在 `Storage` 与 `Activity` 子视角间严格隔离采样需求：仅 `Activity` 申请 `.diskActivity` 与 `.diskProcessAttribution`。
+    func testOnlyDiskActivityModeDemandsDiskActivityAndProcessAttribution() {
+        XCTAssertEqual(
+            MonitoringDemandBinding.modules(for: PanelDemandContext(section: .disk, diskMode: .storage)),
+            [.disk]
+        )
+        XCTAssertEqual(
+            MonitoringDemandBinding.modules(for: PanelDemandContext(section: .disk, diskMode: .activity)),
+            [.disk, .diskActivity, .diskProcessAttribution]
+        )
+        XCTAssertEqual(
+            MonitoringDemandBinding.modules(for: .disk),
+            [.disk],
+            "仅按 section 查询 `.disk` 时默认对应低开销的 Storage 子视角"
+        )
+
         for section in DashboardSection.allCases {
-            let modules = MonitoringDemandBinding.modules(for: section)
-            XCTAssertEqual(
-                modules.contains(.diskActivity), section == .disk,
-                "\(section) 对磁盘实时活动的需求判定错误"
-            )
-            XCTAssertEqual(
-                modules.contains(.diskProcessAttribution), section == .disk,
-                "\(section) 对磁盘进程归因的需求判定错误"
-            )
+            for diskMode in DiskPanelMode.allCases {
+                let context = PanelDemandContext(section: section, diskMode: diskMode)
+                let modules = MonitoringDemandBinding.modules(for: context)
+                let expectsDiskActivity = section == .disk && diskMode == .activity
+                XCTAssertEqual(
+                    modules.contains(.diskActivity), expectsDiskActivity,
+                    "\(context) 对磁盘实时活动的需求判定错误"
+                )
+                XCTAssertEqual(
+                    modules.contains(.diskProcessAttribution), expectsDiskActivity,
+                    "\(context) 对磁盘进程归因的需求判定错误"
+                )
+            }
         }
     }
 

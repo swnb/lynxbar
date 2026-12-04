@@ -52,14 +52,14 @@ final class PanelHostTests: XCTestCase {
         let demandCoordinator = MonitoringDemandCoordinator()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         defer { NSStatusBar.system.removeStatusItem(item) }
-        var reportSelection: ((DashboardSection) -> Void)?
+        var reportContext: ((PanelDemandContext) -> Void)?
         let host = PanelHost(statusItem: item, demandCoordinator: demandCoordinator) { onChange in
-            reportSelection = onChange
+            reportContext = onChange
             return NSViewController()
         }
 
         host.toggle() // 打开，默认 .overview
-        reportSelection?(.gpu)
+        reportContext?(PanelDemandContext(section: .gpu))
 
         for module in MonitoringDemandBinding.modules(for: .overview)
         where !MonitoringDemandBinding.modules(for: .gpu).contains(module) {
@@ -74,28 +74,23 @@ final class PanelHostTests: XCTestCase {
         XCTAssertEqual(demandCoordinator.demandCount(for: .gpu), 0)
     }
 
-    /// SwiftUI 会为同一个可见 section 反复重建 view 并重复上报；重复上报
-    /// 同一个 section 不应触发额外的 release+acquire（那会造成不必要的
-    /// stop+restart）。这里断言的是「多次上报同一值前后计数不变」——如果
-    /// `updateSelection` 没有 short-circuit，count 不会变成 2（幂等键仍会
-    /// 吸收），但会有一次不必要的 stop/restart 边沿，用计数断言无法直接看到
-    /// 边沿，因此改由 `PanelHostTests` 的兄弟测试
-    /// （`MonitoringDemandBindingTests`/`RemediationCoordinatorTests`）覆盖
-    /// 边沿语义，这里只保证重复上报不会让计数偏离预期值。
+    /// SwiftUI 会为同一个可见上下文反复重建 view 并重复上报；重复上报
+    /// 同一上下文不应触发额外的 release+acquire（那会造成不必要的
+    /// stop+restart）。这里断言多次上报同一值前后计数不变。
     func testRepeatedReportOfTheSameSectionDoesNotDriftDemandCount() {
         let demandCoordinator = MonitoringDemandCoordinator()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         defer { NSStatusBar.system.removeStatusItem(item) }
-        var reportSelection: ((DashboardSection) -> Void)?
+        var reportContext: ((PanelDemandContext) -> Void)?
         let host = PanelHost(statusItem: item, demandCoordinator: demandCoordinator) { onChange in
-            reportSelection = onChange
+            reportContext = onChange
             return NSViewController()
         }
 
         host.toggle()
-        reportSelection?(.overview)
-        reportSelection?(.overview)
-        reportSelection?(.overview)
+        reportContext?(PanelDemandContext(section: .overview))
+        reportContext?(PanelDemandContext(section: .overview))
+        reportContext?(PanelDemandContext(section: .overview))
 
         for module in MonitoringDemandBinding.modules(for: .overview) {
             XCTAssertEqual(demandCoordinator.demandCount(for: module), 1)
@@ -148,37 +143,106 @@ final class PanelHostTests: XCTestCase {
         }
     }
 
-    func testOpenToSpecificSectionAndInitialSelectionProviderAcquireExactDemand() {
+    /// 验证 `initialContextProvider` 与 `open(to:)` 在 Disk `Storage` 与 `Activity` 子视角下精确申请对应 demand。
+    func testOpenToSpecificSectionAndInitialContextProviderAcquireExactDemand() {
         let demandCoordinator = MonitoringDemandCoordinator()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         defer { NSStatusBar.system.removeStatusItem(item) }
-        let sessionState = DashboardSessionState(initialSelection: .disk)
+        let sessionState = DashboardSessionState(initialSelection: .disk, diskPanelMode: .storage)
         let host = PanelHost(
             statusItem: item,
             demandCoordinator: demandCoordinator,
-            initialSelectionProvider: { sessionState.lastContentSection }
+            initialContextProvider: {
+                PanelDemandContext(
+                    section: sessionState.lastContentSection,
+                    diskMode: sessionState.diskPanelMode
+                )
+            }
         ) { _ in
             NSViewController()
         }
 
-        // Opening normally uses initialSelectionProvider (.disk) directly without transient .overview demand
+        // Opening Disk in `.storage` mode acquires `.disk` only (no `.diskActivity` / `.diskProcessAttribution` / `.process`).
         host.toggle()
-        XCTAssertEqual(demandCoordinator.demandCount(for: .diskActivity), 1)
-        XCTAssertEqual(demandCoordinator.demandCount(for: .process), 0)
-
-        // Programmatic open(to: .settings) releases disk demand cleanly
-        host.open(to: .settings)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .disk), 1)
         XCTAssertEqual(demandCoordinator.demandCount(for: .diskActivity), 0)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .diskProcessAttribution), 0)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .process), 0)
+        host.close()
+
+        // Opening Disk in `.activity` mode restores exact activity + attribution demand directly on open.
+        sessionState.diskPanelMode = .activity
+        host.toggle()
+        XCTAssertEqual(demandCoordinator.demandCount(for: .disk), 1)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .diskActivity), 1)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .diskProcessAttribution), 1)
+
+        // Programmatic open(to: .settings) releases disk demand cleanly.
+        host.open(to: .settings)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .disk), 0)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .diskActivity), 0)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .diskProcessAttribution), 0)
 
         host.close()
         XCTAssertFalse(host.isVisible)
 
-        // Programmatic open(to: .settings) while closed opens directly to settings with zero hardware panel demand
+        // Programmatic open(to: .settings) while closed opens directly to settings with zero hardware panel demand.
         sessionState.select(.gpu)
         host.open(to: .settings)
         XCTAssertTrue(host.isVisible)
         XCTAssertEqual(demandCoordinator.demandCount(for: .gpu), 0)
         host.close()
+    }
+
+    /// 验证 `PanelHost` 差量对账在 `Storage <-> Activity <-> Overview` 切换期间不触发共享模块 `.disk` 的 `1 -> 0 -> 1` 假重启。
+    func testDiskModeDiffReconciliationAvoidsSpuriousDiskDrop() {
+        let demandCoordinator = MonitoringDemandCoordinator()
+        var edgesByModule: [MonitoringModule: [Bool]] = [:]
+        demandCoordinator.onDemandChange = { module, isDemanded in
+            edgesByModule[module, default: []].append(isDemanded)
+        }
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer { NSStatusBar.system.removeStatusItem(item) }
+        var reportContext: ((PanelDemandContext) -> Void)?
+        let host = PanelHost(
+            statusItem: item,
+            demandCoordinator: demandCoordinator,
+            initialContextProvider: { PanelDemandContext(section: .disk, diskMode: .storage) }
+        ) { onChange in
+            reportContext = onChange
+            return NSViewController()
+        }
+
+        host.toggle()
+        XCTAssertEqual(edgesByModule[.disk], [true])
+        XCTAssertNil(edgesByModule[.diskActivity])
+        XCTAssertNil(edgesByModule[.diskProcessAttribution])
+
+        // 切至 Activity：新增 `.diskActivity` 与 `.diskProcessAttribution`，`.disk` 保持既有 token 不抖动。
+        reportContext?(PanelDemandContext(section: .disk, diskMode: .activity))
+        XCTAssertEqual(edgesByModule[.disk], [true])
+        XCTAssertEqual(edgesByModule[.diskActivity], [true])
+        XCTAssertEqual(edgesByModule[.diskProcessAttribution], [true])
+
+        // 切回 Storage：释放活动与进程归因，`.disk` 仍保持不断档。
+        reportContext?(PanelDemandContext(section: .disk, diskMode: .storage))
+        XCTAssertEqual(edgesByModule[.disk], [true])
+        XCTAssertEqual(edgesByModule[.diskActivity], [true, false])
+        XCTAssertEqual(edgesByModule[.diskProcessAttribution], [true, false])
+
+        // 切至 Overview（同样依赖 `.disk`）：`.disk` 仍零抖动。
+        reportContext?(PanelDemandContext(section: .overview, diskMode: .storage))
+        XCTAssertEqual(edgesByModule[.disk], [true])
+        XCTAssertEqual(demandCoordinator.demandCount(for: .disk), 1)
+        XCTAssertEqual(demandCoordinator.demandCount(for: .cpu), 1)
+
+        // 关闭面板：全部模块干净归零。
+        host.close()
+        XCTAssertEqual(edgesByModule[.disk], [true, false])
+        for module in MonitoringModule.allCases {
+            XCTAssertEqual(demandCoordinator.demandCount(for: module), 0)
+        }
     }
 
     func testKeyDownEscapeAndCapsLockOrNumpadCommandShortcutsWorkReliably() throws {

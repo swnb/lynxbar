@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 磁盘面板双子视角：将低频空间管理（`Storage`）与按需实时读写排查（`Activity`）清晰分流，避免单屏卡片与双时间轴互相干扰。
-enum DiskPanelMode: String, CaseIterable, Hashable {
+enum DiskPanelMode: String, CaseIterable, Hashable, Sendable {
     case storage = "Storage"
     case activity = "Activity"
 }
