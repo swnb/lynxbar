@@ -61,7 +61,8 @@ xcodegen generate && open LynxBar.xcodeproj
 ├── Casks/
 │   └── lynxbar.rb        # Homebrew cask definition
 ├── scripts/
-│   └── release.sh        # Local DMG archive, notarization, and stapling helper
+│   ├── release.sh        # Local DMG archive, notarization, and stapling helper
+│   └── render-cask.py    # Homebrew Cask generator and syntax validator
 ├── docs/
 │   ├── architecture/     # Core V2 architecture and AI quota design baseline
 │   ├── development/      # Developer guides
@@ -148,3 +149,40 @@ plutil -lint \
 ## 7. Extending AI Quota Providers
 
 See [Contributing Guide — Adding a New `AIUsageProvider`](../../CONTRIBUTING.md#adding-a-new-aiusageprovider) for the protocol, demand gating, localization, and offline testing checklist.
+
+---
+
+## 8. Homebrew Cask release automation
+
+When `.github/workflows/release.yml` publishes a stable release (any `vMAJOR.MINOR.PATCH` version without a prerelease hyphen), it validates and syncs `Casks/lynxbar.rb` automatically.
+
+1. Before creating the GitHub Release, the `release` job runs `scripts/render-cask.py --sha256-from-sums dist/SHA256SUMS.txt --verify-ruby`. It selects `-universal.dmg` without a `postflight` block for Developer ID signed builds, and `-universal-unsigned.dmg` with the `xattr -cr` `postflight` block for unsigned builds.
+2. After the release publishes, the `sync-homebrew-cask` job updates `Casks/lynxbar.rb` on `swnb/lynxbar` (`main`) and in the Homebrew tap repository. Both updates pass `--skip-if-older` so backport releases never overwrite a newer Cask version. If branch protection blocks the push to `swnb/lynxbar` `main`, the job emits a warning and continues syncing the tap repository.
+
+### GitHub Actions configuration
+
+Configure these repository settings in `swnb/lynxbar` to enable tap syncing:
+
+- **`HOMEBREW_TAP_TOKEN` (required secret for tap sync).** A fine-grained personal access token with `Contents: Read and write` permission on `swnb/homebrew-tap`. When this secret is unset, the workflow skips tap sync with a notice.
+- **`HOMEBREW_TAP_REPO` (optional repository variable).** Target tap repository in `OWNER/REPO` format. Defaults to `swnb/homebrew-tap`.
+
+### Local Cask rendering
+
+Run `scripts/render-cask.py` locally to preview or regenerate `Casks/lynxbar.rb`:
+
+```sh
+# Render from a local SHA256SUMS.txt and verify Ruby syntax
+python3 scripts/render-cask.py \
+  --version 0.3.0 \
+  --sha256-from-sums dist/SHA256SUMS.txt \
+  --unsigned \
+  --output Casks/lynxbar.rb \
+  --verify-ruby
+
+# Preview a Developer ID signed Cask on stdout
+python3 scripts/render-cask.py \
+  --version 0.4.0 \
+  --sha256 <64-char-lowercase-sha256> \
+  --signed \
+  --verify-ruby
+```
