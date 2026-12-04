@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-04
+
+### Added
+- **Top-Bar More Actions Menu (`⋯`)**: Added a compact overflow menu button next to Settings in `DashboardHeader` exposing one-click `About LynxBar`, `Report Issue…` (with a subtle indicator dot when a prior abnormal exit is detected), and `Quit LynxBar`.
+- **Local-First Diagnostics & Crash Collector (`AppDiagnostics`, Zero Telemetry)**:
+  - Subscribed to native `MetricKit` (`MXMetricManagerSubscriber`) crash, hang, CPU, and disk-write diagnostics alongside a `Clean Exit Sentinel` and local `LynxBar*.ips` crash header scanner, storing up to 10 sanitized incident summaries in a local ring buffer (`~/Library/Application Support/LynxBar/Diagnostics/`).
+  - Added live `task_vm_info` self-memory/uptime reporting, active monitoring module summaries, sanitized current-process `OSLogStore` recent error log collection (`DiagnosticSanitizer`), a 60-second `512 MB` high-water memory watchdog that safely evicts hidden Disk Cleanup caches, and one-click `Export…` in `Report Issue…` outputting a redacted `.txt` diagnostic bundle with a versioned JSON `DiagnosticReportPayload`.
+
+### Fixed
+- **Disk Cleanup Multi-GB Memory Explosion (`FastDiskScanner` & `DiskCleanupStudioViewModel`)**:
+  - Replaced unbounded full-filesystem `SpaceTreeNode` retention with a strictly bounded tree (`maxRetainedDepth = 4`, `maxRetainedDirectoryNodes = 15_000`, `maxRetainedFileNodes = 40_000`, `maxDirectFilesPerDirectory = 100`, opaque `.app`/`.framework`/`.xcarchive` bundle rollup, and on-demand `URL` derivation) while keeping exact recursive byte/item totals, top-500 large-file discovery, and seamless on-demand drill-down for truncated deep folders.
+  - Eliminated 2x copy-on-write materialization spikes and double-tree retention on same-root refresh, cancelled inactive mode scans on tab switch, switched `Analyze` and `Purge` lists to `LazyVStack`, and immediately released all cached scan trees and candidate lists when the Disk Cleanup window closes.
+- **Long-Window Chart Revision Accumulation & 60 FPS Rebuild Churn**:
+  - Compacted superseded historical bucket revisions and synthetic hold anchors in `ContinuousChartPlayback.prune(before:)` with a hard ceiling (`1,200` samples) and range-appropriate `TimelineView` frame intervals (`1m`: 60 FPS, `1h`: 15 FPS, `5h/1d/1w`: 10 FPS).
+  - Decoupled `NetworkThroughputChart`'s static Swift Charts shell from curve playback redraws so axes only animate during active Y-scale transitions.
+- **Kernel Handle, Accessory Adapter, Subprocess & AI Session Leaks**:
+  - Paired all `mach_host_self()` calls in `CPUProvider` and `MemoryProvider` with `mach_port_deallocate`, and fixed the early-return `IOIteratorNext` IOKit handle leak in `DiskActivityProvider.inspectWholeMediaChild`.
+  - Wrapped `PairedAppleDeviceAdapter` `CFRunLoop` worker callbacks in `autoreleasepool` and fixed the `AMDCreateDeviceList` use-after-free lifetime bug.
+  - Fixed the strong `Timer` retain cycle in `StandardBLEBatteryAdapter`, released disconnected `CBPeripheral` handles with a 64-entry cap on inactive records, and migrated `GameControllerAdapter` session IDs to weak-key `NSMapTable` so disconnected `GCController` instances deallocate cleanly.
+  - Added a 5-second timeout (`SIGTERM -> SIGKILL`), explicit pipe cleanup, and 4 MB stdout cap to `NetworkProcessProvider` (`nettop`) plus task cancellation in `NetworkViewModel`; capped `CleanupCommandRunner.runReadOnlyCapture` stdout at 4 MB; and shut down persistent Antigravity CLI sessions when stopping AI sampling or disabling Antigravity.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added
