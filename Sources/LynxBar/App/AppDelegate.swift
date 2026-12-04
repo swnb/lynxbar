@@ -230,7 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                     if let root = visualQACleanupRoot(), qaMode == .analyze {
                         diskCleanup.viewModel.scanAnalyze(at: root)
                     } else if let root = visualQACleanupRoot(), qaMode == .purge {
-                        diskCleanup.viewModel.addWorkspaceRoot(root)
+                        diskCleanup.viewModel.scanPurgeEphemeral(roots: [root])
                     }
                     if let window = NSApp.windows.first(where: {
                         $0.title == NSLocalizedString(
@@ -423,8 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 thermal,
                 accessoryPower,
                 aiUsage,
-                processRemediationCoordinator,
-                diskCleanup
+                processRemediationCoordinator
             ] onContextChange in
             NSHostingController(rootView: DashboardView(
                 cpu: cpu,
@@ -439,8 +438,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 aiUsage: aiUsage,
                 sessionState: self?.sessionState,
                 onContextChange: onContextChange,
-                openDiskCleanup: { [weak diskCleanup] mode in
-                    diskCleanup?.showWindow(mode: mode)
+                openDiskCleanup: { [weak self] mode in
+                    self?.openDiskCleanup(mode: mode)
                 },
                 openAbout: { [weak self] in self?.openAbout() },
                 openReportIssue: { [weak self] in self?.openReportIssue() },
@@ -511,6 +510,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         guard isHistoryLoaded else { return }
         sessionState.select(.settings)
         panelHost?.open(to: .settings)
+    }
+
+    /// 打开独立的磁盘清理窗口，先收起状态栏弹出面板避免窗口层级遮挡。
+    private func openDiskCleanup(mode: DiskCleanupMode = .clean) {
+        panelHost?.close()
+        diskCleanup.showWindow(mode: mode)
     }
 
     /// 打开独立的「报告问题（GitHub Issue）」窗口，先收起状态栏弹出面板避免窗口层级遮挡。
@@ -709,8 +714,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 aiUsage: aiUsage,
                 sessionState: qaSessionState,
                 initialSelection: selection,
-                openDiskCleanup: { [weak diskCleanup] mode in
-                    diskCleanup?.showWindow(mode: mode)
+                openDiskCleanup: { [weak self] mode in
+                    self?.openDiskCleanup(mode: mode)
                 },
                 openAbout: { [weak self] in self?.openAbout() },
                 openReportIssue: { [weak self] in self?.openReportIssue() },

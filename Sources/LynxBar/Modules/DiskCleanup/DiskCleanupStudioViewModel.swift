@@ -103,7 +103,11 @@ final class DiskCleanupStudioViewModel: ObservableObject {
     @Published private(set) var uninstallApps: [InstalledAppCandidate] = []
     @Published private(set) var isScanningUninstall = false
     @Published private(set) var hasScannedUninstall = false
-    @Published var uninstallSearchText: String = ""
+    @Published var uninstallSearchText: String = "" {
+        didSet {
+            syncUninstallSelectionToFilter()
+        }
+    }
     @Published private(set) var selectedUninstallAppID: String?
     @Published var selectedUninstallURLs: Set<URL> = []
 
@@ -131,16 +135,22 @@ final class DiskCleanupStudioViewModel: ObservableObject {
     private let fileRevealer: any DiskCleanupFileRevealing
     private let settings: Settings
     private let runningBundleIDsProvider: @Sendable () -> Set<String>
+    private let runningAppNamesProvider: @Sendable () -> Set<String>
     private let freeSpaceProvider: @Sendable () async -> (name: String, freeBytes: UInt64?)
     private let fullDiskAccessProvider: @Sendable () -> Bool
     private let onCapacityChanged: (@MainActor () -> Void)?
     private let now: @Sendable () -> Date
 
-    private var scanEvidenceVersion = UUID()
+    private var scanEvidenceVersions: [DiskCleanupMode: UUID] = [:]
+    private var executionGeneration = UUID()
+    private var analyzeScanGeneration = UUID()
+    private var activePreparedPlanID: UUID?
     private var cleanScanTask: Task<Void, Never>?
     private var purgeScanTask: Task<Void, Never>?
     private var analyzeScanTask: Task<Void, Never>?
     private var uninstallScanTask: Task<Void, Never>?
+    private var prepareTask: Task<Void, Never>?
+    private var pickerTask: Task<Void, Never>?
     private var executionTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
 
@@ -157,6 +167,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         fileRevealer: any DiskCleanupFileRevealing,
         settings: Settings = .shared,
         runningBundleIDsProvider: (@Sendable () -> Set<String>)? = nil,
+        runningAppNamesProvider: (@Sendable () -> Set<String>)? = nil,
         freeSpaceProvider: (@Sendable () async -> (name: String, freeBytes: UInt64?))? = nil,
         fullDiskAccessProvider: (@Sendable () -> Bool)? = nil,
         onCapacityChanged: (@MainActor () -> Void)? = nil,
@@ -167,8 +178,30 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         self.scanner = scanner
         self.catalog = catalog ?? CleanupCatalog(homeURL: standardizedHome, scanner: scanner)
         self.commandRunner = commandRunner
+        let injectedBundleProvider = runningBundleIDsProvider != nil
         self.runningBundleIDsProvider = runningBundleIDsProvider ?? {
             Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        }
+        if let runningAppNamesProvider {
+            self.runningAppNamesProvider = runningAppNamesProvider
+        } else if injectedBundleProvider {
+            self.runningAppNamesProvider = { [] }
+        } else {
+            self.runningAppNamesProvider = {
+                var names = Set<String>()
+                for app in NSWorkspace.shared.runningApplications {
+                    if let localized = app.localizedName, !localized.isEmpty {
+                        names.insert(localized)
+                    }
+                    if let execName = app.executableURL?.lastPathComponent, !execName.isEmpty {
+                        names.insert(execName)
+                    }
+                    if let bundleName = app.bundleURL?.deletingPathExtension().lastPathComponent, !bundleName.isEmpty {
+                        names.insert(bundleName)
+                    }
+                }
+                return names
+            }
         }
         self.uninstallInspector = uninstallInspector ?? AppUninstallInspector(
             homeURL: standardizedHome,
@@ -209,7 +242,17 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             .store(in: &cancellables)
         settings.$diskCleanupWorkspaceRoots
             .sink { [weak self] roots in
-                self?.workspaceRoots = roots
+                guard let self else { return }
+                self.workspaceRoots = roots
+                if roots.isEmpty {
+                    self.purgeScanTask?.cancel()
+                    self.purgeScanTask = nil
+                    self.purgeItems = []
+                    self.selectedPurgeIDs = []
+                    self.hasScannedPurge = false
+                    self.isScanningPurge = false
+                    self.bumpEvidenceVersion(for: .purge)
+                }
             }
             .store(in: &cancellables)
     }
@@ -391,6 +434,9 @@ final class DiskCleanupStudioViewModel: ObservableObject {
 
     /// Switches active Studio mode and triggers an initial read-only scan if that mode has not yet scanned.
     func switchMode(to newMode: DiskCleanupMode, autoScan: Bool = true) {
+        if newMode != .analyze {
+            DiskCleanupQuickLookCoordinator.shared.dismissIfVisible()
+        }
         mode = newMode
         refreshPrimaryDiskFreeSpace()
         hasFullDiskAccess = fullDiskAccessProvider()
@@ -443,23 +489,37 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         }
     }
 
-    /// Cancels all in-flight scans and any active cleanup execution (invoked on window close or Stop).
+    /// Cancels all in-flight scans, pending plans, pickers, Quick Look, and active execution state (invoked on window close).
     func cancelActiveWork() {
+        executionGeneration = UUID()
+        analyzeScanGeneration = UUID()
         cleanScanTask?.cancel()
         purgeScanTask?.cancel()
         analyzeScanTask?.cancel()
         uninstallScanTask?.cancel()
+        prepareTask?.cancel()
+        pickerTask?.cancel()
         executionTask?.cancel()
         cleanScanTask = nil
         purgeScanTask = nil
         analyzeScanTask = nil
         uninstallScanTask = nil
+        prepareTask = nil
+        pickerTask = nil
         executionTask = nil
+        cancelPendingPlan()
+        DiskCleanupQuickLookCoordinator.shared.dismissIfVisible()
         isScanningClean = false
         isScanningPurge = false
         isScanningAnalyze = false
         isScanningUninstall = false
+        analyzeProgress = nil
         isExecuting = false
+        showExecutionOverlay = false
+        activeTaskID = nil
+        liveTaskStates = []
+        lastBatchResult = nil
+        capacityVerification = nil
     }
 
     // MARK: - Mode 1: Clean Actions
@@ -471,6 +531,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         executionErrorMessage = nil
         let whitelist = whitelistPaths
         let running = runningBundleIDsProvider()
+        let runningNames = runningAppNamesProvider()
         let catalog = self.catalog
         let runner = self.commandRunner
         let home = self.homeURL
@@ -483,6 +544,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             let result = await catalog.discoverCleanCandidates(
                 whitelistPaths: whitelist,
                 runningBundleIDs: running,
+                runningAppNames: runningNames,
                 toolProbes: resolvedProbes
             )
             guard !Task.isCancelled, let self else { return }
@@ -490,7 +552,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             self.cleanInaccessibleCount = result.inaccessibleDirectoryCount
             self.hasScannedClean = true
             self.isScanningClean = false
-            self.scanEvidenceVersion = UUID()
+            self.bumpEvidenceVersion(for: .clean)
             // Preserve valid selections; never auto-select caution/review items.
             let validIDs = Set(result.items.filter(\.isSelectable).map(\.id))
             self.selectedCleanIDs = self.selectedCleanIDs.intersection(validIDs)
@@ -531,10 +593,20 @@ final class DiskCleanupStudioViewModel: ObservableObject {
 
     /// Opens a folder picker to register a new developer workspace root for `Purge` mode.
     func pickAndAddWorkspaceRoot() {
-        Task { [weak self] in
-            guard let self, let url = await self.directoryPicker.chooseDirectory() else { return }
+        guard !isExecuting && !showExecutionOverlay else { return }
+        pickerTask?.cancel()
+        pickerTask = Task { [weak self] in
+            guard let self else { return }
+            let url = await self.directoryPicker.chooseDirectory()
+            guard !Task.isCancelled, !self.isExecuting, !self.showExecutionOverlay, let url else { return }
             self.addWorkspaceRoot(url)
         }
+    }
+
+    /// Scans ephemeral workspace roots for Purge mode (e.g. visual QA) without persisting to `Settings` / `UserDefaults`.
+    func scanPurgeEphemeral(roots: [URL]) {
+        workspaceRoots = roots.map { $0.standardizedFileURL.path }
+        scanPurge()
     }
 
     /// Adds a workspace root path to `Settings.diskCleanupWorkspaceRoots` and triggers a `Purge` scan.
@@ -594,7 +666,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             self.purgeInaccessibleCount = result.inaccessibleDirectoryCount
             self.hasScannedPurge = true
             self.isScanningPurge = false
-            self.scanEvidenceVersion = UUID()
+            self.bumpEvidenceVersion(for: .purge)
             let validIDs = Set(result.items.map(\.id))
             self.selectedPurgeIDs = self.selectedPurgeIDs.intersection(validIDs)
         }
@@ -625,8 +697,12 @@ final class DiskCleanupStudioViewModel: ObservableObject {
 
     /// Prompts the user to pick a custom directory to analyze with `FastDiskScanner`.
     func pickAndScanAnalyzeRoot() {
-        Task { [weak self] in
-            guard let self, let url = await self.directoryPicker.chooseDirectory() else { return }
+        guard !isExecuting && !showExecutionOverlay else { return }
+        pickerTask?.cancel()
+        pickerTask = Task { [weak self] in
+            guard let self else { return }
+            let url = await self.directoryPicker.chooseDirectory()
+            guard !Task.isCancelled, !self.isExecuting, !self.showExecutionOverlay, let url else { return }
             self.scanAnalyze(at: url)
         }
     }
@@ -634,7 +710,14 @@ final class DiskCleanupStudioViewModel: ObservableObject {
     /// Starts a streaming `getattrlistbulk(2)` tree scan rooted at `url`.
     func scanAnalyze(at url: URL) {
         analyzeScanTask?.cancel()
+        let generation = UUID()
+        analyzeScanGeneration = generation
         let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
+        if canonical != analyzeRootURL {
+            analyzeTreeRoot = nil
+            analyzeLargeFiles = []
+            hasScannedAnalyze = false
+        }
         analyzeRootURL = canonical
         analyzeCurrentDirectoryURL = canonical
         analyzeErrorMessage = nil
@@ -649,7 +732,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         analyzeScanTask = Task { [weak self] in
             do {
                 for try await event in scanner.scanTree(at: canonical, now: currentDate) {
-                    guard !Task.isCancelled, let self else { return }
+                    guard !Task.isCancelled, let self, self.analyzeScanGeneration == generation else { return }
                     switch event {
                     case .progress(let progress):
                         self.analyzeProgress = progress
@@ -662,13 +745,13 @@ final class DiskCleanupStudioViewModel: ObservableObject {
                         self.analyzeProgress = nil
                         self.hasScannedAnalyze = true
                         self.isScanningAnalyze = false
-                        self.scanEvidenceVersion = UUID()
+                        self.bumpEvidenceVersion(for: .analyze)
                     }
                 }
             } catch is CancellationError {
                 return
             } catch {
-                guard let self else { return }
+                guard !Task.isCancelled, let self, self.analyzeScanGeneration == generation else { return }
                 self.analyzeErrorMessage = error.localizedDescription
                 self.isScanningAnalyze = false
                 self.analyzeProgress = nil
@@ -766,16 +849,29 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             self.uninstallApps = apps
             self.hasScannedUninstall = true
             self.isScanningUninstall = false
-            self.scanEvidenceVersion = UUID()
-            if let existingID = self.selectedUninstallAppID,
-               let match = apps.first(where: { $0.id == existingID }) {
-                self.selectUninstallApp(match)
-            } else if let first = apps.first {
-                self.selectUninstallApp(first)
-            } else {
-                self.selectedUninstallAppID = nil
-                self.selectedUninstallURLs = []
+            self.bumpEvidenceVersion(for: .uninstall)
+            self.syncUninstallSelectionToFilter()
+        }
+    }
+
+    /// Keeps `selectedUninstallAppID` and `selectedUninstallURLs` synchronized with `filteredUninstallApps`.
+    private func syncUninstallSelectionToFilter() {
+        let filtered = filteredUninstallApps
+        if let existingID = selectedUninstallAppID,
+           let match = filtered.first(where: { $0.id == existingID }) {
+            let validURLs = Set([match.bundleURL] + match.relatedItems.map(\.url))
+            if match.isRunning {
+                selectedUninstallURLs = []
+            } else if selectedUninstallURLs.isEmpty || !selectedUninstallURLs.isSubset(of: validURLs) {
+                selectUninstallApp(match)
             }
+            return
+        }
+        if let first = filtered.first {
+            selectUninstallApp(first)
+        } else {
+            selectedUninstallAppID = nil
+            selectedUninstallURLs = []
         }
     }
 
@@ -805,7 +901,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
 
     // MARK: - Whitelist, Finder Reveal & System Actions
 
-    /// Permanently adds a path to the user whitelist and drops it from current candidate lists and selections.
+    /// Permanently adds a path to the user whitelist and removes or trims matching targets across Clean, Purge, and Uninstall.
     func addToWhitelist(_ url: URL) {
         let normalized = ProtectedPathGuard.normalizedPath(url.path, homeURL: homeURL)
         guard !normalized.isEmpty else { return }
@@ -814,27 +910,155 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         settings.diskCleanupWhitelistPaths = next
         whitelistPaths = settings.diskCleanupWhitelistPaths
 
-        cleanItems.removeAll { item in
-            guard let primary = item.primaryURL else { return false }
-            return ProtectedPathGuard.isWhitelisted(primary, whitelistPaths: whitelistPaths, homeURL: homeURL)
+        var trimmedMultiURLCleanItem = false
+        cleanItems = cleanItems.compactMap { item in
+            switch item.strategy {
+            case .moveToTrash(let urls, let kind):
+                let remaining = urls.filter {
+                    !ProtectedPathGuard.isWhitelisted($0, whitelistPaths: whitelistPaths, homeURL: homeURL)
+                }
+                if remaining.isEmpty {
+                    return nil
+                }
+                if remaining.count < urls.count {
+                    trimmedMultiURLCleanItem = true
+                    return CleanupCandidateItem(
+                        id: item.id,
+                        ruleID: item.ruleID,
+                        mode: item.mode,
+                        groupKey: item.groupKey,
+                        title: item.title,
+                        subtitle: remaining.first.map {
+                            ProtectedPathGuard.abbreviatedPath($0.path, homeURL: homeURL)
+                        } ?? item.subtitle,
+                        primaryURL: remaining.first,
+                        relatedURLs: remaining,
+                        estimatedBytes: item.estimatedBytes,
+                        itemCount: item.itemCount,
+                        lastModifiedAt: item.lastModifiedAt,
+                        risk: item.risk,
+                        strategy: .moveToTrash(urls: remaining, kind: kind),
+                        isProtectedActive: item.isProtectedActive,
+                        notesKey: item.notesKey
+                    )
+                }
+                return item
+            case .managedCommand, .informationalOnly:
+                if let primary = item.primaryURL,
+                   ProtectedPathGuard.isWhitelisted(primary, whitelistPaths: whitelistPaths, homeURL: homeURL) {
+                    return nil
+                }
+                return item
+            }
         }
-        purgeItems.removeAll { item in
-            guard let primary = item.primaryURL else { return false }
-            return ProtectedPathGuard.isWhitelisted(primary, whitelistPaths: whitelistPaths, homeURL: homeURL)
+
+        purgeItems = purgeItems.compactMap { item in
+            if let projectPath = item.notesKey,
+               ProtectedPathGuard.isWhitelisted(
+                   URL(fileURLWithPath: projectPath, isDirectory: true),
+                   whitelistPaths: whitelistPaths,
+                   homeURL: homeURL
+               ) {
+                return nil
+            }
+            if case .moveToTrash(let urls, let kind) = item.strategy {
+                let remaining = urls.filter {
+                    !ProtectedPathGuard.isWhitelisted($0, whitelistPaths: whitelistPaths, homeURL: homeURL)
+                }
+                if remaining.isEmpty {
+                    return nil
+                }
+                if remaining.count < urls.count {
+                    return CleanupCandidateItem(
+                        id: item.id,
+                        ruleID: item.ruleID,
+                        mode: item.mode,
+                        groupKey: item.groupKey,
+                        title: item.title,
+                        subtitle: remaining.map(\.lastPathComponent).joined(separator: " · "),
+                        primaryURL: remaining.first,
+                        relatedURLs: remaining,
+                        estimatedBytes: item.estimatedBytes,
+                        itemCount: item.itemCount,
+                        lastModifiedAt: item.lastModifiedAt,
+                        risk: item.risk,
+                        strategy: .moveToTrash(urls: remaining, kind: kind),
+                        isProtectedActive: item.isProtectedActive,
+                        notesKey: item.notesKey
+                    )
+                }
+            }
+            return item
         }
+
+        uninstallApps = uninstallApps.compactMap { app in
+            if ProtectedPathGuard.isWhitelisted(app.bundleURL, whitelistPaths: whitelistPaths, homeURL: homeURL) {
+                return nil
+            }
+            let remainingRelated = app.relatedItems.filter {
+                !ProtectedPathGuard.isWhitelisted($0.url, whitelistPaths: whitelistPaths, homeURL: homeURL)
+            }
+            if remainingRelated.count == app.relatedItems.count {
+                return app
+            }
+            return InstalledAppCandidate(
+                id: app.id,
+                bundleURL: app.bundleURL,
+                bundleID: app.bundleID,
+                displayName: app.displayName,
+                version: app.version,
+                bundleBytes: app.bundleBytes,
+                relatedItems: remainingRelated,
+                isRunning: app.isRunning
+            )
+        }
+        selectedUninstallURLs = selectedUninstallURLs.filter {
+            !ProtectedPathGuard.isWhitelisted($0, whitelistPaths: whitelistPaths, homeURL: homeURL)
+        }
+        syncUninstallSelectionToFilter()
+
         let cleanValid = Set(cleanItems.map(\.id))
         selectedCleanIDs = selectedCleanIDs.intersection(cleanValid)
         let purgeValid = Set(purgeItems.map(\.id))
         selectedPurgeIDs = selectedPurgeIDs.intersection(purgeValid)
+
+        bumpEvidenceVersion(for: .clean)
+        bumpEvidenceVersion(for: .purge)
+        bumpEvidenceVersion(for: .uninstall)
+
+        if trimmedMultiURLCleanItem && !isExecuting && !showExecutionOverlay {
+            scanClean()
+        }
     }
 
-    /// Removes a path from the user whitelist.
+    /// Removes a path from the user whitelist, invalidates cached scan flags, and rescans the active mode when idle.
     func removeFromWhitelist(_ path: String) {
         let next = settings.diskCleanupWhitelistPaths.filter {
             $0.caseInsensitiveCompare(path) != .orderedSame
         }
         settings.diskCleanupWhitelistPaths = next
         whitelistPaths = settings.diskCleanupWhitelistPaths
+
+        hasScannedClean = false
+        hasScannedPurge = false
+        hasScannedUninstall = false
+        bumpEvidenceVersion(for: .clean)
+        bumpEvidenceVersion(for: .purge)
+        bumpEvidenceVersion(for: .uninstall)
+
+        guard !isExecuting && !showExecutionOverlay else { return }
+        switch mode {
+        case .clean:
+            scanClean()
+        case .purge:
+            if !workspaceRoots.isEmpty {
+                scanPurge()
+            }
+        case .uninstall:
+            scanUninstall()
+        case .analyze:
+            break
+        }
     }
 
     /// Reveals `url` in Finder via the single `DiskCleanupFileRevealing` boundary.
@@ -856,22 +1080,26 @@ final class DiskCleanupStudioViewModel: ObservableObject {
 
     /// Prepares a one-time `PreparedStudioCleanupPlan` for the active mode's current selection.
     func prepareCleanupFromCurrentSelection() {
-        guard !isExecuting else { return }
+        guard !isExecuting && !showExecutionOverlay else { return }
         executionErrorMessage = nil
         let built = buildTasksForCurrentMode()
         guard !built.tasks.isEmpty else { return }
+
+        prepareTask?.cancel()
+        cancelPendingPlan()
 
         let hasCmd = built.tasks.contains {
             if case .managedCommand = $0.action { return true }
             return false
         }
         let risk: RemediationRisk = hasCmd ? .disruptive : .recoverable
-        let evidence = scanEvidenceVersion
-        let selectionID = UUID()
         let activeMode = mode
+        let evidence = evidenceVersion(for: activeMode)
+        let selectionID = UUID()
         let currentDate = now()
+        let prepareGeneration = executionGeneration
 
-        Task { [weak self] in
+        prepareTask = Task { [weak self] in
             guard let self else { return }
             let prepared = await self.coordinator.prepare(
                 kind: .diskReclamation,
@@ -880,6 +1108,14 @@ final class DiskCleanupStudioViewModel: ObservableObject {
                 risk: risk,
                 now: currentDate
             )
+            guard !Task.isCancelled,
+                  self.executionGeneration == prepareGeneration,
+                  !self.isExecuting,
+                  !self.showExecutionOverlay else {
+                try? await self.coordinator.cancel(preparedID: prepared.id)
+                return
+            }
+            self.activePreparedPlanID = prepared.id
             self.pendingPlan = PreparedStudioCleanupPlan(
                 remediation: prepared,
                 mode: activeMode,
@@ -890,26 +1126,33 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         }
     }
 
-    /// Cancels the currently pending confirmation sheet.
+    /// Cancels the currently pending confirmation sheet (including Esc/swipe dismissals where `pendingPlan` was already cleared).
     func cancelPendingPlan() {
-        guard let plan = pendingPlan else { return }
+        let planID = pendingPlan?.id ?? activePreparedPlanID
         pendingPlan = nil
+        activePreparedPlanID = nil
+        guard let planID else { return }
         Task { [coordinator] in
-            try? await coordinator.cancel(preparedID: plan.id)
+            try? await coordinator.cancel(preparedID: planID)
         }
     }
 
     /// Confirms the prepared plan via `RemediationCoordinator`, executes Trash + commands with live logs, and verifies capacity.
     func confirmAndExecutePendingPlan() {
+        DiskCleanupQuickLookCoordinator.shared.dismissIfVisible()
         guard let plan = pendingPlan, !isExecuting else { return }
         pendingPlan = nil
+        activePreparedPlanID = nil
         executionErrorMessage = nil
         lastBatchResult = nil
         capacityVerification = nil
         isExecuting = true
-        showExecutionOverlay = true
 
-        liveTaskStates = plan.tasks.map { task in
+        let runGeneration = UUID()
+        executionGeneration = runGeneration
+        let liveEvidenceVersion = evidenceVersion(for: plan.mode)
+
+        let initialTaskStates = plan.tasks.map { task in
             let isCmd: Bool
             if case .managedCommand = task.action { isCmd = true } else { isCmd = false }
             return StudioLiveTaskState(
@@ -932,23 +1175,41 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         let currentDate = now()
 
         executionTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, self.executionGeneration == runGeneration else { return }
             let permit: RemediationExecutionPermit
             do {
                 permit = try await coordinator.confirm(
                     preparedID: plan.id,
-                    evidenceVersion: plan.remediation.evidenceVersion,
+                    evidenceVersion: liveEvidenceVersion,
                     selectionID: plan.selectionID,
                     risk: plan.requiredRisk,
                     now: currentDate
                 )
             } catch {
+                guard self.executionGeneration == runGeneration else { return }
                 self.isExecuting = false
+                self.showExecutionOverlay = false
+                self.activeTaskID = nil
+                self.liveTaskStates = []
                 self.executionErrorMessage = error.localizedDescription
                 return
             }
 
+            guard self.executionGeneration == runGeneration else {
+                try? await coordinator.beginVerification(permit)
+                try? await coordinator.finish(permit, completion: .cancelled)
+                return
+            }
+
+            self.liveTaskStates = initialTaskStates
+            self.showExecutionOverlay = true
+
             let beforeSpace = await freeProvider().freeBytes
+            guard self.executionGeneration == runGeneration else {
+                try? await coordinator.beginVerification(permit)
+                try? await coordinator.finish(permit, completion: .cancelled)
+                return
+            }
 
             let batchResult: StudioCleanupBatchResult
             do {
@@ -957,32 +1218,43 @@ final class DiskCleanupStudioViewModel: ObservableObject {
                     permit: permit
                 ) { [weak self] event in
                     await MainActor.run {
-                        self?.applyExecutionEvent(event)
+                        guard let self, self.executionGeneration == runGeneration else { return }
+                        self.applyExecutionEvent(event)
                     }
                 }
             } catch {
-                self.isExecuting = false
-                self.executionErrorMessage = error.localizedDescription
                 try? await coordinator.beginVerification(permit)
                 try? await coordinator.finish(permit, completion: .failed)
+                guard self.executionGeneration == runGeneration else { return }
+                self.isExecuting = false
+                self.showExecutionOverlay = false
+                self.activeTaskID = nil
+                self.executionErrorMessage = error.localizedDescription
                 return
             }
 
             try? await coordinator.beginVerification(permit)
             let afterInfo = await freeProvider()
+            try? await coordinator.finish(permit, completion: batchResult.completion)
+
+            guard self.executionGeneration == runGeneration else { return }
             self.primaryDiskName = afterInfo.name
             self.primaryDiskFreeBytes = afterInfo.freeBytes
             self.capacityVerification = DiskCapacityVerification(
                 beforeBytes: beforeSpace,
                 afterBytes: afterInfo.freeBytes
             )
-            self.onCapacityChanged?()
-            try? await coordinator.finish(permit, completion: batchResult.completion)
+            let didModifyDisk = batchResult.items.contains {
+                $0.outcome == .succeeded || $0.outcome == .partial
+            }
+            if didModifyDisk {
+                self.onCapacityChanged?()
+            }
 
             self.activeTaskID = nil
             self.lastBatchResult = batchResult
             self.isExecuting = false
-            self.clearSucceededSelections(for: plan.mode)
+            self.clearSucceededSelections(for: plan, result: batchResult)
         }
     }
 
@@ -1031,16 +1303,47 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         }
     }
 
-    private func clearSucceededSelections(for executedMode: DiskCleanupMode) {
-        switch executedMode {
+    /// Returns the active evidence version UUID for `targetMode`, initializing one lazily if absent.
+    private func evidenceVersion(for targetMode: DiskCleanupMode) -> UUID {
+        if let existing = scanEvidenceVersions[targetMode] {
+            return existing
+        }
+        let created = UUID()
+        scanEvidenceVersions[targetMode] = created
+        return created
+    }
+
+    /// Advances the per-mode evidence version token so any prior confirmation plan for `targetMode` becomes stale.
+    private func bumpEvidenceVersion(for targetMode: DiskCleanupMode) {
+        scanEvidenceVersions[targetMode] = UUID()
+    }
+
+    private func clearSucceededSelections(
+        for plan: PreparedStudioCleanupPlan,
+        result: StudioCleanupBatchResult
+    ) {
+        let succeededIDs = Set(result.items.filter { $0.outcome == .succeeded }.map(\.id))
+        guard !succeededIDs.isEmpty else { return }
+
+        switch plan.mode {
         case .clean:
-            selectedCleanIDs = []
+            selectedCleanIDs.subtract(succeededIDs)
         case .purge:
-            selectedPurgeIDs = []
+            selectedPurgeIDs.subtract(succeededIDs)
         case .analyze:
-            selectedAnalyzeIDs = []
+            selectedAnalyzeIDs.subtract(succeededIDs)
         case .uninstall:
-            selectedUninstallURLs = []
+            let succeededURLs = Set(
+                plan.tasks
+                    .filter { succeededIDs.contains($0.id) }
+                    .flatMap { task -> [URL] in
+                        if case .moveToTrash(let targets) = task.action {
+                            return targets.map(\.url)
+                        }
+                        return []
+                    }
+            )
+            selectedUninstallURLs.subtract(succeededURLs)
         }
     }
 
@@ -1053,13 +1356,14 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         case .clean:
             let chosen = cleanItems.filter { selectedCleanIDs.contains($0.id) && $0.isSelectable }
             for item in chosen {
+                let localizedTitle = NSLocalizedString(item.title, comment: "")
                 switch item.strategy {
                 case .informationalOnly:
                     continue
                 case .managedCommand(let cmd):
                     tasks.append(StudioCleanupTask(
                         id: item.id,
-                        title: item.title,
+                        title: localizedTitle,
                         estimatedBytes: item.estimatedBytes,
                         action: .managedCommand(cmd)
                     ))
@@ -1076,7 +1380,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
                     }
                     tasks.append(StudioCleanupTask(
                         id: item.id,
-                        title: item.title,
+                        title: localizedTitle,
                         estimatedBytes: item.estimatedBytes,
                         action: .moveToTrash(targets)
                     ))

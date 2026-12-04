@@ -35,12 +35,17 @@ struct DiskCleanupView: View {
         }
         .background(VisualEffectBackdrop(material: .windowBackground))
         .foregroundStyle(Theme.ink)
-        .sheet(item: $viewModel.pendingPlan) { plan in
+        .sheet(item: $viewModel.pendingPlan, onDismiss: viewModel.cancelPendingPlan) { plan in
             StudioConfirmationSheet(
                 plan: plan,
                 onCancel: viewModel.cancelPendingPlan,
                 onConfirm: viewModel.confirmAndExecutePendingPlan
             )
+        }
+        .onChange(of: viewModel.showExecutionOverlay) { _, showing in
+            if showing {
+                showWhitelistPopover = false
+            }
         }
         .onAppear {
             viewModel.switchMode(to: viewModel.mode, autoScan: true)
@@ -59,7 +64,7 @@ struct DiskCleanupView: View {
                 itemHeight: 24,
                 onSelect: { viewModel.switchMode(to: $0) }
             )
-            .disabled(viewModel.isExecuting)
+            .disabled(viewModel.isExecuting || viewModel.showExecutionOverlay)
             .accessibilityLabel("Disk cleanup mode")
 
             Spacer(minLength: 8)
@@ -81,6 +86,7 @@ struct DiskCleanupView: View {
                     .foregroundStyle(Theme.secondaryInk)
                     .monospacedDigit()
                     .lineLimit(1)
+                    .truncationMode(.middle)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -96,6 +102,8 @@ struct DiskCleanupView: View {
                         .font(Theme.Font.caption.weight(.semibold))
                     Text("Whitelist")
                         .font(Theme.Font.caption.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     if !viewModel.whitelistPaths.isEmpty {
                         Text("\(viewModel.whitelistPaths.count)")
                             .font(Theme.Font.microMono.weight(.semibold))
@@ -114,6 +122,7 @@ struct DiskCleanupView: View {
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             }
             .buttonStyle(.plain)
+            .disabled(viewModel.isExecuting || viewModel.showExecutionOverlay)
             .popover(isPresented: $showWhitelistPopover, arrowEdge: .bottom) {
                 WhitelistPopoverView(
                     paths: viewModel.whitelistPaths,
@@ -131,7 +140,7 @@ struct DiskCleanupView: View {
                 helpText: NSLocalizedString("Rescan current view", comment: ""),
                 action: viewModel.refreshCurrentMode
             )
-            .disabled(viewModel.isExecuting)
+            .disabled(viewModel.isExecuting || viewModel.showExecutionOverlay)
         }
         .padding(.horizontal, 14)
         .frame(height: 46)
@@ -242,6 +251,8 @@ struct DiskCleanupView: View {
                     )
                     .font(Theme.Font.subheadline.weight(.semibold))
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
                     if summary.trashBytes > 0 && summary.commandBytes > 0 {
                         Text(
@@ -253,14 +264,20 @@ struct DiskCleanupView: View {
                         )
                         .font(Theme.Font.microMono)
                         .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     } else if summary.hasManagedCommands {
                         Text("Runs fixed-argument developer tool commands after confirmation")
                             .font(Theme.Font.micro)
                             .foregroundStyle(Theme.secondaryInk)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     } else {
                         Text("Items move to Trash first and stay recoverable until emptied")
                             .font(Theme.Font.micro)
                             .foregroundStyle(Theme.secondaryInk)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
             } else {
@@ -380,11 +397,7 @@ private struct WhitelistPopoverView: View {
     }
 
     private func abbreviated(_ path: String) -> String {
-        let home = homeURL.path
-        if path.hasPrefix(home + "/") {
-            return "~" + String(path.dropFirst(home.count))
-        }
-        return path
+        ProtectedPathGuard.abbreviatedPath(path, homeURL: homeURL)
     }
 }
 
@@ -491,6 +504,7 @@ private struct StudioConfirmationSheet: View {
             HStack {
                 Spacer()
                 LynxActionPillButton(title: "Cancel", tint: Theme.secondaryInk, action: onCancel)
+                    .keyboardShortcut(.cancelAction)
                 LynxActionPillButton(
                     title: plan.hasManagedCommands ? "Confirm & Clean" : "Move to Trash",
                     tint: plan.hasManagedCommands ? Theme.warning : Theme.disk,

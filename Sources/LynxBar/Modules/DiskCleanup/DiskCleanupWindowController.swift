@@ -48,8 +48,9 @@ final class DiskCleanupWindowController: NSWindowController,
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// Cancels in-flight scans or cleanup execution when the user closes the window.
+    /// Cancels in-flight scans or cleanup execution and dismisses Quick Look when the user closes the window.
     func windowWillClose(_ notification: Notification) {
+        DiskCleanupQuickLookCoordinator.shared.dismissIfVisible()
         viewModel.cancelActiveWork()
     }
 }

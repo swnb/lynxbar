@@ -73,6 +73,7 @@ struct CleanModeView: View {
                         .v2InteractiveSurface()
                     }
                     .buttonStyle(.plain)
+                    .accessibilityValue(LocalizedStringKey(isExpanded ? "Expanded" : "Collapsed"))
 
                     Spacer(minLength: 6)
 
@@ -90,6 +91,8 @@ struct CleanModeView: View {
                         .buttonStyle(.plain)
                         .font(Theme.Font.micro.weight(.semibold))
                         .foregroundStyle(Theme.selection)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Theme.selectionSoft)
@@ -160,8 +163,8 @@ private struct CleanCandidateRow: View {
                         .v2InteractiveSurface()
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(item.title)
-                .accessibilityValue(isSelected ? "Selected" : "Not selected")
+                .accessibilityLabel(LocalizedStringKey(item.title))
+                .accessibilityValue(LocalizedStringKey(isSelected ? "Selected" : "Not selected"))
             } else {
                 Image(systemName: "info.circle")
                     .font(Theme.Font.callout)
@@ -178,6 +181,13 @@ private struct CleanCandidateRow: View {
                     .foregroundStyle(Theme.mutedInk)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if let notesKey = item.notesKey, !notesKey.isEmpty {
+                    Text(LocalizedStringKey(notesKey))
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -326,6 +336,8 @@ struct PurgeModeView: View {
                 .buttonStyle(.plain)
                 .font(Theme.Font.micro.weight(.semibold))
                 .foregroundStyle(Theme.selection)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(Theme.selectionSoft)
@@ -337,11 +349,7 @@ struct PurgeModeView: View {
     }
 
     private func abbreviatedPath(_ path: String) -> String {
-        let home = viewModel.homeURL.path
-        if path.hasPrefix(home + "/") {
-            return "~" + String(path.dropFirst(home.count))
-        }
-        return path
+        ProtectedPathGuard.abbreviatedPath(path, homeURL: viewModel.homeURL)
     }
 }
 
@@ -363,6 +371,8 @@ private struct PurgeProjectRow: View {
                     .v2InteractiveSurface()
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(item.title)
+            .accessibilityValue(LocalizedStringKey(isSelected ? "Selected" : "Not selected"))
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -434,6 +444,11 @@ private struct PurgeProjectRow: View {
 struct AnalyzeModeView: View {
     @ObservedObject var viewModel: DiskCleanupStudioViewModel
     @FocusState private var isListFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isKeyboardNavigationEnabled: Bool {
+        !viewModel.showExecutionOverlay && viewModel.pendingPlan == nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -463,33 +478,63 @@ struct AnalyzeModeView: View {
         .focused($isListFocused)
         .focusEffectDisabled()
         .onAppear {
-            isListFocused = true
+            if isKeyboardNavigationEnabled {
+                isListFocused = true
+            }
+        }
+        .onChange(of: viewModel.analyzeFocusedRowID) { _, _ in
+            DiskCleanupQuickLookCoordinator.shared.updatePreviewIfVisible(for: viewModel.analyzeFocusedURL)
+        }
+        .onChange(of: viewModel.analyzeSubView) { _, _ in
+            DiskCleanupQuickLookCoordinator.shared.updatePreviewIfVisible(for: viewModel.analyzeFocusedURL)
+        }
+        .onChange(of: viewModel.isScanningAnalyze) { wasScanning, isNowScanning in
+            if wasScanning && !isNowScanning && isKeyboardNavigationEnabled {
+                isListFocused = true
+            }
+        }
+        .onChange(of: viewModel.showExecutionOverlay) { _, showing in
+            if !showing && viewModel.pendingPlan == nil {
+                isListFocused = true
+            }
+        }
+        .onChange(of: viewModel.pendingPlan == nil) { _, isNil in
+            if isNil && !viewModel.showExecutionOverlay {
+                isListFocused = true
+            }
         }
         .onKeyPress(.upArrow) {
+            guard isKeyboardNavigationEnabled else { return .ignored }
             viewModel.moveAnalyzeFocus(delta: -1)
             return .handled
         }
         .onKeyPress(.downArrow) {
+            guard isKeyboardNavigationEnabled else { return .ignored }
             viewModel.moveAnalyzeFocus(delta: 1)
             return .handled
         }
         .onKeyPress(.rightArrow) {
+            guard isKeyboardNavigationEnabled else { return .ignored }
             viewModel.openFocusedAnalyzeNode()
             return .handled
         }
         .onKeyPress(.return) {
+            guard isKeyboardNavigationEnabled else { return .ignored }
             viewModel.openFocusedAnalyzeNode()
             return .handled
         }
         .onKeyPress(.leftArrow) {
+            guard isKeyboardNavigationEnabled else { return .ignored }
             viewModel.navigateAnalyzeParent()
             return .handled
         }
         .onKeyPress(.delete) {
+            guard isKeyboardNavigationEnabled else { return .ignored }
             viewModel.navigateAnalyzeParent()
             return .handled
         }
         .onKeyPress(.space) {
+            guard isKeyboardNavigationEnabled else { return .ignored }
             if let url = viewModel.analyzeFocusedURL {
                 DiskCleanupQuickLookCoordinator.shared.togglePreview(for: url)
                 return .handled
@@ -498,11 +543,11 @@ struct AnalyzeModeView: View {
         }
         .background {
             Button("") {
-                if let url = viewModel.analyzeFocusedURL {
-                    viewModel.revealInFinder(url)
-                }
+                guard isKeyboardNavigationEnabled, let url = viewModel.analyzeFocusedURL else { return }
+                viewModel.revealInFinder(url)
             }
             .keyboardShortcut("r", modifiers: .command)
+            .disabled(!isKeyboardNavigationEnabled || viewModel.analyzeFocusedURL == nil)
             .opacity(0)
             .frame(width: 0, height: 0)
         }
@@ -561,6 +606,12 @@ struct AnalyzeModeView: View {
                 onSelect: { subView in
                     viewModel.analyzeSubView = subView
                     viewModel.selectedAnalyzeIDs = []
+                    viewModel.analyzeFocusedRowID = subView == .tree
+                        ? viewModel.analyzeVisibleTreeChildren.first?.id
+                        : viewModel.analyzeLargeFiles.first?.id
+                    if isKeyboardNavigationEnabled {
+                        isListFocused = true
+                    }
                 }
             )
         }
@@ -607,31 +658,49 @@ struct AnalyzeModeView: View {
                     subtitle: "No readable files or subfolders inside this directory."
                 )
             } else {
-                ScrollView {
-                    V2Card {
-                        VStack(spacing: 0) {
-                            ForEach(Array(children.enumerated()), id: \.element.id) { idx, node in
-                                if idx > 0 {
-                                    Divider().overlay(Theme.divider)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        V2Card {
+                            VStack(spacing: 0) {
+                                ForEach(Array(children.enumerated()), id: \.element.id) { idx, node in
+                                    if idx > 0 {
+                                        Divider().overlay(Theme.divider)
+                                    }
+                                    let fraction = Double(node.allocatedBytes) / Double(parentTotal)
+                                    let canTrash = viewModel.canTrashAnalyzeURL(node.url)
+                                    AnalyzeTreeRow(
+                                        node: node,
+                                        fraction: fraction,
+                                        isFocusedRow: viewModel.analyzeFocusedRowID == node.id,
+                                        isSelectedForTrash: viewModel.selectedAnalyzeIDs.contains(node.id),
+                                        canTrash: canTrash,
+                                        onFocus: {
+                                            viewModel.analyzeFocusedRowID = node.id
+                                            if isKeyboardNavigationEnabled {
+                                                isListFocused = true
+                                            }
+                                        },
+                                        onOpen: { viewModel.drillIntoAnalyzeNode(node) },
+                                        onToggleTrash: { viewModel.toggleAnalyzeSelection(id: node.id, url: node.url) },
+                                        onQuickLook: { DiskCleanupQuickLookCoordinator.shared.togglePreview(for: node.url) },
+                                        onReveal: { viewModel.revealInFinder(node.url) }
+                                    )
+                                    .id(node.id)
                                 }
-                                let fraction = Double(node.allocatedBytes) / Double(parentTotal)
-                                let canTrash = viewModel.canTrashAnalyzeURL(node.url)
-                                AnalyzeTreeRow(
-                                    node: node,
-                                    fraction: fraction,
-                                    isFocusedRow: viewModel.analyzeFocusedRowID == node.id,
-                                    isSelectedForTrash: viewModel.selectedAnalyzeIDs.contains(node.id),
-                                    canTrash: canTrash,
-                                    onFocus: { viewModel.analyzeFocusedRowID = node.id },
-                                    onOpen: { viewModel.drillIntoAnalyzeNode(node) },
-                                    onToggleTrash: { viewModel.toggleAnalyzeSelection(id: node.id, url: node.url) },
-                                    onQuickLook: { DiskCleanupQuickLookCoordinator.shared.togglePreview(for: node.url) },
-                                    onReveal: { viewModel.revealInFinder(node.url) }
-                                )
+                            }
+                        }
+                        .padding(14)
+                    }
+                    .onChange(of: viewModel.analyzeFocusedRowID) { _, focusedID in
+                        guard let focusedID else { return }
+                        if reduceMotion {
+                            proxy.scrollTo(focusedID, anchor: .center)
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                proxy.scrollTo(focusedID, anchor: .center)
                             }
                         }
                     }
-                    .padding(14)
                 }
             }
         }
@@ -646,28 +715,46 @@ struct AnalyzeModeView: View {
                     subtitle: "Files over 100 MB (or over 50 MB and 90+ days old) appear here."
                 )
             } else {
-                ScrollView {
-                    V2Card {
-                        VStack(spacing: 0) {
-                            ForEach(Array(viewModel.analyzeLargeFiles.enumerated()), id: \.element.id) { idx, file in
-                                if idx > 0 {
-                                    Divider().overlay(Theme.divider)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        V2Card {
+                            VStack(spacing: 0) {
+                                ForEach(Array(viewModel.analyzeLargeFiles.enumerated()), id: \.element.id) { idx, file in
+                                    if idx > 0 {
+                                        Divider().overlay(Theme.divider)
+                                    }
+                                    let canTrash = viewModel.canTrashAnalyzeURL(file.url)
+                                    AnalyzeLargeFileRow(
+                                        file: file,
+                                        isFocusedRow: viewModel.analyzeFocusedRowID == file.id,
+                                        isSelectedForTrash: viewModel.selectedAnalyzeIDs.contains(file.id),
+                                        canTrash: canTrash,
+                                        onFocus: {
+                                            viewModel.analyzeFocusedRowID = file.id
+                                            if isKeyboardNavigationEnabled {
+                                                isListFocused = true
+                                            }
+                                        },
+                                        onToggleTrash: { viewModel.toggleAnalyzeSelection(id: file.id, url: file.url) },
+                                        onQuickLook: { DiskCleanupQuickLookCoordinator.shared.togglePreview(for: file.url) },
+                                        onReveal: { viewModel.revealInFinder(file.url) }
+                                    )
+                                    .id(file.id)
                                 }
-                                let canTrash = viewModel.canTrashAnalyzeURL(file.url)
-                                AnalyzeLargeFileRow(
-                                    file: file,
-                                    isFocusedRow: viewModel.analyzeFocusedRowID == file.id,
-                                    isSelectedForTrash: viewModel.selectedAnalyzeIDs.contains(file.id),
-                                    canTrash: canTrash,
-                                    onFocus: { viewModel.analyzeFocusedRowID = file.id },
-                                    onToggleTrash: { viewModel.toggleAnalyzeSelection(id: file.id, url: file.url) },
-                                    onQuickLook: { DiskCleanupQuickLookCoordinator.shared.togglePreview(for: file.url) },
-                                    onReveal: { viewModel.revealInFinder(file.url) }
-                                )
+                            }
+                        }
+                        .padding(14)
+                    }
+                    .onChange(of: viewModel.analyzeFocusedRowID) { _, focusedID in
+                        guard let focusedID else { return }
+                        if reduceMotion {
+                            proxy.scrollTo(focusedID, anchor: .center)
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                proxy.scrollTo(focusedID, anchor: .center)
                             }
                         }
                     }
-                    .padding(14)
                 }
             }
         }
@@ -678,7 +765,9 @@ struct AnalyzeModeView: View {
             Text("↑↓ Select · → Open · ← Back · Space Quick Look · ⌘R Finder")
                 .font(Theme.Font.micro)
                 .foregroundStyle(Theme.mutedInk)
-            Spacer()
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 8)
             if let current = viewModel.analyzeCurrentNode {
                 Text(
                     String(
@@ -690,6 +779,8 @@ struct AnalyzeModeView: View {
                 .font(Theme.Font.microMono)
                 .foregroundStyle(Theme.secondaryInk)
                 .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.horizontal, 14)
@@ -723,6 +814,8 @@ private struct AnalyzeTreeRow: View {
             }
             .buttonStyle(.plain)
             .disabled(!canTrash)
+            .accessibilityLabel(node.name)
+            .accessibilityValue(LocalizedStringKey(isSelectedForTrash ? "Selected" : "Not selected"))
             .help(
                 canTrash
                     ? NSLocalizedString("Select to move to Trash", comment: "")
@@ -807,6 +900,8 @@ private struct AnalyzeLargeFileRow: View {
             }
             .buttonStyle(.plain)
             .disabled(!canTrash)
+            .accessibilityLabel(file.name)
+            .accessibilityValue(LocalizedStringKey(isSelectedForTrash ? "Selected" : "Not selected"))
             .help(
                 canTrash
                     ? NSLocalizedString("Select to move to Trash", comment: "")
@@ -949,6 +1044,13 @@ struct UninstallModeView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityLabel(
+                            app.isRunning
+                                ? "\(app.displayName), \(NSLocalizedString("Currently running", comment: ""))"
+                                : app.displayName
+                        )
+                        .accessibilityValue(Formatters.bytes(app.totalBytes))
                     }
                 }
                 .padding(8)
@@ -1066,6 +1168,8 @@ private struct UninstallItemRow: View {
             }
             .buttonStyle(.plain)
             .disabled(isDisabled)
+            .accessibilityLabel(title)
+            .accessibilityValue(LocalizedStringKey(isSelected ? "Selected" : "Not selected"))
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -1227,7 +1331,7 @@ final class DiskCleanupQuickLookCoordinator: NSObject, QLPreviewPanelDataSource,
     static let shared = DiskCleanupQuickLookCoordinator()
     private let currentURL = OSAllocatedUnfairLock<URL?>(initialState: nil)
 
-    /// Opens, updates, or toggles macOS Quick Look for `url` on the main actor.
+    /// Opens, updates, or toggles macOS Quick Look for `url` without stealing key focus from the cleanup window.
     @MainActor
     func togglePreview(for url: URL) {
         guard let panel = QLPreviewPanel.shared() else { return }
@@ -1239,7 +1343,39 @@ final class DiskCleanupQuickLookCoordinator: NSObject, QLPreviewPanelDataSource,
         currentURL.withLock { $0 = url }
         panel.dataSource = self
         panel.reloadData()
-        panel.makeKeyAndOrderFront(nil)
+        panel.orderFront(nil)
+    }
+
+    /// Updates the Quick Look preview item in place when the panel is already visible and row focus changes.
+    @MainActor
+    func updatePreviewIfVisible(for url: URL?) {
+        guard QLPreviewPanel.sharedPreviewPanelExists(),
+              let panel = QLPreviewPanel.shared(),
+              panel.isVisible else {
+            return
+        }
+        guard let url else {
+            panel.orderOut(nil)
+            currentURL.withLock { $0 = nil }
+            return
+        }
+        let previous = currentURL.withLock { $0 }
+        guard previous != url else { return }
+        currentURL.withLock { $0 = url }
+        panel.dataSource = self
+        panel.reloadData()
+    }
+
+    /// Dismisses the shared Quick Look panel if it has already been instantiated and is currently visible.
+    @MainActor
+    func dismissIfVisible() {
+        guard QLPreviewPanel.sharedPreviewPanelExists(),
+              let panel = QLPreviewPanel.shared(),
+              panel.isVisible else {
+            return
+        }
+        panel.orderOut(nil)
+        currentURL.withLock { $0 = nil }
     }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
