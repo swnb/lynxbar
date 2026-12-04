@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-04
+
+### Added
+- **Direct In-Sheet Quit & Force Quit Across All 5 Process/App Detail Sheets**:
+  - Unified `MemoryAppDetailSheet`, `CPUAppAttributionSheet`, `NetworkProcessDetailSheet`, `DiskProcessWriteTargetsSheet`, and `ProcessRemediationSheet` on `DirectProcessActionController` so users can Quit or Force Quit processes directly in place without nested modal jumps or switching to Activity Monitor.
+  - Extended `ProcessActionProvider` (`DirectProcessTarget`, `evaluateDirect(_:)`, `requestDirectTermination(_:kind:)`) to support both GUI applications (`NSRunningApplication`) and current-user non-protected CLI/Helper processes (`SIGTERM` / `SIGKILL`) with exact `(pid, startTime, ownerUID, name)` TOCTOU revalidation and post-signal exit verification, while keeping `root`, other users, and protected macOS system/desktop processes read-only.
+  - Added one-click Force Quit escalation on normal-quit timeout or refusal, and a concise top-bar quit note for LynxBar's own process instead of a redundant self-quit button.
+- **Compact Inline Copy & Reveal Controls**:
+  - Replaced bulky bottom "Inspect without changing…" action cards with compact `20×20` inline copy icons beside process/app names, plain-integer PIDs (without locale thousand separators), and identifiers/paths (plus inline Finder reveal for local paths), moving `Open Activity Monitor` to a quiet header icon button.
+- **Repository Release & Local Deploy Skill**:
+  - Added `.agents/skills/lynxbar-release-deploy/` with reusable preflight (`preflight.sh`) and atomic local `/Applications/LynxBar.app` deployment (`deploy-local.sh`) scripts.
+
 ## [0.3.1] - 2026-12-04
 
 ### Added
