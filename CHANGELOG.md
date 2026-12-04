@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
+### Added
+- **Mole-Style 4-Mode Native Disk Cleanup (`Clean`, `Purge`, `Analyze`, `Uninstall`)**:
+  - Built a clean-room MIT Swift 6 `760×520` cleanup window combining category cache cleaning, developer workspace build-artifact purging (`node_modules`, `target`, `.build`, `.venv`, `Pods`, etc. with 7-day active project protection), keyboard-navigable space analysis with Quick Look (`QLPreviewPanel`), and third-party `.app` uninstallation with exact `~/Library` leftover mapping.
+  - Added `FastDiskScanner` powered by `getattrlistbulk(2)` with APFS mount-boundary enforcement, `(st_dev, st_ino)` hardlink deduplication, and `SF_DATALESS` iCloud placeholder skipping.
+  - Added `ProtectedPathGuard`, user-managed whitelist paths, non-blocking Full Disk Access (FDA) guidance, `O_NOFOLLOW` + `fstat` TOCTOU revalidation before Trash staging, and a single `CleanupCommandRunner` boundary executing closed fixed-argument developer tool commands (`brew`, `xcrun simctl`, `npm`, `pnpm`, `yarn`, `bun`, `uv`, `pip3`, `go`, `docker`, `ollama`) with live streaming output logs and post-run capacity verification.
+- **Disk Dual-Tab Demand Isolation, Physical I/O & Background Interval Stats**:
+  - Split the Disk panel into `Storage` and `Activity` views with strict `PanelDemandContext` demand isolation and diff-based `PanelHost` token reconciliation so `Storage` never triggers live `libproc` process attribution.
+  - Added physical IOKit throughput/IOPS tracking, per-process disk I/O attribution with write-target inspection sheet, configurable background `.diskActivity` sampling (default `1 min`) using byte-conserving prorated 15-second buckets with sleep-gap reset, `1h / 1d / 1w` capacity net delta badges, and single-volume card deduplication.
+- **Unified Background Scheduled Refresh**: Added configurable background refresh intervals across CPU, GPU, Memory, Battery, Disk capacity, Disk activity, Network, and AI quota with system-wake catch-up.
+- **CPU Dual-Distribution, P/E Core Topology & Metric Help**: Added side-by-side Performance/Efficiency core layout, dual-rate app CPU attribution buckets, and a non-key floating hover `MetricHelpBadge` explanation system across resource and AI panels.
+- **Memory, Network, GPU & Battery Telemetry Upgrades**:
+  - Memory composition bar, Swap trend history, and app-level memory ranking sheet.
+  - Network session traffic totals, sort modes, VPN/IPv6 inspection, range peaks, and detail sheet.
+  - GPU multi-range history, Apple Silicon memory/core metrics, and multi-device view.
+  - Battery power watts, `AppleSmartBattery` telemetry, charging indicators, and Bluetooth, HID, BLE, plus opt-in paired iOS accessory battery discovery.
+- **AI Quota Burn Rate, Settings Governance & Native GitHub Issue Reporter**:
+  - Added in-memory burn-rate pace badges and per-provider pinned quota windows in `AIUsagePanelView`.
+  - Added live menu bar preview, local history export/governance, and clean `Reset to Defaults` in `SettingsView`.
+  - Added native GitHub Issue reporter window with sanitized diagnostics, session state continuity, keyboard shortcuts, and low-battery / opt-in AI health alerts.
+
+### Fixed
+- Adopted hybrid `/bin/ps` + `libproc` process sampling and fixed Mach timebase scaling for accurate CPU attribution.
+- Isolated `XCTest` UserDefaults and history persistence, normalized settings storage, and hardened history flush ordering.
+- Sanitized non-positive Unix epoch sentinel (`1970-01-01`) AI quota reset timestamps and deduplicated Antigravity summary windows.
+- Eliminated CoreGraphics pill edge artifacts by standardizing stroked pills on circular `Capsule` geometry.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added
