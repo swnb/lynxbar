@@ -1,6 +1,6 @@
 cask "lynxbar" do
-  version "0.2.0"
-  sha256 "3e83b0e1ced545d99e5349c60eae4393c32655b647ea828d03cf11d49aa23432"
+  version "0.3.0"
+  sha256 "11ed5963aed1b6922a0130f7b92d65f9c6664bf9a5f7bc740f59e8677cae6050"
 
   url "https://github.com/swnb/lynxbar/releases/download/v#{version}/LynxBar-#{version}-universal-unsigned.dmg"
   name "LynxBar"
