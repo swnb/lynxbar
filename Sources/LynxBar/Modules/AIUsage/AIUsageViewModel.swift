@@ -109,6 +109,7 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     private let providers: [AIUsageProviderID: any AIUsageProvider]
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
     private let now: @Sendable () -> Date
+    private let onShutdownPersistentSessions: @Sendable () async -> Void
 
     private var isRunning = false
     private var enabledProviders: Set<AIUsageProviderID>
@@ -126,12 +127,16 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
         sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = {
             try await Task.sleep(for: .seconds($0))
         },
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        onShutdownPersistentSessions: @escaping @Sendable () async -> Void = {
+            await CodexBarUsageProvider.shutdownPersistentSessions()
+        }
     ) {
         self.settings = settings
         self.providers = providers
         self.sleeper = sleeper
         self.now = now
+        self.onShutdownPersistentSessions = onShutdownPersistentSessions
         self.displayStyle = settings.aiQuotaDisplayStyle
         self.refreshInterval = settings.aiUsageRefreshInterval
         self.pinnedWindowIDs = settings.aiPinnedWindowIDs
@@ -359,6 +364,10 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
                 current.isRefreshing = false
                 providerStates[providerID] = current
             }
+        }
+        if providers[.antigravity] is CodexBarUsageProvider {
+            let shutdown = onShutdownPersistentSessions
+            Task { await shutdown() }
         }
         syncCompatibilityShims()
     }
@@ -720,6 +729,10 @@ final class AIUsageViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
 
         if providerStates[providerID] != .disabled(for: providerID) {
             providerStates[providerID] = .disabled(for: providerID)
+        }
+        if providerID == .antigravity, providers[.antigravity] is CodexBarUsageProvider {
+            let shutdown = onShutdownPersistentSessions
+            Task { await shutdown() }
         }
     }
 

@@ -1083,13 +1083,17 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                         try? errHandle.close()
                     }
 
+                    let maxCaptureBytes = 4 * 1_048_576
                     var data = Data()
                     let outHandle = outPipe.fileHandleForReading
                     Self.readPipeChunks(
                         fileDescriptor: outHandle.fileDescriptor,
                         shouldStopAfterAbort: shouldStopAfterAbort,
                         onChunk: { chunk in
-                            data.append(chunk)
+                            let remaining = maxCaptureBytes - data.count
+                            if remaining > 0 {
+                                data.append(chunk.prefix(remaining))
+                            }
                         }
                     )
                     try? outHandle.close()

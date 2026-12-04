@@ -48,15 +48,31 @@ final class DiskCleanupFeature {
         )
     }
 
+    /// Reports whether the Disk Cleanup Studio window is currently visible on screen.
+    var isWindowVisible: Bool {
+        isWindowControllerCreated && (windowController.window?.isVisible ?? false)
+    }
+
+    /// Releases cached scan trees when the cleanup window is closed (safe to invoke from memory watchdogs).
+    func releaseCachedDataIfHidden() {
+        guard !isWindowVisible else { return }
+        viewModel.releaseCachedDataOnWindowClose()
+    }
+
+    private var isWindowControllerCreated = false
+
     /// Opens the `760 × 520` Disk Cleanup window in the requested mode (`Clean` by default).
     func showWindow(mode: DiskCleanupMode = .clean) {
+        isWindowControllerCreated = true
         viewModel.switchMode(to: mode, autoScan: true)
         windowController.present()
     }
 
-    /// Cancels active work and closes the cleanup window during application termination.
+    /// Cancels active work, releases cached scan data, and closes the cleanup window during application termination.
     func shutdown() {
-        viewModel.cancelActiveWork()
-        windowController.close()
+        viewModel.releaseCachedDataOnWindowClose()
+        if isWindowControllerCreated {
+            windowController.close()
+        }
     }
 }

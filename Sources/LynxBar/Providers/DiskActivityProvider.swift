@@ -380,20 +380,17 @@ enum DiskActivityProvider {
 
         var child = IOIteratorNext(childIterator)
         while child != 0 {
-            defer {
-                IOObjectRelease(child)
-                child = IOIteratorNext(childIterator)
-            }
-            guard IOObjectConformsTo(child, "IOMedia") != 0,
-                  let properties = registryProperties(of: child) else {
-                continue
-            }
-            if (properties["Whole"] as? Bool) == true {
+            let current = child
+            defer { IOObjectRelease(current) }
+            if IOObjectConformsTo(current, "IOMedia") != 0,
+               let properties = registryProperties(of: current),
+               (properties["Whole"] as? Bool) == true {
                 return MediaChildInfo(
                     properties: properties,
-                    nodeName: registryNodeName(of: child)
+                    nodeName: registryNodeName(of: current)
                 )
             }
+            child = IOIteratorNext(childIterator)
         }
         return nil
     }

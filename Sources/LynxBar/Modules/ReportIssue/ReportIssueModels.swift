@@ -81,8 +81,8 @@ enum ReportIssueFeatureArea: String, CaseIterable, Identifiable, Sendable {
     var id: Self { self }
 }
 
-/// 白名单脱敏诊断摘要：仅保留版本、系统架构与无 PII 配置枚举，严禁包含用户名、主机名、本地路径、IP、邮箱或凭据。
-struct ReportIssueDiagnosticsSnapshot: Equatable, Sendable {
+/// 白名单脱敏诊断摘要：仅保留版本、系统架构、自身资源指标、无 PII 配置枚举与脱敏异常摘要，严禁包含用户名、主机名、本地路径、IP、邮箱或凭据。
+struct ReportIssueDiagnosticsSnapshot: Equatable, Codable, Sendable {
     let appVersion: String
     let osVersionAndArch: String
     let localeIdentifier: String
@@ -95,6 +95,49 @@ struct ReportIssueDiagnosticsSnapshot: Equatable, Sendable {
     let enabledAIProviders: [String]
     let historyBucketCount: Int?
     let healthSeverity: String
+    let selfMemorySummary: String?
+    let uptimeSummary: String?
+    let activeModules: [String]
+    let recentIncidents: [DiagnosticIncidentRecord]
+    let recentErrorLogs: [String]
+
+    init(
+        appVersion: String,
+        osVersionAndArch: String,
+        localeIdentifier: String,
+        appearanceMode: String,
+        menuBarMode: String,
+        menuBarSlots: [String],
+        updateIntervalSeconds: Int,
+        cpuAttributionInterval: String,
+        diskCapacityCadence: String,
+        enabledAIProviders: [String],
+        historyBucketCount: Int?,
+        healthSeverity: String,
+        selfMemorySummary: String? = nil,
+        uptimeSummary: String? = nil,
+        activeModules: [String] = [],
+        recentIncidents: [DiagnosticIncidentRecord] = [],
+        recentErrorLogs: [String] = []
+    ) {
+        self.appVersion = appVersion
+        self.osVersionAndArch = osVersionAndArch
+        self.localeIdentifier = localeIdentifier
+        self.appearanceMode = appearanceMode
+        self.menuBarMode = menuBarMode
+        self.menuBarSlots = menuBarSlots
+        self.updateIntervalSeconds = updateIntervalSeconds
+        self.cpuAttributionInterval = cpuAttributionInterval
+        self.diskCapacityCadence = diskCapacityCadence
+        self.enabledAIProviders = enabledAIProviders
+        self.historyBucketCount = historyBucketCount
+        self.healthSeverity = healthSeverity
+        self.selfMemorySummary = selfMemorySummary
+        self.uptimeSummary = uptimeSummary
+        self.activeModules = activeModules
+        self.recentIncidents = recentIncidents
+        self.recentErrorLogs = recentErrorLogs
+    }
 
     /// 格式化无 PII 的 macOS 版本与 CPU 架构摘要（例如 `macOS 15.4 (Apple Silicon)`）。
     static func osSummary(
@@ -132,7 +175,7 @@ struct ReportIssueDiagnosticsSnapshot: Equatable, Sendable {
         let slotsText = menuBarSlots.isEmpty ? "none" : menuBarSlots.joined(separator: ", ")
         let aiText = enabledAIProviders.isEmpty ? "none" : enabledAIProviders.joined(separator: ", ")
         let bucketsText = historyBucketCount.map(String.init) ?? "unknown"
-        return [
+        var lines: [String] = [
             "```text",
             "LynxBar: \(appVersion)",
             "System: \(osVersionAndArch)",
@@ -143,8 +186,73 @@ struct ReportIssueDiagnosticsSnapshot: Equatable, Sendable {
             "AI providers enabled: \(aiText)",
             "History buckets: \(bucketsText)",
             "Health severity: \(healthSeverity)",
-            "```",
-        ].joined(separator: "\n")
+        ]
+        if let selfMemorySummary, !selfMemorySummary.isEmpty {
+            lines.append("Self memory: \(selfMemorySummary)")
+        }
+        if let uptimeSummary, !uptimeSummary.isEmpty {
+            lines.append("Process uptime: \(uptimeSummary)")
+        }
+        if !activeModules.isEmpty {
+            lines.append("Active modules: \(activeModules.joined(separator: ", "))")
+        }
+        if !recentIncidents.isEmpty {
+            lines.append("Recent incidents:")
+            for incident in recentIncidents.prefix(3) {
+                lines.append("  - \(incident.formattedLine)")
+            }
+        }
+        if !recentErrorLogs.isEmpty {
+            lines.append("Recent errors (\(recentErrorLogs.count)):")
+            for entry in recentErrorLogs.suffix(5) {
+                lines.append("  - \(entry)")
+            }
+        }
+        lines.append("```")
+        return lines.joined(separator: "\n")
+    }
+
+    /// 生成完整的本地脱敏诊断导出文本（包含全部本地异常记录、最近错误日志与版本化 JSON 负载），供用户离线保存并附到反馈。
+    func formattedExportBundle(generatedAt: Date = Date()) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        var sections: [String] = [
+            "LynxBar Sanitized Diagnostic Report",
+            "Generated: \(formatter.string(from: generatedAt))",
+            "Privacy: Local-first · zero telemetry · paths, usernames, IPs, and tokens redacted",
+            "",
+            "=== Summary ===",
+            formattedDiagnosticBlock,
+        ]
+        if !recentIncidents.isEmpty {
+            sections.append("")
+            sections.append("=== All Stored Local Incidents (\(recentIncidents.count)) ===")
+            for incident in recentIncidents {
+                sections.append("- \(incident.formattedLine)")
+            }
+        }
+        if !recentErrorLogs.isEmpty {
+            sections.append("")
+            sections.append("=== Recent Process Error Logs (\(recentErrorLogs.count)) ===")
+            for entry in recentErrorLogs {
+                sections.append("- \(entry)")
+            }
+        }
+        let payload = DiagnosticReportPayload(
+            schemaVersion: DiagnosticReportPayload.currentSchemaVersion,
+            generatedAt: generatedAt,
+            diagnostics: self
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let jsonData = try? encoder.encode(payload),
+           let jsonString = String(data: jsonData, encoding: .utf8) {
+            sections.append("")
+            sections.append("=== Structured JSON Payload (schema v\(DiagnosticReportPayload.currentSchemaVersion)) ===")
+            sections.append(jsonString)
+        }
+        return sections.joined(separator: "\n") + "\n"
     }
 
     /// 从当前运行态采集只读、严格脱敏的诊断快照（只读枚举与数值，不读取任何账号、IP 或文件路径）。
@@ -155,7 +263,12 @@ struct ReportIssueDiagnosticsSnapshot: Equatable, Sendable {
         healthSeverity: HealthSeverity,
         osVersionAndArch: String = Self.osSummary(),
         localeIdentifier: String = Locale.current.identifier,
-        appVersion: String = AppInfo.machineVersionString
+        appVersion: String = AppInfo.machineVersionString,
+        selfMemorySummary: String? = nil,
+        uptimeSummary: String? = nil,
+        activeModules: [String] = [],
+        recentIncidents: [DiagnosticIncidentRecord] = [],
+        recentErrorLogs: [String] = []
     ) -> Self {
         let severityName: String
         switch healthSeverity {
@@ -177,7 +290,12 @@ struct ReportIssueDiagnosticsSnapshot: Equatable, Sendable {
             diskCapacityCadence: Self.cadenceLabel(settings.diskCapacityCadence),
             enabledAIProviders: settings.enabledAIUsageProviders.map(\.rawValue),
             historyBucketCount: historyBucketCount,
-            healthSeverity: severityName
+            healthSeverity: severityName,
+            selfMemorySummary: selfMemorySummary,
+            uptimeSummary: uptimeSummary,
+            activeModules: activeModules,
+            recentIncidents: recentIncidents,
+            recentErrorLogs: recentErrorLogs
         )
     }
 

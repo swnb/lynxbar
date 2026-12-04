@@ -259,7 +259,7 @@ struct PurgeModeView: View {
             } else {
                 ScrollView {
                     V2Card {
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             ForEach(Array(viewModel.filteredPurgeItems.enumerated()), id: \.element.id) { idx, item in
                                 if idx > 0 {
                                     Divider().overlay(Theme.divider)
@@ -667,7 +667,7 @@ struct AnalyzeModeView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         V2Card {
-                            VStack(spacing: 0) {
+                            LazyVStack(spacing: 0) {
                                 ForEach(Array(children.enumerated()), id: \.element.id) { idx, node in
                                     if idx > 0 {
                                         Divider().overlay(Theme.divider)
@@ -724,7 +724,7 @@ struct AnalyzeModeView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         V2Card {
-                            VStack(spacing: 0) {
+                            LazyVStack(spacing: 0) {
                                 ForEach(Array(viewModel.analyzeLargeFiles.enumerated()), id: \.element.id) { idx, file in
                                     if idx > 0 {
                                         Divider().overlay(Theme.divider)

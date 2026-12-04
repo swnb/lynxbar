@@ -256,4 +256,58 @@ final class FastDiskScannerTests: XCTestCase {
             // Expected when cancelled in flight
         }
     }
+
+    func testScanTreeRespectsDepthNodeBudgetAndOpaquePackagesWhilePreservingExactTotals() async throws {
+        let root = try makeTempDir("bounded-tree")
+        // Build a 5-level deep subtree + an opaque .app bundle + a deep large file.
+        let deepFile = root.appendingPathComponent("lvl1/lvl2/lvl3/lvl4/lvl5/big.bin")
+        let bundleFile = root.appendingPathComponent("Sample.app/Contents/MacOS/binary.bin")
+        let shallowFile = root.appendingPathComponent("top.bin")
+        try writeFile(at: deepFile, byteCount: 65_536)
+        try writeFile(at: bundleFile, byteCount: 32_768)
+        try writeFile(at: shallowFile, byteCount: 8_192)
+        for i in 0..<8 {
+            try writeFile(at: root.appendingPathComponent("wide/dir\(i)/item.bin"), byteCount: 4_096)
+        }
+
+        let scanner = FastDiskScanner(
+            maxConcurrency: 4,
+            maxDirectFilesPerDirectory: 10,
+            maxLargeFileResults: 20,
+            maxRetainedDepth: 2,
+            maxRetainedDirectoryNodes: 6,
+            maxRetainedFileNodes: 6
+        )
+        let exact = await scanner.measureDirectoryBytes(at: root)
+
+        var completed: FastTreeScanResult?
+        for try await event in scanner.scanTree(at: root, largeFileThreshold: 50_000) {
+            if case .completed(let result) = event {
+                completed = result
+            }
+        }
+        let result = try XCTUnwrap(completed)
+
+        // Exact byte and item rollups must match measureDirectoryBytes despite depth/node caps.
+        XCTAssertEqual(result.rootNode.allocatedBytes, exact.allocatedBytes)
+        XCTAssertEqual(result.rootNode.logicalBytes, exact.logicalBytes)
+        XCTAssertEqual(result.rootNode.itemCount, exact.itemCount)
+
+        // Large file at depth 5 must still be discovered even though depth > maxRetainedDepth.
+        XCTAssertEqual(result.largeFiles.map(\.name), ["big.bin"])
+
+        // Count materialized directory nodes and verify strict ceiling.
+        func countDirectories(_ node: SpaceTreeNode) -> Int {
+            guard node.isDirectory else { return 0 }
+            return 1 + node.children.reduce(0) { $0 + countDirectories($1) }
+        }
+        XCTAssertLessThanOrEqual(countDirectories(result.rootNode), 6)
+
+        // Opaque .app package stays visible as a child directory but rolls up internals without retaining Contents/.
+        let appNode = try XCTUnwrap(result.rootNode.children.first { $0.name == "Sample.app" })
+        XCTAssertTrue(appNode.isDirectory)
+        XCTAssertTrue(appNode.hasUnloadedChildren)
+        XCTAssertTrue(appNode.children.isEmpty)
+        XCTAssertEqual(appNode.logicalBytes, 32_768)
+    }
 }

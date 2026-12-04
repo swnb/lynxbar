@@ -87,6 +87,7 @@ struct NetworkThroughputChart: View {
     @State private var downPlayback: ContinuousChartPlayback
     @State private var upPlayback: ContinuousChartPlayback
     @State private var scalePlayback: ContinuousChartScalarPlayback
+    @State private var isScaleTransitionActive = false
     @State private var displayedRange: HistoryRange
     @State private var scaleState: NetworkChartScaleState
 
@@ -132,11 +133,11 @@ struct NetworkThroughputChart: View {
 
     var body: some View {
         TimelineView(.animation(
-            minimumInterval: 1.0 / 60.0,
-            paused: timelineIsPaused
-        )) { context in
-            let playhead = playbackDate(for: context.date)
-            let displayedYDomain = yDomain(at: playhead)
+            minimumInterval: downPlayback.configuration.preferredFrameInterval,
+            paused: scaleTimelineIsPaused
+        )) { scaleContext in
+            let scalePlayhead = playbackDate(for: scaleContext.date)
+            let displayedYDomain = yDomain(at: scalePlayhead)
 
             VStack(spacing: 0) {
                 Chart {
@@ -209,64 +210,87 @@ struct NetworkThroughputChart: View {
                         if let plotAnchor = proxy.plotFrame {
                             let plotFrame = geometry[plotAnchor]
                             let dataFrame = Self.plotInsets.dataRect(in: plotFrame)
-                            ZStack(alignment: .topLeading) {
-                                ContinuousChartCanvas(
-                                    series: [
-                                        ContinuousChartCanvasSeries(
-                                            frame: downPlayback.frame(at: playhead),
-                                            style: ContinuousChartSeriesStyle(
-                                                color: style.primaryColor,
-                                                areaOpacity: 0.15,
-                                                lineWidth: 1.8,
-                                                markerDiameter: 5.5
-                                            )
-                                        ),
-                                        ContinuousChartCanvasSeries(
-                                            frame: upPlayback.frame(at: playhead),
-                                            style: ContinuousChartSeriesStyle(
-                                                color: style.secondaryColor,
-                                                areaOpacity: 0,
-                                                lineWidth: 1.8,
-                                                markerDiameter: 5.5
-                                            )
-                                        ),
-                                    ],
-                                    xDomain: relativeXDomain,
-                                    yDomain: displayedYDomain,
-                                    plotInsets: Self.plotInsets
-                                )
-                                .frame(width: plotFrame.width, height: plotFrame.height)
-                                .position(x: plotFrame.midX, y: plotFrame.midY)
-
-                                if let selection = presentedSelection(
-                                    at: hoverDomainEnd(for: playhead)
-                                ) {
-                                    NetworkPlaybackSelectionOverlay(
-                                        selection: selection,
-                                        domainEnd: hoverDomainEnd(for: playhead),
-                                        plotFrame: dataFrame,
+                            TimelineView(.animation(
+                                minimumInterval: downPlayback.configuration.preferredFrameInterval,
+                                paused: timelineIsPaused
+                            )) { overlayContext in
+                                let playhead = playbackDate(for: overlayContext.date)
+                                ZStack(alignment: .topLeading) {
+                                    ContinuousChartCanvas(
+                                        series: [
+                                            ContinuousChartCanvasSeries(
+                                                frame: downPlayback.frame(at: playhead),
+                                                style: ContinuousChartSeriesStyle(
+                                                    color: style.primaryColor,
+                                                    areaOpacity: 0.15,
+                                                    lineWidth: 1.8,
+                                                    markerDiameter: 5.5
+                                                )
+                                            ),
+                                            ContinuousChartCanvasSeries(
+                                                frame: upPlayback.frame(at: playhead),
+                                                style: ContinuousChartSeriesStyle(
+                                                    color: style.secondaryColor,
+                                                    areaOpacity: 0,
+                                                    lineWidth: 1.8,
+                                                    markerDiameter: 5.5
+                                                )
+                                            ),
+                                        ],
                                         xDomain: relativeXDomain,
                                         yDomain: displayedYDomain,
-                                        style: style
+                                        plotInsets: Self.plotInsets
                                     )
-                                }
+                                    .frame(width: plotFrame.width, height: plotFrame.height)
+                                    .position(x: plotFrame.midX, y: plotFrame.midY)
 
-                                Rectangle()
-                                    .fill(.clear)
-                                    .contentShape(Rectangle())
-                                    .onContinuousHover { phase in
-                                        updateSelection(
-                                            phase,
+                                    if let selection = presentedSelection(
+                                        at: hoverDomainEnd(for: playhead)
+                                    ) {
+                                        NetworkPlaybackSelectionOverlay(
+                                            selection: selection,
+                                            domainEnd: hoverDomainEnd(for: playhead),
                                             plotFrame: dataFrame,
-                                            domainEnd: hoverDomainEnd(for: playhead)
+                                            xDomain: relativeXDomain,
+                                            yDomain: displayedYDomain,
+                                            style: style
                                         )
                                     }
+
+                                    Rectangle()
+                                        .fill(.clear)
+                                        .contentShape(Rectangle())
+                                        .onContinuousHover { phase in
+                                            updateSelection(
+                                                phase,
+                                                plotFrame: dataFrame,
+                                                domainEnd: hoverDomainEnd(for: playhead)
+                                            )
+                                        }
+                                }
                             }
                         }
                     }
                 }
 
                 ChartTimeLabels(labels: xAxisLabelTexts, leadingPadding: 48)
+            }
+        }
+        .task(id: scalePlayback.latestPresentationTimestamp) {
+            guard !motionIsReduced,
+                  let target = scalePlayback.latestPresentationTimestamp else {
+                isScaleTransitionActive = false
+                return
+            }
+            let remaining = target.timeIntervalSinceNow
+            guard remaining > 0 else {
+                isScaleTransitionActive = false
+                return
+            }
+            isScaleTransitionActive = true
+            try? await Task.sleep(for: .seconds(remaining + 0.05))
+            if !Task.isCancelled {
+                isScaleTransitionActive = false
             }
         }
         .onAppear {
@@ -354,6 +378,10 @@ struct NetworkThroughputChart: View {
             format: NSLocalizedString("%lld seconds available · warming up", comment: ""),
             Int64(available)
         )
+    }
+
+    private var scaleTimelineIsPaused: Bool {
+        timelineIsPaused || !isScaleTransitionActive
     }
 
     private var timelineIsPaused: Bool {

@@ -22,7 +22,9 @@ enum MemoryProvider {
 
         let stats = readVMStatistics()
         var pageSize: vm_size_t = 0
-        host_page_size(mach_host_self(), &pageSize)
+        let hostPort = mach_host_self()
+        host_page_size(hostPort, &pageSize)
+        mach_port_deallocate(mach_task_self_, hostPort)
         let pageBytes = UInt64(pageSize)
         snapshot.appMemory = UInt64(stats.active_count) * pageBytes
         snapshot.wired = UInt64(stats.wire_count) * pageBytes
@@ -49,9 +51,11 @@ enum MemoryProvider {
     private static func readVMStatistics() -> vm_statistics64 {
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+        let hostPort = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, hostPort) }
         let result: kern_return_t = withUnsafeMutablePointer(to: &stats) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, rebound, &count)
             }
         }
         return result == KERN_SUCCESS ? stats : vm_statistics64()

@@ -144,6 +144,8 @@ final class DiskCleanupStudioViewModel: ObservableObject {
     private var scanEvidenceVersions: [DiskCleanupMode: UUID] = [:]
     private var executionGeneration = UUID()
     private var analyzeScanGeneration = UUID()
+    private var analyzeParentRootStack: [URL] = []
+    private var analyzeTrashabilityCache: [String: Bool] = [:]
     private var activePreparedPlanID: UUID?
     private var cleanScanTask: Task<Void, Never>?
     private var purgeScanTask: Task<Void, Never>?
@@ -432,11 +434,12 @@ final class DiskCleanupStudioViewModel: ObservableObject {
 
     // MARK: - Mode Switching & Refresh Lifecycle
 
-    /// Switches active Studio mode and triggers an initial read-only scan if that mode has not yet scanned.
+    /// Switches active Studio mode, cancels in-flight scans from inactive modes, and starts a scan when needed.
     func switchMode(to newMode: DiskCleanupMode, autoScan: Bool = true) {
         if newMode != .analyze {
             DiskCleanupQuickLookCoordinator.shared.dismissIfVisible()
         }
+        cancelScansOutside(mode: newMode)
         mode = newMode
         refreshPrimaryDiskFreeSpace()
         hasFullDiskAccess = fullDiskAccessProvider()
@@ -459,6 +462,32 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             if !hasScannedUninstall && !isScanningUninstall {
                 scanUninstall()
             }
+        }
+    }
+
+    /// Cancels in-flight scans belonging to modes other than `activeMode` so tab switching never piles up concurrent workers.
+    private func cancelScansOutside(mode activeMode: DiskCleanupMode) {
+        if activeMode != .clean, cleanScanTask != nil {
+            cleanScanTask?.cancel()
+            cleanScanTask = nil
+            isScanningClean = false
+        }
+        if activeMode != .purge, purgeScanTask != nil {
+            purgeScanTask?.cancel()
+            purgeScanTask = nil
+            isScanningPurge = false
+        }
+        if activeMode != .analyze, analyzeScanTask != nil {
+            analyzeScanGeneration = UUID()
+            analyzeScanTask?.cancel()
+            analyzeScanTask = nil
+            isScanningAnalyze = false
+            analyzeProgress = nil
+        }
+        if activeMode != .uninstall, uninstallScanTask != nil {
+            uninstallScanTask?.cancel()
+            uninstallScanTask = nil
+            isScanningUninstall = false
         }
     }
 
@@ -489,7 +518,46 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         }
     }
 
-    /// Cancels all in-flight scans, pending plans, pickers, Quick Look, and active execution state (invoked on window close).
+    /// Reports whether any scan results (especially the Analyze tree) are currently retained in memory.
+    var hasCachedScanData: Bool {
+        analyzeTreeRoot != nil
+            || !analyzeLargeFiles.isEmpty
+            || !cleanItems.isEmpty
+            || !purgeItems.isEmpty
+            || !uninstallApps.isEmpty
+    }
+
+    /// Cancels all in-flight work and drops cached scan trees and item lists so closing the window returns memory immediately.
+    func releaseCachedDataOnWindowClose() {
+        cancelActiveWork()
+        analyzeTreeRoot = nil
+        analyzeLargeFiles = []
+        analyzeParentRootStack = []
+        analyzeTrashabilityCache = [:]
+        analyzeCurrentDirectoryURL = analyzeRootURL
+        analyzeInaccessibleCount = 0
+        analyzeErrorMessage = nil
+        analyzeFocusedRowID = nil
+        selectedAnalyzeIDs = []
+        hasScannedAnalyze = false
+
+        cleanItems = []
+        cleanInaccessibleCount = 0
+        selectedCleanIDs = []
+        hasScannedClean = false
+
+        purgeItems = []
+        purgeInaccessibleCount = 0
+        selectedPurgeIDs = []
+        hasScannedPurge = false
+
+        uninstallApps = []
+        selectedUninstallAppID = nil
+        selectedUninstallURLs = []
+        hasScannedUninstall = false
+    }
+
+    /// Cancels all in-flight scans, pending plans, pickers, Quick Look, and active execution state.
     func cancelActiveWork() {
         executionGeneration = UUID()
         analyzeScanGeneration = UUID()
@@ -707,16 +775,19 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         }
     }
 
-    /// Starts a streaming `getattrlistbulk(2)` tree scan rooted at `url`.
-    func scanAnalyze(at url: URL) {
+    /// Starts a streaming `getattrlistbulk(2)` tree scan rooted at `url`, always dropping any prior tree before scanning.
+    func scanAnalyze(at url: URL, preserveParentStack: Bool = false) {
         analyzeScanTask?.cancel()
         let generation = UUID()
         analyzeScanGeneration = generation
         let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
-        if canonical != analyzeRootURL {
-            analyzeTreeRoot = nil
-            analyzeLargeFiles = []
-            hasScannedAnalyze = false
+        // Always release the previous tree before starting a new scan (even for same-root refresh) to prevent 2x peak memory.
+        analyzeTreeRoot = nil
+        analyzeLargeFiles = []
+        analyzeTrashabilityCache = [:]
+        hasScannedAnalyze = false
+        if !preserveParentStack {
+            analyzeParentRootStack = []
         }
         analyzeRootURL = canonical
         analyzeCurrentDirectoryURL = canonical
@@ -759,23 +830,35 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         }
     }
 
-    /// Drills into a child directory inside `Analyze` tree view.
+    /// Drills into a child directory inside `Analyze` tree view, triggering an on-demand focused scan when descendants were pruned.
     func drillIntoAnalyzeNode(_ node: SpaceTreeNode) {
         guard node.isDirectory else { return }
+        if node.hasUnloadedChildren {
+            if analyzeParentRootStack.last != analyzeRootURL {
+                analyzeParentRootStack.append(analyzeRootURL)
+            }
+            scanAnalyze(at: node.url, preserveParentStack: true)
+            return
+        }
         analyzeCurrentDirectoryURL = node.url
         selectedAnalyzeIDs = []
         analyzeFocusedRowID = node.children.first?.id
     }
 
-    /// Navigates up one directory level inside `Analyze` tree view (bounded by `analyzeTreeRoot`).
+    /// Navigates up one directory level inside `Analyze` tree view, stepping back across on-demand deep scan roots when needed.
     func navigateAnalyzeParent() {
         let chain = analyzeBreadcrumbs
-        guard chain.count >= 2 else { return }
-        let previousCurrent = chain[chain.count - 1]
-        let parent = chain[chain.count - 2]
-        analyzeCurrentDirectoryURL = parent.url
-        selectedAnalyzeIDs = []
-        analyzeFocusedRowID = previousCurrent.id
+        if chain.count >= 2 {
+            let previousCurrent = chain[chain.count - 1]
+            let parent = chain[chain.count - 2]
+            analyzeCurrentDirectoryURL = parent.url
+            selectedAnalyzeIDs = []
+            analyzeFocusedRowID = previousCurrent.id
+            return
+        }
+        if let previousRoot = analyzeParentRootStack.popLast() {
+            scanAnalyze(at: previousRoot, preserveParentStack: true)
+        }
     }
 
     /// Jumps directly to a breadcrumb node inside `Analyze`.
@@ -814,13 +897,22 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         drillIntoAnalyzeNode(node)
     }
 
-    /// Checks whether an item inside `Analyze` is permitted to be moved to Trash by `ProtectedPathGuard`.
+    /// Checks whether an item inside `Analyze` is permitted to be moved to Trash by `ProtectedPathGuard`, caching per path for the active scan.
     func canTrashAnalyzeURL(_ url: URL) -> Bool {
-        ProtectedPathGuard.validateForTrash(
+        let key = url.path
+        if let cached = analyzeTrashabilityCache[key] {
+            return cached
+        }
+        let allowed = ProtectedPathGuard.validateForTrash(
             url: url,
             scope: .analyzeSelection(scanRoot: analyzeRootURL),
             homeURL: homeURL
         )
+        if analyzeTrashabilityCache.count > 4_096 {
+            analyzeTrashabilityCache.removeAll(keepingCapacity: true)
+        }
+        analyzeTrashabilityCache[key] = allowed
+        return allowed
     }
 
     /// Toggles Trash selection for an `Analyze` row when permitted by `ProtectedPathGuard`.

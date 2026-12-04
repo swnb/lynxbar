@@ -214,8 +214,10 @@ enum CPUProvider {
         var numCPUs: natural_t = 0
         var cpuInfo: processor_info_array_t!
         var numCPUInfo: mach_msg_type_number_t = 0
+        let hostPort = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, hostPort) }
         let result = host_processor_info(
-            mach_host_self(),
+            hostPort,
             PROCESSOR_CPU_LOAD_INFO,
             &numCPUs,
             &cpuInfo,

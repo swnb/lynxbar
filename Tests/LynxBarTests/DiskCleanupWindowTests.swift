@@ -53,6 +53,72 @@ final class DiskCleanupWindowTests: XCTestCase {
         XCTAssertFalse(fixture.viewModel.isScanningAnalyze)
     }
 
+    func testClosingWindowReleasesCachedAnalyzeTreeAndScanLists() async throws {
+        let mockHome = try makeTempDir("release-cache")
+        let nestedFile = mockHome.appendingPathComponent("Projects/demo/blob.bin")
+        try FileManager.default.createDirectory(
+            at: nestedFile.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data(repeating: 0x33, count: 32_768).write(to: nestedFile)
+
+        let fixture = makeStudioFixture(homeURL: mockHome)
+        let controller = DiskCleanupWindowController(viewModel: fixture.viewModel)
+
+        fixture.viewModel.scanAnalyze(at: mockHome)
+        for _ in 0..<200 where fixture.viewModel.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(fixture.viewModel.analyzeTreeRoot)
+        XCTAssertTrue(fixture.viewModel.hasScannedAnalyze)
+        XCTAssertTrue(fixture.viewModel.hasCachedScanData)
+
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+
+        XCTAssertNil(fixture.viewModel.analyzeTreeRoot)
+        XCTAssertTrue(fixture.viewModel.analyzeLargeFiles.isEmpty)
+        XCTAssertTrue(fixture.viewModel.cleanItems.isEmpty)
+        XCTAssertTrue(fixture.viewModel.purgeItems.isEmpty)
+        XCTAssertTrue(fixture.viewModel.uninstallApps.isEmpty)
+        XCTAssertFalse(fixture.viewModel.hasScannedAnalyze)
+        XCTAssertFalse(fixture.viewModel.hasCachedScanData)
+    }
+
+    func testDrillingIntoTruncatedAnalyzeNodeTriggersFocusedScanAndBackReturns() async throws {
+        let mockHome = try makeTempDir("drill-truncated")
+        let packageFile = mockHome.appendingPathComponent("Demo.app/Contents/MacOS/exec.bin")
+        try FileManager.default.createDirectory(
+            at: packageFile.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data(repeating: 0x44, count: 16_384).write(to: packageFile)
+
+        let fixture = makeStudioFixture(homeURL: mockHome)
+        let vm = fixture.viewModel
+        vm.scanAnalyze(at: mockHome)
+        for _ in 0..<200 where vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        let appNode = try XCTUnwrap(vm.analyzeVisibleTreeChildren.first { $0.name == "Demo.app" })
+        XCTAssertTrue(appNode.hasUnloadedChildren)
+
+        // Drilling into a truncated package node re-roots an on-demand scan so Contents/ becomes inspectable.
+        vm.drillIntoAnalyzeNode(appNode)
+        for _ in 0..<200 where vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.analyzeRootURL.lastPathComponent, "Demo.app")
+        XCTAssertTrue(vm.analyzeVisibleTreeChildren.contains { $0.name == "Contents" })
+
+        // Navigating back restores the previous root seamlessly.
+        vm.navigateAnalyzeParent()
+        for _ in 0..<200 where vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.analyzeRootURL, mockHome.standardizedFileURL.resolvingSymlinksInPath())
+    }
+
     func testStudioViewModelConservativeSelectionWhitelistAndMixedExecutionFlow() async throws {
         let mockHome = try makeTempDir("studio-flow")
         let derivedChild = mockHome.appendingPathComponent(

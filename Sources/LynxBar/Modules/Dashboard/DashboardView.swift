@@ -68,6 +68,7 @@ struct DashboardView: View {
     @ObservedObject var accessoryPower: AccessoryPowerViewModel
     @ObservedObject var aiUsage: AIUsageViewModel
     @ObservedObject private var settings = Settings.shared
+    @ObservedObject private var diagnostics = AppDiagnosticsCoordinator.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var sessionState: DashboardSessionState
     private let onContextChange: (PanelDemandContext) -> Void
@@ -133,9 +134,13 @@ struct DashboardView: View {
             DashboardHeader(
                 healthSeverity: currentHealth.severity,
                 isSettingsSelected: selection == .settings,
+                hasDiagnosticNotice: diagnostics.unacknowledgedIncident != nil,
                 onToggleSettings: {
                     sessionState.toggleSettings(visibleSections: visibleSections)
-                }
+                },
+                onOpenAbout: openAbout,
+                onOpenReportIssue: openReportIssue,
+                onQuit: quitApp
             )
 
             if Self.isSectionHiddenFromDock(selection: selection, visibleSections: visibleSections) {
@@ -346,14 +351,19 @@ struct DashboardHeaderBadgePresentation: Equatable {
     let accessibilityStatusKey: String
 }
 
-/// Fixed 42pt brand header displaying the LynxBar icon, host name, live health status badge, and Settings button.
+/// Fixed 42pt brand header displaying the LynxBar icon, host name, live health status badge, Settings button, and app actions menu.
 struct DashboardHeader: View {
     var healthSeverity: HealthSeverity = .healthy
     var isSettingsSelected: Bool = false
+    var hasDiagnosticNotice: Bool = false
     var onToggleSettings: () -> Void = {}
+    var onOpenAbout: () -> Void = {}
+    var onOpenReportIssue: () -> Void = {}
+    var onQuit: () -> Void = {}
 
     @FocusState private var isSettingsFocused: Bool
     @State private var isSettingsHovered = false
+    @State private var isMoreHovered = false
 
     /// 将 `SystemHealthEvaluator` 的真实严重度映射为顶部胶囊标签与 VoiceOver 状态键（纯函数，便于单测）。
     static func badgePresentation(for severity: HealthSeverity) -> DashboardHeaderBadgePresentation {
@@ -435,7 +445,10 @@ struct DashboardHeader: View {
                     .strokeBorder(badgeTint.opacity(0.22), lineWidth: 0.5)
             }
 
-            settingsButton
+            HStack(spacing: 2) {
+                settingsButton
+                moreMenuButton
+            }
         }
         .padding(.horizontal, 12)
         .frame(height: 42)
@@ -485,6 +498,58 @@ struct DashboardHeader: View {
         .help(NSLocalizedString("Settings", comment: ""))
         .accessibilityLabel(NSLocalizedString("Settings", comment: ""))
         .accessibilityAddTraits(isSettingsSelected ? .isSelected : [])
+    }
+
+    /// Top-right overflow menu exposing About, Report Issue (with abnormal-exit badge when present), and Quit LynxBar.
+    private var moreMenuButton: some View {
+        Menu {
+            Button {
+                onOpenAbout()
+            } label: {
+                Label("About LynxBar", systemImage: "info.circle")
+            }
+
+            Button {
+                onOpenReportIssue()
+            } label: {
+                Label(
+                    hasDiagnosticNotice ? "Report Issue… (Recent Crash Detected)" : "Report Issue…",
+                    systemImage: hasDiagnosticNotice ? "exclamationmark.triangle" : "exclamationmark.bubble"
+                )
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                onQuit()
+            } label: {
+                Label("Quit LynxBar", systemImage: "power")
+            }
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "ellipsis.circle")
+                    .font(Theme.Font.callout.weight(.semibold))
+                    .foregroundStyle(isMoreHovered ? Theme.ink : Theme.secondaryInk)
+                    .frame(width: 28, height: 28)
+                    .v2InteractiveSurface()
+                    .background(isMoreHovered ? Theme.hoverFill : Color.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                if hasDiagnosticNotice {
+                    Circle()
+                        .fill(Theme.warning)
+                        .frame(width: 6, height: 6)
+                        .padding(.top, 5)
+                        .padding(.trailing, 4)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { isMoreHovered = $0 }
+        .help(NSLocalizedString("More actions", comment: ""))
+        .accessibilityLabel(NSLocalizedString("More actions", comment: ""))
     }
 
     /// Renders the custom `MenuBarIcon` template asset when available, falling back to an SF Symbol.

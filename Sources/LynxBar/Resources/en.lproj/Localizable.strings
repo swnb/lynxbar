@@ -1402,3 +1402,9 @@
 "Permission denied while opening this folder." = "Permission denied while opening this folder.";
 "The target path is not a folder." = "The target path is not a folder.";
 "Symbolic links are not followed during scanning." = "Symbolic links are not followed during scanning.";
+"More actions" = "More actions";
+"Report Issue… (Recent Crash Detected)" = "Report Issue… (Recent Crash Detected)";
+"Export…" = "Export…";
+"Diagnostic report exported" = "Diagnostic report exported";
+"Export Sanitized Diagnostics" = "Export Sanitized Diagnostics";
+"App version, macOS, self memory, recent local incidents & error summary · zero paths, IPs, or tokens" = "App version, macOS, self memory, recent local incidents & error summary · zero paths, IPs, or tokens";

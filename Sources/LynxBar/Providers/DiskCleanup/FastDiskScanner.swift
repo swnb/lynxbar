@@ -24,9 +24,13 @@ struct FastDirectorySize: Sendable, Equatable {
 }
 
 /// Recursive directory or file node produced by `FastDiskScanner.scanTree` for interactive space analysis.
+///
+/// Stores canonical path `id` instead of a heap-allocated `URL` and derives `url` on demand so large directory
+/// trees stay compact in memory. When `hasUnloadedChildren` is `true`, deep descendants were rolled up into
+/// `allocatedBytes` / `logicalBytes` / `itemCount` without materializing child nodes; drilling into the
+/// directory triggers an on-demand focused scan.
 struct SpaceTreeNode: Identifiable, Sendable, Equatable {
     let id: String
-    let url: URL
     let name: String
     let isDirectory: Bool
     let allocatedBytes: UInt64
@@ -35,6 +39,36 @@ struct SpaceTreeNode: Identifiable, Sendable, Equatable {
     let modifiedAt: Date?
     let children: [SpaceTreeNode]
     let inaccessibleDirectoryCount: Int
+    let hasUnloadedChildren: Bool
+
+    /// Derives the file URL from canonical path `id` on demand instead of retaining a `CFURL` per node.
+    var url: URL {
+        URL(fileURLWithPath: id, isDirectory: isDirectory)
+    }
+
+    init(
+        id: String,
+        name: String,
+        isDirectory: Bool,
+        allocatedBytes: UInt64,
+        logicalBytes: UInt64,
+        itemCount: Int,
+        modifiedAt: Date?,
+        children: [SpaceTreeNode],
+        inaccessibleDirectoryCount: Int,
+        hasUnloadedChildren: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.isDirectory = isDirectory
+        self.allocatedBytes = allocatedBytes
+        self.logicalBytes = logicalBytes
+        self.itemCount = itemCount
+        self.modifiedAt = modifiedAt
+        self.children = children
+        self.inaccessibleDirectoryCount = inaccessibleDirectoryCount
+        self.hasUnloadedChildren = hasUnloadedChildren
+    }
 
     /// Resolves a descendant node matching `targetURL` (by standardized path), returning `self` when equal.
     func node(at targetURL: URL) -> SpaceTreeNode? {
@@ -147,16 +181,28 @@ struct FastDiskScanner: Sendable {
     let maxDirectFilesPerDirectory: Int
     /// Maximum large/old files retained in `FastTreeScanResult.largeFiles`.
     let maxLargeFileResults: Int
+    /// Maximum directory depth materialized into interactive `SpaceTreeNode` children (deeper subtrees roll up exact totals).
+    let maxRetainedDepth: Int
+    /// Global ceiling on materialized directory nodes across one `scanTree` pass (excess subtrees roll up exact totals).
+    let maxRetainedDirectoryNodes: Int
+    /// Global ceiling on materialized direct file nodes across one `scanTree` pass (excess files roll up exact totals).
+    let maxRetainedFileNodes: Int
 
-    /// Initializes a scanner with bounded descriptor concurrency and memory caps.
+    /// Initializes a scanner with bounded descriptor concurrency and global tree memory caps.
     init(
         maxConcurrency: Int = 6,
-        maxDirectFilesPerDirectory: Int = 200,
-        maxLargeFileResults: Int = 500
+        maxDirectFilesPerDirectory: Int = 100,
+        maxLargeFileResults: Int = 500,
+        maxRetainedDepth: Int = 4,
+        maxRetainedDirectoryNodes: Int = 15_000,
+        maxRetainedFileNodes: Int = 40_000
     ) {
         self.maxConcurrency = max(1, min(16, maxConcurrency))
         self.maxDirectFilesPerDirectory = max(10, maxDirectFilesPerDirectory)
         self.maxLargeFileResults = max(20, maxLargeFileResults)
+        self.maxRetainedDepth = max(1, maxRetainedDepth)
+        self.maxRetainedDirectoryNodes = max(1, maxRetainedDirectoryNodes)
+        self.maxRetainedFileNodes = max(0, maxRetainedFileNodes)
     }
 
     // MARK: - Darwin Constants & Bulk Entry Model
@@ -176,6 +222,31 @@ struct FastDiskScanner: Sendable {
         "/net",
         "/home",
     ]
+
+    /// Bundle/package extensions whose internals are rolled up for exact size without consuming tree node budget (drilling in rescans on demand).
+    private static let opaquePackageExtensions: Set<String> = [
+        "app",
+        "framework",
+        "bundle",
+        "kext",
+        "xpc",
+        "appex",
+        "plugin",
+        "photoslibrary",
+        "fcpbundle",
+        "logicx",
+        "vmwarevm",
+        "utm",
+        "xcarchive",
+    ]
+
+    /// Returns `true` when `name` has an opaque macOS package extension whose internals should roll up without retaining subnodes.
+    private static func isOpaquePackageName(_ name: String) -> Bool {
+        guard let dotIndex = name.lastIndex(of: ".") else { return false }
+        let extStart = name.index(after: dotIndex)
+        guard extStart < name.endIndex else { return false }
+        return opaquePackageExtensions.contains(name[extStart...].lowercased())
+    }
 
     private enum BulkReadResult {
         case entries([BulkEntry], inaccessibleEntryCount: Int)
@@ -320,7 +391,7 @@ struct FastDiskScanner: Sendable {
         }
     }
 
-    /// Streams incremental progress and builds a drillable `SpaceTreeNode` tree plus large/old files for `Analyze`.
+    /// Streams incremental progress and builds a memory-bounded drillable `SpaceTreeNode` tree plus large/old files for `Analyze`.
     func scanTree(
         at url: URL,
         largeFileThreshold: UInt64 = 100 * 1_048_576,
@@ -331,6 +402,9 @@ struct FastDiskScanner: Sendable {
         let maxConcurrency = self.maxConcurrency
         let maxDirectFiles = self.maxDirectFilesPerDirectory
         let maxLargeFiles = self.maxLargeFileResults
+        let maxRetainedDepth = self.maxRetainedDepth
+        let maxRetainedDirectoryNodes = self.maxRetainedDirectoryNodes
+        let maxRetainedFileNodes = self.maxRetainedFileNodes
 
         return AsyncThrowingStream(bufferingPolicy: .bufferingNewest(32)) { continuation in
             let worker = Task.detached(priority: .userInitiated) {
@@ -397,7 +471,15 @@ struct FastDiskScanner: Sendable {
                     lastProgressReportUptime: startedAt
                 ))
                 let coordinator = BoundedWorkCoordinator<TreeWorkItem>(
-                    initialItems: [TreeWorkItem(nodeID: 0, path: rootPath, depth: 0)]
+                    initialItems: [
+                        TreeWorkItem(
+                            ownerNodeID: 0,
+                            path: rootPath,
+                            depth: 0,
+                            isRetainedNode: true,
+                            retainDescendants: true
+                        )
+                    ]
                 )
 
                 await withTaskCancellationHandler {
@@ -412,6 +494,10 @@ struct FastDiskScanner: Sendable {
                                         item: item,
                                         rootDev: rootDev,
                                         maxDirectFiles: maxDirectFiles,
+                                        maxLargeFiles: maxLargeFiles,
+                                        maxRetainedDepth: maxRetainedDepth,
+                                        maxRetainedDirectoryNodes: maxRetainedDirectoryNodes,
+                                        maxRetainedFileNodes: maxRetainedFileNodes,
                                         largeFileThreshold: largeFileThreshold,
                                         oldFileThreshold: oldFileThreshold,
                                         oldFileAge: oldFileAge,
@@ -435,28 +521,40 @@ struct FastDiskScanner: Sendable {
                     return
                 }
 
-                let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startedAt)
-                let finalResult = treeState.withLock { st -> FastTreeScanResult in
-                    let rootNode = Self.materializeTree(nodes: st.nodes)
-                    var sortedLarge = st.largeFiles
-                    sortedLarge.sort {
-                        if $0.allocatedBytes != $1.allocatedBytes {
-                            return $0.allocatedBytes > $1.allocatedBytes
-                        }
-                        return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-                    }
-                    if sortedLarge.count > maxLargeFiles {
-                        sortedLarge = Array(sortedLarge.prefix(maxLargeFiles))
-                    }
-                    return FastTreeScanResult(
-                        rootNode: rootNode,
-                        largeFiles: sortedLarge,
-                        scannedItems: st.totalItems,
-                        inaccessibleDirectoryCount: st.totalInaccessible,
-                        skippedDatalessCount: st.totalSkippedDataless,
-                        duration: elapsed
+                // Move traversal state out of the lock and release dedup sets before materializing the tree.
+                var (extractedNodes, sortedLarge, totalItems, totalInaccessible, totalSkippedDataless) = treeState.withLock {
+                    st -> ([MutableTreeNode], [FastLargeFileEntry], Int, Int, Int) in
+                    var movedNodes: [MutableTreeNode] = []
+                    swap(&movedNodes, &st.nodes)
+                    var movedLarge: [FastLargeFileEntry] = []
+                    swap(&movedLarge, &st.largeFiles)
+                    st.seenDirectories.removeAll(keepingCapacity: false)
+                    st.seenHardLinks.removeAll(keepingCapacity: false)
+                    return (
+                        movedNodes,
+                        movedLarge,
+                        st.totalItems,
+                        st.totalInaccessible,
+                        st.totalSkippedDataless
                     )
                 }
+
+                guard let rootNode = Self.materializeTree(nodes: &extractedNodes) else {
+                    continuation.finish(throwing: CancellationError())
+                    return
+                }
+                extractedNodes.removeAll(keepingCapacity: false)
+
+                Self.trimLargeFiles(&sortedLarge, limit: maxLargeFiles)
+                let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startedAt)
+                let finalResult = FastTreeScanResult(
+                    rootNode: rootNode,
+                    largeFiles: sortedLarge,
+                    scannedItems: totalItems,
+                    inaccessibleDirectoryCount: totalInaccessible,
+                    skippedDatalessCount: totalSkippedDataless,
+                    duration: elapsed
+                )
 
                 continuation.yield(.completed(finalResult))
                 continuation.finish()
@@ -557,10 +655,18 @@ struct FastDiskScanner: Sendable {
     }
 
     /// Processes a single directory during `scanTree`, returning discovered child work and an optional throttled progress snapshot.
+    ///
+    /// When `item.isRetainedNode` is `false` or `item.retainDescendants` is `false`, entries are rolled up into
+    /// `item.ownerNodeID` without allocating child tree nodes, keeping peak memory strictly bounded while
+    /// preserving exact byte/item totals and large-file discovery.
     private static func processTreeDirectory(
         item: TreeWorkItem,
         rootDev: dev_t,
         maxDirectFiles: Int,
+        maxLargeFiles: Int,
+        maxRetainedDepth: Int,
+        maxRetainedDirectoryNodes: Int,
+        maxRetainedFileNodes: Int,
         largeFileThreshold: UInt64,
         oldFileThreshold: UInt64,
         oldFileAge: TimeInterval,
@@ -571,7 +677,7 @@ struct FastDiskScanner: Sendable {
         case .failed(let code):
             if code == EACCES || code == EPERM {
                 treeState.withLock { st in
-                    st.nodes[item.nodeID].inaccessibleDirectoryCount += 1
+                    st.nodes[item.ownerNodeID].inaccessibleDirectoryCount += 1
                     st.totalInaccessible += 1
                 }
             }
@@ -582,13 +688,23 @@ struct FastDiskScanner: Sendable {
             var directItemCount = 0
             var localDataless = 0
             var directFiles: [SpaceTreeNode] = []
+            var directFilesMinKeptBytes: UInt64 = 0
+            var directFilesTruncated = false
             var localLargeFiles: [FastLargeFileEntry] = []
             var discoveredDirs: [(path: String, name: String, modDate: Date?, dirID: DiskFileIdentity)] = []
+
+            // Snapshot current global large-file floor and whether direct file retention is still within budget.
+            let (largeFilesFloor, canRetainDirectFiles) = treeState.withLock { st -> (UInt64, Bool) in
+                let allowFiles = item.isRetainedNode
+                    && item.retainDescendants
+                    && (item.depth <= 1 || st.retainedFileNodeCount < maxRetainedFileNodes)
+                return (st.largeFilesMinKeptBytes, allowFiles)
+            }
+            var sawUnretainedRegularFile = false
 
             for entry in entries {
                 if Task.isCancelled { break }
                 let childPath = joinPath(item.path, entry.name)
-                let childURL = URL(fileURLWithPath: childPath, isDirectory: entry.objType == vtypeDirectory)
 
                 switch entry.objType {
                 case vtypeRegular:
@@ -604,28 +720,40 @@ struct FastDiskScanner: Sendable {
                     directItemCount += 1
                     directAllocated = saturatingAdd(directAllocated, entry.allocatedBytes)
                     directLogical = saturatingAdd(directLogical, entry.logicalBytes)
-                    if entry.allocatedBytes > 0 || directFiles.count < maxDirectFiles {
-                        directFiles.append(SpaceTreeNode(
-                            id: childPath,
-                            url: childURL,
-                            name: entry.name,
-                            isDirectory: false,
-                            allocatedBytes: entry.allocatedBytes,
-                            logicalBytes: entry.logicalBytes,
-                            itemCount: 1,
-                            modifiedAt: entry.modifiedAt,
-                            children: [],
-                            inaccessibleDirectoryCount: 0
-                        ))
+
+                    if canRetainDirectFiles {
+                        if directFiles.count < maxDirectFiles || entry.allocatedBytes >= directFilesMinKeptBytes {
+                            directFiles.append(SpaceTreeNode(
+                                id: childPath,
+                                name: entry.name,
+                                isDirectory: false,
+                                allocatedBytes: entry.allocatedBytes,
+                                logicalBytes: entry.logicalBytes,
+                                itemCount: 1,
+                                modifiedAt: entry.modifiedAt,
+                                children: [],
+                                inaccessibleDirectoryCount: 0
+                            ))
+                            if directFiles.count >= maxDirectFiles * 2 {
+                                Self.trimDirectFiles(&directFiles, limit: maxDirectFiles)
+                                directFilesMinKeptBytes = directFiles.last?.allocatedBytes ?? 0
+                                directFilesTruncated = true
+                            }
+                        } else {
+                            directFilesTruncated = true
+                        }
+                    } else if item.isRetainedNode {
+                        sawUnretainedRegularFile = true
                     }
+
                     let modDate = entry.modifiedAt ?? now
                     let age = max(0, now.timeIntervalSince(modDate))
                     let isLarge = entry.allocatedBytes >= largeFileThreshold
                     let isOldLarge = !isLarge && entry.allocatedBytes >= oldFileThreshold && age >= oldFileAge
-                    if isLarge || isOldLarge {
+                    if (isLarge || isOldLarge) && entry.allocatedBytes >= largeFilesFloor {
                         localLargeFiles.append(FastLargeFileEntry(
                             id: childPath,
-                            url: childURL,
+                            url: URL(fileURLWithPath: childPath, isDirectory: false),
                             name: entry.name,
                             parentPath: item.path,
                             allocatedBytes: entry.allocatedBytes,
@@ -655,45 +783,95 @@ struct FastDiskScanner: Sendable {
             }
 
             if directFiles.count > maxDirectFiles {
-                directFiles.sort {
-                    if $0.allocatedBytes != $1.allocatedBytes { return $0.allocatedBytes > $1.allocatedBytes }
-                    return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-                }
-                directFiles = Array(directFiles.prefix(maxDirectFiles))
+                Self.trimDirectFiles(&directFiles, limit: maxDirectFiles)
+                directFilesTruncated = true
             }
 
             let cAllocated = directAllocated
             let cLogical = directLogical
             let cItems = directItemCount
             let cFiles = directFiles
+            let cFilesTruncated = directFilesTruncated
+            let cSawUnretainedFile = sawUnretainedRegularFile
             let cDataless = localDataless
             let cLargeFiles = localLargeFiles
             let cDirs = discoveredDirs
 
             return treeState.withLock { st in
-                st.nodes[item.nodeID].directAllocatedBytes = saturatingAdd(st.nodes[item.nodeID].directAllocatedBytes, cAllocated)
-                st.nodes[item.nodeID].directLogicalBytes = saturatingAdd(st.nodes[item.nodeID].directLogicalBytes, cLogical)
-                st.nodes[item.nodeID].directItemCount += cItems
-                st.nodes[item.nodeID].inaccessibleDirectoryCount += inaccessibleEntryCount
-                st.nodes[item.nodeID].directFiles = cFiles
+                st.nodes[item.ownerNodeID].directAllocatedBytes = saturatingAdd(
+                    st.nodes[item.ownerNodeID].directAllocatedBytes,
+                    cAllocated
+                )
+                st.nodes[item.ownerNodeID].directLogicalBytes = saturatingAdd(
+                    st.nodes[item.ownerNodeID].directLogicalBytes,
+                    cLogical
+                )
+                st.nodes[item.ownerNodeID].directItemCount += cItems
+                st.nodes[item.ownerNodeID].inaccessibleDirectoryCount += inaccessibleEntryCount
+
+                if item.isRetainedNode {
+                    if !cFiles.isEmpty {
+                        st.nodes[item.ownerNodeID].directFiles = cFiles
+                        st.retainedFileNodeCount += cFiles.count
+                    }
+                    if cSawUnretainedFile || (cFilesTruncated && !item.retainDescendants) {
+                        st.nodes[item.ownerNodeID].hasUnloadedChildren = true
+                    }
+                }
+
                 st.totalItems += cItems
                 st.totalAllocatedBytes = saturatingAdd(st.totalAllocatedBytes, cAllocated)
                 st.totalInaccessible += inaccessibleEntryCount
                 st.totalSkippedDataless += cDataless
-                if !cLargeFiles.isEmpty { st.largeFiles.append(contentsOf: cLargeFiles) }
+
+                if !cLargeFiles.isEmpty {
+                    for candidate in cLargeFiles {
+                        if st.largeFiles.count < maxLargeFiles || candidate.allocatedBytes >= st.largeFilesMinKeptBytes {
+                            st.largeFiles.append(candidate)
+                        }
+                    }
+                    if st.largeFiles.count >= maxLargeFiles * 2 {
+                        Self.trimLargeFiles(&st.largeFiles, limit: maxLargeFiles)
+                        st.largeFilesMinKeptBytes = st.largeFiles.last?.allocatedBytes ?? 0
+                    }
+                }
 
                 var nextWork: [TreeWorkItem] = []
                 for dir in cDirs where st.seenDirectories.insert(dir.dirID).inserted {
-                    let nextID = st.nodes.count
-                    st.nodes.append(MutableTreeNode(
-                        id: nextID,
-                        path: dir.path,
-                        name: dir.name,
-                        depth: item.depth + 1,
-                        modifiedAt: dir.modDate
-                    ))
-                    st.nodes[item.nodeID].childDirectoryIDs.append(nextID)
-                    nextWork.append(TreeWorkItem(nodeID: nextID, path: dir.path, depth: item.depth + 1))
+                    let nextDepth = item.depth + 1
+                    let shouldRetainChildNode = item.isRetainedNode
+                        && item.retainDescendants
+                        && nextDepth <= maxRetainedDepth
+                        && st.nodes.count < maxRetainedDirectoryNodes
+
+                    if shouldRetainChildNode {
+                        let nextID = st.nodes.count
+                        let isPackage = Self.isOpaquePackageName(dir.name)
+                        st.nodes.append(MutableTreeNode(
+                            id: nextID,
+                            path: dir.path,
+                            name: dir.name,
+                            depth: nextDepth,
+                            modifiedAt: dir.modDate
+                        ))
+                        st.nodes[item.ownerNodeID].childDirectoryIDs.append(nextID)
+                        nextWork.append(TreeWorkItem(
+                            ownerNodeID: nextID,
+                            path: dir.path,
+                            depth: nextDepth,
+                            isRetainedNode: true,
+                            retainDescendants: !isPackage
+                        ))
+                    } else {
+                        st.nodes[item.ownerNodeID].hasUnloadedChildren = true
+                        nextWork.append(TreeWorkItem(
+                            ownerNodeID: item.ownerNodeID,
+                            path: dir.path,
+                            depth: nextDepth,
+                            isRetainedNode: false,
+                            retainDescendants: false
+                        ))
+                    }
                 }
 
                 let uptime = ProcessInfo.processInfo.systemUptime
@@ -964,21 +1142,61 @@ struct FastDiskScanner: Sendable {
 
     // MARK: - Bottom-Up Tree Materialization & Helpers
 
-    /// Rolls up recursive allocated bytes, logical bytes, item counts, and inaccessible counts bottom-up.
-    private static func materializeTree(nodes: [MutableTreeNode]) -> SpaceTreeNode {
+    /// Sorts and trims a directory's direct file list in place to at most `limit` largest entries.
+    private static func trimDirectFiles(_ files: inout [SpaceTreeNode], limit: Int) {
+        files.sort {
+            if $0.allocatedBytes != $1.allocatedBytes {
+                return $0.allocatedBytes > $1.allocatedBytes
+            }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        if files.count > limit {
+            files.removeSubrange(limit...)
+        }
+    }
+
+    /// Sorts and trims discovered large/old file candidates in place to at most `limit` largest entries.
+    private static func trimLargeFiles(_ files: inout [FastLargeFileEntry], limit: Int) {
+        files.sort {
+            if $0.allocatedBytes != $1.allocatedBytes {
+                return $0.allocatedBytes > $1.allocatedBytes
+            }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        if files.count > limit {
+            files.removeSubrange(limit...)
+        }
+    }
+
+    /// Rolls up recursive allocated bytes, logical bytes, item counts, and inaccessible counts bottom-up,
+    /// consuming `nodes` destructively to avoid copy-on-write duplication and honoring task cancellation.
+    private static func materializeTree(nodes: inout [MutableTreeNode]) -> SpaceTreeNode? {
+        guard !nodes.isEmpty else { return nil }
         var built = Array<SpaceTreeNode?>(repeating: nil, count: nodes.count)
         let indicesByDepthDescending = nodes.indices.sorted { nodes[$0].depth > nodes[$1].depth }
 
-        for idx in indicesByDepthDescending {
-            let node = nodes[idx]
-            var totalAllocated = node.directAllocatedBytes
-            var totalLogical = node.directLogicalBytes
-            var totalItems = node.directItemCount
-            var totalInaccessible = node.inaccessibleDirectoryCount
-            var children: [SpaceTreeNode] = node.directFiles
+        for (step, idx) in indicesByDepthDescending.enumerated() {
+            if step & 0xFF == 0, Task.isCancelled {
+                return nil
+            }
+            var totalAllocated = nodes[idx].directAllocatedBytes
+            var totalLogical = nodes[idx].directLogicalBytes
+            var totalItems = nodes[idx].directItemCount
+            var totalInaccessible = nodes[idx].inaccessibleDirectoryCount
+            let path = nodes[idx].path
+            let name = nodes[idx].name
+            let modifiedAt = nodes[idx].modifiedAt
+            let hasUnloadedChildren = nodes[idx].hasUnloadedChildren
 
-            for childID in node.childDirectoryIDs {
+            var children: [SpaceTreeNode] = []
+            swap(&children, &nodes[idx].directFiles)
+            var childIDs: [Int] = []
+            swap(&childIDs, &nodes[idx].childDirectoryIDs)
+            children.reserveCapacity(children.count + childIDs.count)
+
+            for childID in childIDs {
                 guard let childNode = built[childID] else { continue }
+                built[childID] = nil
                 totalAllocated = saturatingAdd(totalAllocated, childNode.allocatedBytes)
                 totalLogical = saturatingAdd(totalLogical, childNode.logicalBytes)
                 totalItems += childNode.itemCount
@@ -994,31 +1212,20 @@ struct FastDiskScanner: Sendable {
             }
 
             built[idx] = SpaceTreeNode(
-                id: node.path,
-                url: URL(fileURLWithPath: node.path, isDirectory: true),
-                name: node.name,
+                id: path,
+                name: name,
                 isDirectory: true,
                 allocatedBytes: totalAllocated,
                 logicalBytes: totalLogical,
                 itemCount: totalItems,
-                modifiedAt: node.modifiedAt,
+                modifiedAt: modifiedAt,
                 children: children,
-                inaccessibleDirectoryCount: totalInaccessible
+                inaccessibleDirectoryCount: totalInaccessible,
+                hasUnloadedChildren: hasUnloadedChildren
             )
         }
 
-        return built[0] ?? SpaceTreeNode(
-            id: "/",
-            url: URL(fileURLWithPath: "/", isDirectory: true),
-            name: "/",
-            isDirectory: true,
-            allocatedBytes: 0,
-            logicalBytes: 0,
-            itemCount: 0,
-            modifiedAt: nil,
-            children: [],
-            inaccessibleDirectoryCount: 0
-        )
+        return built[0]
     }
 
     private static func date(from ts: timespec) -> Date {
@@ -1056,9 +1263,11 @@ private struct MeasureAccumulator: Sendable {
 }
 
 private struct TreeWorkItem: Sendable {
-    let nodeID: Int
+    let ownerNodeID: Int
     let path: String
     let depth: Int
+    let isRetainedNode: Bool
+    let retainDescendants: Bool
 }
 
 private struct MutableTreeNode: Sendable {
@@ -1071,6 +1280,7 @@ private struct MutableTreeNode: Sendable {
     var directLogicalBytes: UInt64 = 0
     var directItemCount: Int = 0
     var inaccessibleDirectoryCount: Int = 0
+    var hasUnloadedChildren: Bool = false
     var childDirectoryIDs: [Int] = []
     var directFiles: [SpaceTreeNode] = []
 }
@@ -1080,6 +1290,8 @@ private struct TreeScanState: Sendable {
     var seenDirectories: Set<DiskFileIdentity>
     var seenHardLinks = Set<DiskFileIdentity>()
     var largeFiles: [FastLargeFileEntry] = []
+    var largeFilesMinKeptBytes: UInt64 = 0
+    var retainedFileNodeCount = 0
     var totalItems = 0
     var totalAllocatedBytes: UInt64 = 0
     var totalInaccessible = 0

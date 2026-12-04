@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import os
 
 /// 网络进程榜单排序维度：支持综合总速率、仅下载优先与仅上传优先切换。
 enum NetworkProcessSortMode: String, CaseIterable, Hashable, Sendable {
@@ -81,42 +83,103 @@ enum NetworkProcessProvider {
         case unavailable
     }
 
-    /// Samples cumulative per-process external network byte counters using `/usr/bin/nettop`.
+    /// Maximum stdout bytes buffered from a single `nettop` snapshot before truncating.
+    static let maxOutputBytes = 4 * 1_048_576
+    /// Maximum wall-clock duration allowed for one `nettop -L 1` snapshot before termination.
+    static let sampleTimeoutSeconds: TimeInterval = 5
+
+    /// Samples cumulative per-process external network byte counters using `/usr/bin/nettop` with timeout and byte bounds.
     static func sample() -> Snapshot {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-        process.arguments = [
-            "-P",
-            "-L", "1",
-            "-J", "bytes_in,bytes_out",
-            "-n",
-            "-x",
-            "-t", "external",
-        ]
+        autoreleasepool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+            process.arguments = [
+                "-P",
+                "-L", "1",
+                "-J", "bytes_in,bytes_out",
+                "-n",
+                "-x",
+                "-t", "external",
+            ]
 
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
 
-        do {
-            try process.run()
-            // 先持续排空 stdout，再等待退出，避免进程很多时管道容量造成互等。
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0,
-                  let text = String(data: data, encoding: .utf8),
-                  let counters = parseCSV(text) else {
-                Log.network.warning(
-                    "nettop process attribution unavailable (exit status \(process.terminationStatus, privacy: .public))"
+            struct RunState {
+                var timedOut = false
+                var exited = false
+            }
+            let runState = OSAllocatedUnfairLock(initialState: RunState())
+
+            do {
+                try process.run()
+                try? output.fileHandleForWriting.close()
+
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: .now() + sampleTimeoutSeconds)
+                timer.setEventHandler {
+                    let shouldTerminate = runState.withLock { st -> Bool in
+                        guard !st.exited else { return false }
+                        st.timedOut = true
+                        return true
+                    }
+                    guard shouldTerminate else { return }
+                    let pid = process.processIdentifier
+                    if process.isRunning {
+                        process.terminate()
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                            let stillAlive = runState.withLock { !$0.exited }
+                            if stillAlive && pid > 0 && process.isRunning {
+                                _ = Darwin.kill(pid, SIGKILL)
+                            }
+                        }
+                    }
+                }
+                timer.resume()
+                defer {
+                    runState.withLock { $0.exited = true }
+                    timer.cancel()
+                    try? output.fileHandleForReading.close()
+                }
+
+                // Drain stdout incrementally with a hard byte ceiling so runaway output cannot blow up memory.
+                let readHandle = output.fileHandleForReading
+                var data = Data()
+                var truncated = false
+                while let chunk = try? readHandle.read(upToCount: 65_536), !chunk.isEmpty {
+                    if !truncated {
+                        let remaining = maxOutputBytes - data.count
+                        if remaining > 0 {
+                            data.append(chunk.prefix(remaining))
+                        }
+                        if chunk.count >= remaining {
+                            truncated = true
+                        }
+                    }
+                }
+                process.waitUntilExit()
+                runState.withLock { $0.exited = true }
+
+                let timedOut = runState.withLock { $0.timedOut }
+                guard !timedOut,
+                      process.terminationStatus == 0,
+                      let text = String(data: data, encoding: .utf8),
+                      let counters = parseCSV(text) else {
+                    Log.network.warning(
+                        "nettop process attribution unavailable (exit status \(process.terminationStatus, privacy: .public), timedOut \(timedOut, privacy: .public))"
+                    )
+                    return .unavailable
+                }
+                return .success(counters)
+            } catch {
+                try? output.fileHandleForReading.close()
+                try? output.fileHandleForWriting.close()
+                Log.network.error(
+                    "Failed to run nettop for process attribution: \(error.localizedDescription, privacy: .private)"
                 )
                 return .unavailable
             }
-            return .success(counters)
-        } catch {
-            Log.network.error(
-                "Failed to run nettop for process attribution: \(error.localizedDescription, privacy: .private)"
-            )
-            return .unavailable
         }
     }
 

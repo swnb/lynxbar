@@ -112,6 +112,7 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     private var publicIPRefreshInterval: ScheduledRefreshInterval
     private var processAttributionTracker = NetworkProcessAttributionTracker()
     private var task: Task<Void, Never>?
+    private var processAttributionTask: Task<(NetworkProcessProvider.Snapshot, Date), Never>?
     private var showPublicIPObservation: AnyCancellable?
     /// 仅由 `clearHistoryState()` 递增的清空代次，阻止清空前在途采样或选窗查询覆写已清空的曲线。
     private var historyClearGeneration: UInt64 = 0
@@ -236,14 +237,15 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
                 at: attemptTimestamp,
                 minimumInterval: Self.processAttributionRefreshInterval
             )
-        return shouldSampleProcesses
-            ? Task {
-                let processSnapshot = await self.processSampler()
-                // 速率分母必须截止到 nettop 快照真正完成的时刻，不能包含后续
-                // 历史查询与磁盘 actor 等待，否则系统繁忙时会低估进程流量。
-                return (processSnapshot, self.now())
-            }
-            : nil
+        guard shouldSampleProcesses else { return nil }
+        let attributionTask = Task {
+            let processSnapshot = await self.processSampler()
+            // 速率分母必须截止到 nettop 快照真正完成的时刻，不能包含后续
+            // 历史查询与磁盘 actor 等待，否则系统繁忙时会低估进程流量。
+            return (processSnapshot, self.now())
+        }
+        processAttributionTask = attributionTask
+        return attributionTask
     }
 
     private func sampleInterfaceCounters() async -> (
@@ -396,6 +398,7 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     ) async -> Bool {
         guard let attributionTask else { return true }
         let (processSnapshot, sampledAt) = await attributionTask.value
+        processAttributionTask = nil
         guard !Task.isCancelled else {
             processAttributionTracker.cancelAttempt()
             return false
@@ -536,6 +539,8 @@ final class NetworkViewModel: ObservableObject, DemandDrivenModule, ScheduledWak
     func stopSampling() {
         task?.cancel()
         task = nil
+        processAttributionTask?.cancel()
+        processAttributionTask = nil
         processAttributionTracker.cancelAttempt()
     }
 
