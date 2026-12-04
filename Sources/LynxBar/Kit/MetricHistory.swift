@@ -582,39 +582,37 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
                 isTruncated ? Self.scaledBytes($0, fraction: coveredFraction) : $0
             }
 
+            func allocateSliceBytes(
+                total: UInt64?,
+                remaining: inout UInt64?,
+                fraction: Double,
+                isLast: Bool
+            ) -> UInt64? {
+                guard let total, let rem = remaining else { return nil }
+                if isLast {
+                    remaining = 0
+                    return rem
+                }
+                let allocated = min(Self.scaledBytes(total, fraction: fraction), rem)
+                remaining = rem - allocated
+                return allocated
+            }
+
             for (index, slice) in slices.enumerated() {
                 let isLast = index == slices.count - 1
                 let fraction = min(1.0, max(0.0, slice.overlap / totalDuration))
-
-                let sliceRead: UInt64?
-                if let totalRead = delta.readBytes, let rem = remainingRead {
-                    if isLast {
-                        sliceRead = rem
-                        remainingRead = 0
-                    } else {
-                        let raw = Self.scaledBytes(totalRead, fraction: fraction)
-                        let clamped = min(raw, rem)
-                        sliceRead = clamped
-                        remainingRead = rem - clamped
-                    }
-                } else {
-                    sliceRead = nil
-                }
-
-                let sliceWrite: UInt64?
-                if let totalWrite = delta.writeBytes, let rem = remainingWrite {
-                    if isLast {
-                        sliceWrite = rem
-                        remainingWrite = 0
-                    } else {
-                        let raw = Self.scaledBytes(totalWrite, fraction: fraction)
-                        let clamped = min(raw, rem)
-                        sliceWrite = clamped
-                        remainingWrite = rem - clamped
-                    }
-                } else {
-                    sliceWrite = nil
-                }
+                let sliceRead = allocateSliceBytes(
+                    total: delta.readBytes,
+                    remaining: &remainingRead,
+                    fraction: fraction,
+                    isLast: isLast
+                )
+                let sliceWrite = allocateSliceBytes(
+                    total: delta.writeBytes,
+                    remaining: &remainingWrite,
+                    fraction: fraction,
+                    isLast: isLast
+                )
 
                 Self.insertOrMergeDiskTransferBucket(
                     readBytes: sliceRead,
@@ -644,46 +642,7 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         bucketWidth: TimeInterval,
         buckets: inout [DiskTransferBucket]
     ) {
-        if let lastIndex = buckets.indices.last {
-            let lastTimestamp = buckets[lastIndex].timestamp
-            if lastTimestamp == bucketDate {
-                Self.addDiskTransferSlice(
-                    readBytes: readBytes,
-                    writeBytes: writeBytes,
-                    duration: duration,
-                    bucketWidth: bucketWidth,
-                    to: &buckets[lastIndex]
-                )
-                return
-            }
-            if bucketDate > lastTimestamp {
-                var bucket = DiskTransferBucket(
-                    timestamp: bucketDate,
-                    readBytes: 0,
-                    writeBytes: 0,
-                    readCoveredDuration: 0,
-                    writeCoveredDuration: 0
-                )
-                Self.addDiskTransferSlice(
-                    readBytes: readBytes,
-                    writeBytes: writeBytes,
-                    duration: duration,
-                    bucketWidth: bucketWidth,
-                    to: &bucket
-                )
-                buckets.append(bucket)
-                return
-            }
-            if let existingIndex = buckets.lastIndex(where: { $0.timestamp == bucketDate }) {
-                Self.addDiskTransferSlice(
-                    readBytes: readBytes,
-                    writeBytes: writeBytes,
-                    duration: duration,
-                    bucketWidth: bucketWidth,
-                    to: &buckets[existingIndex]
-                )
-                return
-            }
+        func makeBucket() -> DiskTransferBucket {
             var bucket = DiskTransferBucket(
                 timestamp: bucketDate,
                 readBytes: 0,
@@ -698,26 +657,41 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
                 bucketWidth: bucketWidth,
                 to: &bucket
             )
-            let insertionIndex = buckets.firstIndex(where: { $0.timestamp > bucketDate }) ?? buckets.endIndex
-            buckets.insert(bucket, at: insertionIndex)
+            return bucket
+        }
+
+        guard let lastIndex = buckets.indices.last else {
+            buckets.append(makeBucket())
             return
         }
 
-        var bucket = DiskTransferBucket(
-            timestamp: bucketDate,
-            readBytes: 0,
-            writeBytes: 0,
-            readCoveredDuration: 0,
-            writeCoveredDuration: 0
-        )
-        Self.addDiskTransferSlice(
-            readBytes: readBytes,
-            writeBytes: writeBytes,
-            duration: duration,
-            bucketWidth: bucketWidth,
-            to: &bucket
-        )
-        buckets.append(bucket)
+        let lastTimestamp = buckets[lastIndex].timestamp
+        if lastTimestamp == bucketDate {
+            Self.addDiskTransferSlice(
+                readBytes: readBytes,
+                writeBytes: writeBytes,
+                duration: duration,
+                bucketWidth: bucketWidth,
+                to: &buckets[lastIndex]
+            )
+            return
+        }
+        if bucketDate > lastTimestamp {
+            buckets.append(makeBucket())
+            return
+        }
+        if let existingIndex = buckets.lastIndex(where: { $0.timestamp == bucketDate }) {
+            Self.addDiskTransferSlice(
+                readBytes: readBytes,
+                writeBytes: writeBytes,
+                duration: duration,
+                bucketWidth: bucketWidth,
+                to: &buckets[existingIndex]
+            )
+            return
+        }
+        let insertionIndex = buckets.firstIndex(where: { $0.timestamp > bucketDate }) ?? buckets.endIndex
+        buckets.insert(makeBucket(), at: insertionIndex)
     }
 
     /// 按重叠时间比例缩放字节数并做非负与无溢出上界保护。
