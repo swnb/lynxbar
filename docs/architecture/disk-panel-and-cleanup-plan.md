@@ -185,7 +185,10 @@ Phase 2 放弃厚重的 5 页签侧边栏工作台，借鉴 Mole 的「极简四
 
 ### 5.2 四大核心原生模块
 
-1. **`FastDiskScanner.swift`**：`open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` + `getattrlistbulk(2)` 批量读取物理分配块（`ATTR_FILE_ALLOCSIZE`）、inode、设备号与 flags，同卷边界剪枝防 APFS firmlink 双重计数，`(st_dev, st_ino)` 硬链接去重，检测 `SF_DATALESS` 跳过 iCloud 占位符且绝不触发下载，有界并发与协作式取消。
+1. **`FastDiskScanner.swift`**：`open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` + `getattrlistbulk(2)` 批量读取物理分配块（`ATTR_FILE_ALLOCSIZE`）、inode、设备号与 flags，同卷边界剪枝防 APFS firmlink 双重计数，`(st_dev, st_ino)` 硬链接去重，检测 `SF_DATALESS` 跳过 iCloud 占位符且绝不触发下载，有界并发与协作式取消。为避免扫描 `~` 或 `/` 导致多 GB 内存常驻，`scanTree` 采用**有界内存树 + 精确全量聚合**模型：
+   - 默认保留深度 `maxRetainedDepth = 4`、全局目录节点上限 `maxRetainedDirectoryNodes = 15_000`、全局文件叶节点上限 `maxRetainedFileNodes = 40_000`、单目录直接文件上限 `100`；`SpaceTreeNode` 仅存规范路径 `id` 按需推导 `url`，并将 `.app`/`.framework`/`.xcarchive` 等不透明包折叠为 rollup 节点。
+   - 超过深度或节点预算的深层子树仅做轻量聚合工作项，字节数、条目数与前 500 超大文件统计保持 100% 精确；节点标注 `hasUnloadedChildren = true`，用户双击钻入时由 `DiskCleanupStudioViewModel` 按需以该目录为根发起局部快扫并支持返回上级。
+   - 发起新扫描（含同目录刷新）前先释放旧树，切 Tab 取消非活跃模式在途扫描，关闭窗口（`DiskCleanupWindowController.windowWillClose`）调用 `releaseCachedDataOnWindowClose()` 立即释放全量缓存树与清单。
 2. **`CleanupCatalog.swift` + `ProtectedPathGuard.swift`**：声明式规则表（覆盖 `Clean` 与 `Purge`）+ 全局不可绕过的路径守卫 + `Settings.diskCleanupWhitelistPaths` 永久白名单过滤。
 3. **`AppUninstallInspector.swift`**：解析第三方 `.app` 的 `Info.plist` 与运行态进程列表，构建精确关联清单。
 4. **`DiskCleanupExecutor.swift` + `CleanupCommandRunner.swift`**：复用 `RemediationCoordinator` 确认令牌（纯废纸篓批次用 `.recoverable`，含受管命令批次升级为 `.disruptive`）与 `SessionActionLedger` 审计；受管命令通过封闭枚举 `ManagedCleanupCommand` + `TrustedExecutableResolver`（拒绝世界可写二进制）+ 固定参数 `Process` 流式执行并配 `SIGTERM -> SIGKILL` 取消看门狗。
