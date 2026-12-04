@@ -126,6 +126,8 @@ final class SettingsGovernanceTests: XCTestCase {
         settings.gpuBackgroundRefreshInterval = .fifteenMinutes
         settings.cpuAttributionInterval = .off
         settings.diskActivityBackgroundInterval = .off
+        settings.diskCleanupWhitelistPaths = ["/tmp/protected-cache"]
+        settings.diskCleanupWorkspaceRoots = ["/tmp/workspace-a"]
         settings.processTopN = 20
         settings.appearanceMode = .dark
         settings.launchAtLogin = true
@@ -159,6 +161,8 @@ final class SettingsGovernanceTests: XCTestCase {
         XCTAssertEqual(reloaded.gpuBackgroundRefreshInterval, ScheduledRefreshModule.gpu.defaultInterval)
         XCTAssertEqual(reloaded.cpuAttributionInterval, ScheduledRefreshModule.cpuAttribution.defaultInterval)
         XCTAssertEqual(reloaded.diskActivityBackgroundInterval, ScheduledRefreshModule.diskActivity.defaultInterval)
+        XCTAssertTrue(reloaded.diskCleanupWhitelistPaths.isEmpty)
+        XCTAssertTrue(reloaded.diskCleanupWorkspaceRoots.isEmpty)
         XCTAssertEqual(reloaded.processTopN, 10)
         XCTAssertEqual(reloaded.appearanceMode, .system)
         XCTAssertFalse(reloaded.launchAtLogin)
