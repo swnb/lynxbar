@@ -72,7 +72,7 @@ final class FoundationBLERefreshScheduler: BLERefreshScheduler {
     ) {
         stop()
         let currentGeneration = generation
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, generation == currentGeneration, timer != nil else { return }
                 action()
@@ -96,6 +96,8 @@ final class StandardBLEBatteryAdapter: AccessoryPowerAdapter {
     static let batteryLevelUUID = "2A19"
     /// 秒，低频读取保底；无 demand 或未授权/未开蓝牙时没有 timer。
     static let refreshInterval: TimeInterval = 60
+    /// Maximum tracked BLE peripheral entries kept in memory to prevent unbounded growth across RPA address rotations.
+    static let maxTrackedPeripherals = 64
 
     let source: AccessoryPowerSource = .standardBLE
 
@@ -220,6 +222,7 @@ final class StandardBLEBatteryAdapter: AccessoryPowerAdapter {
                 observedAt: Date()
             )
             connectingIDs.insert(descriptor.stableIdentifier)
+            pruneInactiveEntriesIfNeeded(preserving: descriptor.stableIdentifier)
             client.connect(descriptor.stableIdentifier)
             publish(availability: currentAvailability())
 
@@ -267,6 +270,26 @@ final class StandardBLEBatteryAdapter: AccessoryPowerAdapter {
             connectingIDs.remove(stableID)
             batteryServiceIDs.remove(stableID)
             setUnavailable(.disconnected, stableID: stableID)
+            pruneInactiveEntriesIfNeeded(preserving: stableID)
+        }
+    }
+
+    /// Evicts the oldest inactive BLE peripheral descriptors and records when tracked count exceeds `maxTrackedPeripherals`.
+    private func pruneInactiveEntriesIfNeeded(preserving protectedID: String) {
+        guard records.count > Self.maxTrackedPeripherals else { return }
+        let inactiveIDs = records.values
+            .filter { record in
+                let id = record.identity.stableIdentifier
+                return id != protectedID && !connectedIDs.contains(id) && !connectingIDs.contains(id)
+            }
+            .sorted { ($0.observedAt ?? .distantPast) < ($1.observedAt ?? .distantPast) }
+            .map(\.identity.stableIdentifier)
+        let overflow = records.count - Self.maxTrackedPeripherals
+        for staleID in inactiveIDs.prefix(overflow) {
+            records.removeValue(forKey: staleID)
+            descriptors.removeValue(forKey: staleID)
+            readableIDs.remove(staleID)
+            batteryServiceIDs.remove(staleID)
         }
     }
 
@@ -571,8 +594,11 @@ extension CoreBluetoothCentralClient: @preconcurrency CBCentralManagerDelegate {
         error: Error?
     ) {
         guard self.central === central, isCurrent(peripheral) else { return }
-        batteryCharacteristics.removeValue(forKey: peripheral.identifier.uuidString)
-        onEvent?(.failed(peripheral.identifier.uuidString))
+        let stableID = peripheral.identifier.uuidString
+        batteryCharacteristics.removeValue(forKey: stableID)
+        peripheral.delegate = nil
+        peripherals.removeValue(forKey: stableID)
+        onEvent?(.failed(stableID))
     }
 
     func centralManager(
@@ -581,8 +607,11 @@ extension CoreBluetoothCentralClient: @preconcurrency CBCentralManagerDelegate {
         error: Error?
     ) {
         guard self.central === central, isCurrent(peripheral) else { return }
-        batteryCharacteristics.removeValue(forKey: peripheral.identifier.uuidString)
-        onEvent?(.disconnected(peripheral.identifier.uuidString))
+        let stableID = peripheral.identifier.uuidString
+        batteryCharacteristics.removeValue(forKey: stableID)
+        peripheral.delegate = nil
+        peripherals.removeValue(forKey: stableID)
+        onEvent?(.disconnected(stableID))
     }
 }
 

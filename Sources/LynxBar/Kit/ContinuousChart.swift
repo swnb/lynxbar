@@ -29,6 +29,17 @@ struct ContinuousChartPlaybackConfiguration: Equatable {
             transitionDuration = Self.slowCadencePresentationDuration
         }
     }
+
+    /// Recommended `TimelineView` refresh interval balancing smooth live motion against allocation churn on long ranges.
+    var preferredFrameInterval: TimeInterval {
+        if rangeDuration <= 120 {
+            return 1.0 / 60.0
+        }
+        if rangeDuration <= 3_600 {
+            return 1.0 / 15.0
+        }
+        return 1.0 / 10.0
+    }
 }
 
 struct ContinuousChartFramePoint: Equatable {
@@ -489,18 +500,83 @@ struct ContinuousChartPlayback: Equatable {
         }
     }
 
+    /// Maximum buffered playback samples retained per series to guarantee bounded memory on long aggregated windows.
+    static let maxBufferedSamples = 1_200
+
     private mutating func prune(before receivedAt: Date) {
+        let graceWindow = max(configuration.presentationDelay, configuration.cadenceHint) * 2
         let cutoff = receivedAt.addingTimeInterval(
-            -configuration.rangeDuration
-                - max(configuration.presentationDelay, configuration.cadenceHint) * 2
+            -configuration.rangeDuration - graceWindow
         )
-        guard let firstInside = bufferedSamples.firstIndex(where: {
+        if let firstInside = bufferedSamples.firstIndex(where: {
             $0.presentationTimestamp >= cutoff
-        }), firstInside > bufferedSamples.startIndex else {
-            return
+        }), firstInside > bufferedSamples.startIndex {
+            // 多保留一个左侧点，Canvas clip 后曲线仍能覆盖 plot 左边界。
+            bufferedSamples.removeFirst(firstInside - 1)
         }
-        // 多保留一个左侧点，Canvas clip 后曲线仍能覆盖 plot 左边界。
-        bufferedSamples.removeFirst(firstInside - 1)
+
+        // Collapse superseded revisions and synthetic hold anchors strictly behind the active transition zone so
+        // aggregated 1h/5h/1d windows stay proportional to bucket count instead of accumulating every 1-2s tick.
+        let compactCutoff = receivedAt.addingTimeInterval(-graceWindow)
+        compactHistoricalRevisions(before: compactCutoff)
+
+        // Final safety ceiling for adversarial high-frequency unique timestamps over long ranges.
+        if bufferedSamples.count > Self.maxBufferedSamples {
+            let overflow = bufferedSamples.count - Self.maxBufferedSamples
+            let preservedTail = min(64, bufferedSamples.count / 4)
+            let removableEnd = max(1, bufferedSamples.count - preservedTail)
+            let removableCount = max(0, removableEnd - 1)
+            if removableCount > 0 {
+                let stride = max(2, (removableCount + overflow) / max(1, overflow))
+                var compacted: [ContinuousChartBufferedSample] = []
+                compacted.reserveCapacity(Self.maxBufferedSamples)
+                for (index, sample) in bufferedSamples.enumerated() {
+                    if index == 0 || index >= removableEnd || index % stride != 0 {
+                        compacted.append(sample)
+                    }
+                }
+                bufferedSamples = compacted
+            }
+        }
+    }
+
+    /// Removes synthetic `nil`-timestamp hold anchors and earlier superseded revisions of the same bucket
+    /// that have already scrolled strictly past `compactCutoff`, while preserving `index == 0` (the true
+    /// source left-edge anchor) and live playhead transitions untouched.
+    private mutating func compactHistoricalRevisions(before compactCutoff: Date) {
+        guard bufferedSamples.count > 2 else { return }
+        var latestIndexByBucket: [Date: Int] = [:]
+        var hasDuplicateOrSynthetic = false
+
+        for index in 1..<bufferedSamples.count {
+            let sample = bufferedSamples[index]
+            guard sample.presentationTimestamp < compactCutoff else { break }
+            if let bucket = sample.sampleTimestamp {
+                if latestIndexByBucket[bucket] != nil {
+                    hasDuplicateOrSynthetic = true
+                }
+                latestIndexByBucket[bucket] = index
+            } else {
+                hasDuplicateOrSynthetic = true
+            }
+        }
+        guard hasDuplicateOrSynthetic else { return }
+
+        var compacted: [ContinuousChartBufferedSample] = [bufferedSamples[0]]
+        compacted.reserveCapacity(bufferedSamples.count)
+        for index in 1..<bufferedSamples.count {
+            let sample = bufferedSamples[index]
+            guard sample.presentationTimestamp < compactCutoff else {
+                compacted.append(sample)
+                continue
+            }
+            if let bucket = sample.sampleTimestamp {
+                if latestIndexByBucket[bucket] == index {
+                    compacted.append(sample)
+                }
+            }
+        }
+        bufferedSamples = compacted
     }
 
     private static func validSorted(_ points: [MetricPoint]) -> [MetricPoint] {

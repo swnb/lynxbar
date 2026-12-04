@@ -24,9 +24,8 @@ final class GameControllerAdapter: AccessoryPowerAdapter {
     let source: AccessoryPowerSource = .gameController
 
     private var receive: (@MainActor (AccessoryPowerSourceUpdate) -> Void)?
-    private var stableIDs: [ObjectIdentifier: String] = [:]
-    // 保留会话对象防止 ObjectIdentifier 被释放后复用；stop 清空，ID 不持久化。
-    private var knownControllers: [ObjectIdentifier: GCController] = [:]
+    // Weak-key table preserves stable session IDs for live controllers while letting disconnected instances deallocate.
+    private var stableIDs = NSMapTable<GCController, NSString>.weakToStrongObjects()
     private var previousRecords: [String: AccessoryPowerRecord] = [:]
     private let controllers: @MainActor () -> [GCController]
 
@@ -51,10 +50,14 @@ final class GameControllerAdapter: AccessoryPowerAdapter {
         let now = Date()
         let connected = controllers()
         let descriptors = connected.map { controller in
-            let objectID = ObjectIdentifier(controller)
-            knownControllers[objectID] = controller
-            let stableID = stableIDs[objectID] ?? UUID().uuidString
-            stableIDs[objectID] = stableID
+            let stableID: String
+            if let existing = stableIDs.object(forKey: controller) as String? {
+                stableID = existing
+            } else {
+                let created = UUID().uuidString
+                stableIDs.setObject(created as NSString, forKey: controller)
+                stableID = created
+            }
             return GameControllerDescriptor(
                 stableIdentifier: stableID,
                 displayName: controller.vendorName
@@ -70,8 +73,10 @@ final class GameControllerAdapter: AccessoryPowerAdapter {
         }
         let freshRecords = Self.records(from: descriptors, now: now)
         let currentIDs = Set(freshRecords.map { $0.identity.stableIdentifier })
-        let disconnected = previousRecords.values
+        let disconnected: [AccessoryPowerRecord] = previousRecords.values
             .filter { !currentIDs.contains($0.identity.stableIdentifier) }
+            .sorted { ($0.observedAt ?? .distantPast) > ($1.observedAt ?? .distantPast) }
+            .prefix(16)
             .map { previous in
                 AccessoryPowerRecord(
                     identity: previous.identity,
@@ -100,8 +105,7 @@ final class GameControllerAdapter: AccessoryPowerAdapter {
 
     func stop() {
         receive = nil
-        stableIDs.removeAll()
-        knownControllers.removeAll()
+        stableIDs.removeAllObjects()
         previousRecords.removeAll()
     }
 

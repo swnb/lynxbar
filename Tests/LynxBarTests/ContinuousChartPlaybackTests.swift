@@ -450,6 +450,44 @@ final class ContinuousChartPlaybackTests: XCTestCase {
         XCTAssertEqual(tangents[1], 0)
     }
 
+    func testLongAggregatedWindowRevisionCompactsHistoricalBuffer() throws {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        var playback = ContinuousChartPlayback(
+            configuration: ContinuousChartPlaybackConfiguration(
+                rangeDuration: 86_400,
+                cadenceHint: 2
+            )
+        )
+        var points = (0..<288).map { index in
+            MetricPoint(
+                timestamp: base.addingTimeInterval(Double(index) * 300),
+                value: Double(index % 50) + 10
+            )
+        }
+        let start = base.addingTimeInterval(288 * 300)
+        playback.ingest(points: points, receivedAt: start)
+
+        var latestValue = 0.0
+        for tick in 1...1_800 {
+            let now = start.addingTimeInterval(Double(tick) * 2)
+            let bucketOffset = tick / 150
+            let bucketTimestamp = base.addingTimeInterval(Double(288 + bucketOffset) * 300)
+            latestValue = 20.0 + Double(tick % 40) * 0.5
+            if points.last?.timestamp == bucketTimestamp {
+                points[points.count - 1] = MetricPoint(timestamp: bucketTimestamp, value: latestValue)
+            } else {
+                points.removeFirst()
+                points.append(MetricPoint(timestamp: bucketTimestamp, value: latestValue))
+            }
+            playback.ingest(points: points, receivedAt: now)
+        }
+
+        // Historical bucket revisions must stay proportional to bucket count (~288), never 1,800+.
+        XCTAssertLessThan(playback.bufferedSampleCount, 400)
+        let settled = playback.frame(at: start.addingTimeInterval(3_610))
+        XCTAssertEqual(try XCTUnwrap(settled.liveHead).value, latestValue, accuracy: 0.0001)
+    }
+
     private func makeRealtimePlayback() -> ContinuousChartPlayback {
         ContinuousChartPlayback(
             configuration: configuration(cadence: 1),

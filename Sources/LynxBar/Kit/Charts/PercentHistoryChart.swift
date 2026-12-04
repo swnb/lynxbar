@@ -117,7 +117,7 @@ struct PercentHistoryChart: View {
                     if let plotAnchor = proxy.plotFrame {
                         let plotFrame = geometry[plotAnchor]
                         TimelineView(.animation(
-                            minimumInterval: 1.0 / 60.0,
+                            minimumInterval: playback.configuration.preferredFrameInterval,
                             paused: timelineIsPaused
                         )) { context in
                             ContinuousChartCanvas(

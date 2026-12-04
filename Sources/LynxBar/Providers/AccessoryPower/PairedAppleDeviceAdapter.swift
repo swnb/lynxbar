@@ -423,54 +423,59 @@ private final class MobileDeviceWorker: @unchecked Sendable {
         symbols = nil
     }
 
-    /// 处理 `AMDevice` 连接/断开事件并刷新设备列表。
+    /// 处理 `AMDevice` 连接/断开事件并刷新设备列表（显式 `autoreleasepool` 防止裸 `CFRunLoop` 线程堆积临时对象）。
     private func handleNotification(device: AMDeviceRef?, message: UInt32) {
-        guard !lock.withLock({ isStopped }),
-              let device,
-              let symbols else {
-            return
-        }
-        guard let udid = symbols.copyDeviceIdentifier(device)?.takeRetainedValue() as String?,
-              !udid.isEmpty else {
-            return
-        }
-        switch message {
-        case 1: // Connected
-            activeDevices[udid] = device
-            pollAllDevices()
-        case 2: // Disconnected
-            activeDevices.removeValue(forKey: udid)
-            pollAllDevices()
-        default:
-            break
+        autoreleasepool {
+            guard !lock.withLock({ isStopped }),
+                  let device,
+                  let symbols else {
+                return
+            }
+            guard let udid = symbols.copyDeviceIdentifier(device)?.takeRetainedValue() as String?,
+                  !udid.isEmpty else {
+                return
+            }
+            switch message {
+            case 1: // Connected
+                activeDevices[udid] = device
+                pollAllDevices()
+            case 2: // Disconnected
+                activeDevices.removeValue(forKey: udid)
+                pollAllDevices()
+            default:
+                break
+            }
         }
     }
 
-    /// 遍历当前可达的所有已信任 iPhone / iPad 并查询电量状态（合并实时通知与 `AMDCreateDeviceList`）。
+    /// 遍历当前可达的所有已信任 iPhone / iPad 并查询电量状态（保持 `retainedDeviceList` 存活至查询结束以避免悬空指针）。
     private func pollAllDevices() {
-        guard !lock.withLock({ isStopped }),
-              let symbols else {
-            return
-        }
-        var candidates = activeDevices
-        if let createDeviceList = symbols.createDeviceList,
-           let list = createDeviceList()?.takeRetainedValue() as? [AnyObject] {
-            for item in list {
-                let deviceRef = Unmanaged.passUnretained(item).toOpaque()
-                if let udid = symbols.copyDeviceIdentifier(deviceRef)?.takeRetainedValue() as String?,
-                   !udid.isEmpty,
-                   candidates[udid] == nil {
-                    candidates[udid] = deviceRef
+        autoreleasepool {
+            guard !lock.withLock({ isStopped }),
+                  let symbols else {
+                return
+            }
+            var candidates = activeDevices
+            let retainedDeviceList: [AnyObject]? = symbols.createDeviceList?()?.takeRetainedValue() as? [AnyObject]
+            if let list = retainedDeviceList {
+                for item in list {
+                    let deviceRef = Unmanaged.passUnretained(item).toOpaque()
+                    if let udid = symbols.copyDeviceIdentifier(deviceRef)?.takeRetainedValue() as String?,
+                       !udid.isEmpty,
+                       candidates[udid] == nil {
+                        candidates[udid] = deviceRef
+                    }
                 }
             }
-        }
-        var descriptors: [PairedAppleDeviceDescriptor] = []
-        for (udid, device) in candidates {
-            if let descriptor = queryDevice(udid: udid, device: device, symbols: symbols) {
-                descriptors.append(descriptor)
+            var descriptors: [PairedAppleDeviceDescriptor] = []
+            for (udid, device) in candidates {
+                if let descriptor = queryDevice(udid: udid, device: device, symbols: symbols) {
+                    descriptors.append(descriptor)
+                }
             }
+            withExtendedLifetime(retainedDeviceList) {}
+            emit(descriptors, isSupported: true)
         }
-        emit(descriptors, isSupported: true)
     }
 
     /// 在单台设备上建立短暂只读 lockdown 会话，读取设备名称与 `com.apple.mobile.battery` 域。
