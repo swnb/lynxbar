@@ -163,7 +163,7 @@ When `.github/workflows/release.yml` publishes a stable release (any `vMAJOR.MIN
 
 Configure these repository settings in `swnb/lynxbar` to enable tap syncing:
 
-- **`HOMEBREW_TAP_TOKEN` (required secret for tap sync).** A fine-grained personal access token with `Contents: Read and write` permission on `swnb/homebrew-tap`. When this secret is unset, the workflow skips tap sync with a notice.
+- **`HOMEBREW_TAP_DEPLOY_KEY` (required secret for tap sync).** Store the full OpenSSH private key, including its header and footer, in this Actions secret. Add the matching public key under **Settings → Deploy keys** in the target tap repository and enable **Allow write access**. When this secret is unset, the workflow skips tap sync with a notice.
 - **`HOMEBREW_TAP_REPO` (optional repository variable).** Target tap repository in `OWNER/REPO` format. Defaults to `swnb/homebrew-tap`.
 
 ### Local Cask rendering

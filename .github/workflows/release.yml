@@ -494,15 +494,13 @@ jobs:
       - name: Check Homebrew tap sync configuration
         id: tap_config
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_KEY_CONFIGURED: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
           TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'swnb/homebrew-tap' }}
         run: |
           echo "repo=$TAP_REPO" >> "$GITHUB_OUTPUT"
-          if [[ -n "$HOMEBREW_TAP_TOKEN" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::HOMEBREW_TAP_TOKEN secret is not configured; skipping Homebrew tap sync for ${TAP_REPO}."
+          echo "enabled=$TAP_KEY_CONFIGURED" >> "$GITHUB_OUTPUT"
+          if [[ "$TAP_KEY_CONFIGURED" != "true" ]]; then
+            echo "::notice::HOMEBREW_TAP_DEPLOY_KEY secret is not configured; skipping Homebrew tap sync for ${TAP_REPO}."
           fi
 
       - name: Checkout Homebrew tap
@@ -511,7 +509,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ steps.tap_config.outputs.repo }}
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           fetch-depth: 1
           path: homebrew-tap
 
@@ -572,7 +570,7 @@ jobs:
           if [[ "$TAP_CONFIG_OUTCOME" != "success" ]]; then
             RESOLVED_TAP_STATUS="$TAP_CONFIG_OUTCOME"
           elif [[ "$TAP_ENABLED" != "true" ]]; then
-            RESOLVED_TAP_STATUS="skipped (HOMEBREW_TAP_TOKEN not set)"
+            RESOLVED_TAP_STATUS="skipped (HOMEBREW_TAP_DEPLOY_KEY not set)"
           elif [[ "$TAP_CHECKOUT_OUTCOME" != "success" ]]; then
             RESOLVED_TAP_STATUS="failed (checkout ${TAP_CHECKOUT_OUTCOME})"
           else
