@@ -1237,3 +1237,9 @@
 "metricHelp.aiQuotaPace.title" = "配额消耗节奏估算";
 "metricHelp.aiQuotaPace.what" = "基于纯内存观测（满 2 分钟且变化 ≥ 1%）推算的每小时配额消耗速率与预计耗尽时间。";
 "metricHelp.aiQuotaPace.why" = "可在配额于重置前耗尽时提前预警；进入新周期后会自动重置基线，不代表官方预测。";
+
+"Physical disk I/O totals while closed" = "关窗时轻量统计物理盘读写（不含进程归因）";
+"Disk activity history interval" = "磁盘读写活动历史采样间隔";
+"Background disk history is off" = "后台磁盘读写历史已关闭";
+"Net used-space change over %@" = "最近 %@ 内已用空间净变化";
+"Capacity change in %@: %@" = "%@ 容量净变化：%@";

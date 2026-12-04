@@ -487,6 +487,388 @@ final class DiskActivityTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedActivityTotals.readBytes, 4_000)
         XCTAssertEqual(viewModel.selectedActivityTotals.writeBytes, 8_000)
     }
+
+    /// 验证 `recordDiskTransfer` 在 1m / 5m 后台周期下跨 15 秒桶守恒分摊字节、兼容时钟回拨并正确按 1m 窗口边界裁剪。
+    func testMetricHistoryProratesDiskTransfersAcross15sBucketsWithExactByteConservationAndClockRollback() {
+        var archive = MetricHistoryArchive()
+        // 对齐到 15s 边界后的偏置起点，使 60s 增量横跨 5 个 15s 槽（5s + 15s + 15s + 15s + 10s）。
+        let alignedBase = Date(timeIntervalSince1970: 1_999_999_995)
+        let oneMinStart = alignedBase.addingTimeInterval(10)
+        let oneMinEnd = oneMinStart.addingTimeInterval(60)
+
+        // 使用不可整除的奇数字节验证零舍入损失守恒。
+        archive.recordDiskTransfer(DiskTransferDelta(
+            start: oneMinStart,
+            end: oneMinEnd,
+            readBytes: 100_003,
+            writeBytes: 77_777
+        ))
+        XCTAssertEqual(archive.persistedDiskTransferBucketCount(), 5)
+        let hourAfter1m = archive.queryDiskTransfers(range: .hour, now: oneMinEnd)
+        XCTAssertEqual(hourAfter1m.readBytes, 100_003)
+        XCTAssertEqual(hourAfter1m.writeBytes, 77_777)
+        XCTAssertEqual(hourAfter1m.readCoveredDuration, 60, accuracy: 0.001)
+        XCTAssertEqual(hourAfter1m.writeCoveredDuration, 60, accuracy: 0.001)
+
+        // 5 分钟（300s）增量横跨 20 个对齐的 15s 桶，并测试单向回退（writeBytes = nil）。
+        let fiveMinStart = alignedBase.addingTimeInterval(90)
+        let fiveMinEnd = fiveMinStart.addingTimeInterval(300)
+        archive.recordDiskTransfer(DiskTransferDelta(
+            start: fiveMinStart,
+            end: fiveMinEnd,
+            readBytes: 5_000_007,
+            writeBytes: nil
+        ))
+        let hourAfter5m = archive.queryDiskTransfers(range: .hour, now: fiveMinEnd)
+        XCTAssertEqual(hourAfter5m.readBytes, 5_100_010)
+        XCTAssertEqual(hourAfter5m.writeBytes, 77_777)
+        XCTAssertEqual(hourAfter5m.readCoveredDuration, 360, accuracy: 0.001)
+        XCTAssertEqual(hourAfter5m.writeCoveredDuration, 60, accuracy: 0.001)
+
+        // 查询 1m 窗口时，5m 增量只能按重叠的 60/300 = 20% 比例计入，不得把整段 5 分钟字节灌入 1 分钟总计。
+        let minuteAfter5m = archive.queryDiskTransfers(range: .minute, now: fiveMinEnd)
+        XCTAssertEqual(minuteAfter5m.readBytes, 1_000_001)
+        XCTAssertEqual(minuteAfter5m.readCoveredDuration, 60, accuracy: 0.001)
+
+        // 时钟回拨写入更早区间：必须保持有序合并且不丢失已有新桶，单桶覆盖时长上限仍 <= 15s。
+        let rollbackStart = alignedBase.addingTimeInterval(-30)
+        let rollbackEnd = alignedBase
+        archive.recordDiskTransfer(DiskTransferDelta(
+            start: rollbackStart,
+            end: rollbackEnd,
+            readBytes: 12_345,
+            writeBytes: 54_321
+        ))
+        let hourAfterRollback = archive.queryDiskTransfers(range: .hour, now: fiveMinEnd)
+        XCTAssertEqual(hourAfterRollback.readBytes, 5_112_355)
+        XCTAssertEqual(hourAfterRollback.writeBytes, 132_098)
+        XCTAssertEqual(hourAfterRollback.readCoveredDuration, 390, accuracy: 0.001)
+
+        // 超过 24 小时保留期后旧桶自动按 15s 边界对齐淘汰，持久桶总数始终有界（<= 5761）。
+        let dayLaterEnd = fiveMinEnd.addingTimeInterval(24 * 3_600 + 120)
+        archive.recordDiskTransfer(DiskTransferDelta(
+            start: dayLaterEnd.addingTimeInterval(-60),
+            end: dayLaterEnd,
+            readBytes: 4_096,
+            writeBytes: 2_048
+        ))
+        XCTAssertEqual(archive.persistedDiskTransferBucketCount(), 4)
+        let dayTotals = archive.queryDiskTransfers(range: .day, now: dayLaterEnd)
+        XCTAssertEqual(dayTotals.readBytes, 4_096)
+        XCTAssertEqual(dayTotals.writeBytes, 2_048)
+    }
+
+    /// 验证 `DiskViewModel` 写入 `.diskCapacityUsedBytes`、计算正/负/零容量净变化，并在休眠长间隔后重置活动基线。
+    @MainActor
+    func testCapacityDeltaComputationAndSleepGapBaselineReset() async {
+        // 纯函数边界覆盖
+        XCTAssertNil(DiskViewModel.capacityDeltaBytes(in: .empty(.hour)))
+        XCTAssertNil(DiskViewModel.capacityDeltaBytes(in: MetricHistoryResult(
+            range: .hour,
+            points: [MetricPoint(timestamp: anchor, value: 100_000_000_000)],
+            availableDuration: 0,
+            isWarmingUp: true
+        )))
+        XCTAssertNil(DiskViewModel.capacityDeltaBytes(in: MetricHistoryResult(
+            range: .hour,
+            points: [
+                MetricPoint(timestamp: anchor, value: 100_000_000_000),
+                MetricPoint(timestamp: anchor, value: 105_000_000_000),
+            ],
+            availableDuration: 0,
+            isWarmingUp: true
+        )))
+
+        let grownDelta = DiskViewModel.capacityDeltaBytes(in: MetricHistoryResult(
+            range: .day,
+            points: [
+                MetricPoint(timestamp: anchor.addingTimeInterval(-3_600), value: 200_000_000_000),
+                MetricPoint(timestamp: anchor.addingTimeInterval(-1_800), value: .nan),
+                MetricPoint(timestamp: anchor, value: 202_500_000_000),
+            ],
+            availableDuration: 3_600,
+            isWarmingUp: true
+        ))
+        XCTAssertEqual(grownDelta, 2_500_000_000)
+
+        let freedDelta = DiskViewModel.capacityDeltaBytes(in: MetricHistoryResult(
+            range: .day,
+            points: [
+                MetricPoint(timestamp: anchor.addingTimeInterval(-3_600), value: 200_000_000_000),
+                MetricPoint(timestamp: anchor, value: 198_000_000_000),
+            ],
+            availableDuration: 3_600,
+            isWarmingUp: true
+        ))
+        XCTAssertEqual(freedDelta, -2_000_000_000)
+
+        // 端到端 DiskViewModel 容量采样 -> 写入 `.diskCapacityUsedBytes` -> 计算 delta -> 清空历史归零。
+        let suiteName = "DiskActivityTests.CapacityDelta.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = Settings(defaults: defaults)
+        let store = MetricHistoryStore(fileURL: nil)
+        let clockBox = LockedBox(anchor)
+        let sampleIndex = LockedBox(0)
+
+        let totalBytes: UInt64 = 500_000_000_000
+        let freeSequence: [UInt64] = [200_000_000_000, 197_000_000_000]
+        let viewModel = DiskViewModel(
+            settings: settings,
+            historyStore: store,
+            sampler: {
+                let idx = sampleIndex.withLock { value -> Int in
+                    let cur = value
+                    value += 1
+                    return min(cur, freeSequence.count - 1)
+                }
+                let vol = DiskVolume(
+                    device: "/dev/disk3s1s1",
+                    name: "Macintosh HD",
+                    mountPoint: "/",
+                    fileSystem: "apfs",
+                    totalBytes: totalBytes,
+                    freeBytes: freeSequence[idx],
+                    isInternal: true,
+                    isEjectable: false
+                )
+                return DiskSnapshot(
+                    volumes: [vol],
+                    primaryVolume: vol,
+                    totalUsed: vol.usedBytes,
+                    totalCapacity: vol.totalBytes
+                )
+            },
+            sleeper: { _ in
+                clockBox.withLock { $0 = $0.addingTimeInterval(600) }
+                try await Task.sleep(for: .milliseconds(15))
+            },
+            now: { clockBox.withLock { $0 } }
+        )
+        defer { viewModel.stopSampling() }
+
+        viewModel.startSampling()
+        let deadline = Date().addingTimeInterval(2)
+        while viewModel.capacityDeltaBytes == nil && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        viewModel.stopSampling()
+
+        XCTAssertEqual(viewModel.capacityDeltaBytes, 3_000_000_000)
+        viewModel.clearHistoryState()
+        XCTAssertNil(viewModel.capacityDeltaBytes)
+    }
+
+    /// 验证 `.scheduled` 后台物理盘采样绝不触发 `libproc` 进程归因，且循环内跨休眠断档（`> max(interval * 3, 180)`）自动重建基线不写虚假覆盖。
+    @MainActor
+    func testScheduledDiskActivityNeverRunsProcessSamplerAndResetsBaselineOnInLoopSleepGap() async {
+        let suiteName = "DiskActivityTests.SleepGap.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = Settings(defaults: defaults)
+        settings.diskActivityBackgroundInterval = .oneMinute
+
+        let store = MetricHistoryStore(fileURL: nil)
+        let clockBox = LockedBox(anchor)
+        let tickBox = LockedBox(0)
+        let processCalls = LockedBox(0)
+        // 第 1 帧建基线；60s 后第 2 帧产出正常增量；随后时钟跃进 6 小时（休眠），第 3 帧必须重建基线而非写入巨额字节。
+        let counters: [DiskActivityProvider.RawDiskCounter] = [
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 1_000,
+                writeBytes: 2_000,
+                readOperations: 10,
+                writeOperations: 20
+            ),
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 11_000,
+                writeBytes: 22_000,
+                readOperations: 110,
+                writeOperations: 220
+            ),
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 9_011_000,
+                writeBytes: 8_022_000,
+                readOperations: 90_110,
+                writeOperations: 80_220
+            ),
+        ]
+        let timeSteps: [TimeInterval] = [60, 6 * 3_600]
+
+        let viewModel = DiskViewModel(
+            settings: settings,
+            historyStore: store,
+            activitySampler: {
+                let idx = tickBox.withLock { value -> Int in
+                    let cur = value
+                    value += 1
+                    return min(cur, counters.count - 1)
+                }
+                return .success([counters[idx]])
+            },
+            processSampler: {
+                processCalls.withLock { $0 += 1 }
+                return .success([])
+            },
+            sleeper: { _ in
+                let stepIndex = max(0, tickBox.withLock { $0 } - 1)
+                if stepIndex < timeSteps.count {
+                    let step = timeSteps[stepIndex]
+                    clockBox.withLock { $0 = $0.addingTimeInterval(step) }
+                    try await Task.sleep(for: .milliseconds(10))
+                } else {
+                    try await Task.sleep(for: .seconds(60))
+                }
+            },
+            now: { clockBox.withLock { $0 } },
+            nameCache: ProcessDisplayNameCache(resolve: { _ in nil })
+        )
+        defer { viewModel.stopActivitySampling() }
+
+        viewModel.setActivitySamplingMode(.scheduled)
+        let deadline = Date().addingTimeInterval(2)
+        while tickBox.withLock({ $0 }) < 3 && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        // 给第 3 帧留一点时间完成状态发布。
+        try? await Task.sleep(for: .milliseconds(40))
+        viewModel.stopActivitySampling()
+
+        XCTAssertEqual(processCalls.withLock { $0 }, 0, "后台 `.scheduled` 模式绝不得调用 libproc 进程归因")
+        XCTAssertEqual(viewModel.activitySnapshot.availability, .collecting, "跨 6 小时休眠断档后必须重建基线而非产出被稀释速率")
+
+        let dayTotals = await store.queryDiskTransfers(range: .day, now: clockBox.withLock { $0 })
+        XCTAssertEqual(dayTotals.readBytes, 10_000, "历史总计只能保留休眠前的合法 60s 增量")
+        XCTAssertEqual(dayTotals.writeBytes, 20_000)
+        XCTAssertEqual(dayTotals.readCoveredDuration, 60, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testClearHistoryStateResetsScheduledBaselineSoPreClearBytesCannotResurrect() async {
+        let suiteName = "LynxBarTests.DiskActivityClearBaseline.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        settings.diskActivityBackgroundInterval = .oneMinute
+
+        let store = MetricHistoryStore(fileURL: nil)
+        let clockBox = LockedBox(anchor)
+        let tickBox = LockedBox(0)
+        let gateBox = LockedBox<CheckedContinuation<Void, Error>?>(nil)
+
+        let counters: [DiskActivityProvider.RawDiskCounter] = [
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 1_000,
+                writeBytes: 2_000,
+                readOperations: 10,
+                writeOperations: 20
+            ),
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 501_000,
+                writeBytes: 602_000,
+                readOperations: 510,
+                writeOperations: 620
+            ),
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 511_000,
+                writeBytes: 622_000,
+                readOperations: 560,
+                writeOperations: 680
+            ),
+        ]
+
+        let viewModel = DiskViewModel(
+            settings: settings,
+            historyStore: store,
+            activitySampler: {
+                let idx = tickBox.withLock { value -> Int in
+                    let cur = value
+                    value += 1
+                    return min(cur, counters.count - 1)
+                }
+                return .success([counters[idx]])
+            },
+            processSampler: { .success([]) },
+            sleeper: { _ in
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        gateBox.withLock { $0 = continuation }
+                    }
+                } onCancel: {
+                    let pending = gateBox.withLock { current -> CheckedContinuation<Void, Error>? in
+                        let next = current
+                        current = nil
+                        return next
+                    }
+                    pending?.resume(throwing: CancellationError())
+                }
+            },
+            now: { clockBox.withLock { $0 } },
+            nameCache: ProcessDisplayNameCache(resolve: { _ in nil })
+        )
+        defer { viewModel.stopActivitySampling() }
+
+        func resumeNextTick(advanceBy seconds: TimeInterval) {
+            clockBox.withLock { $0 = $0.addingTimeInterval(seconds) }
+            let pending = gateBox.withLock { current -> CheckedContinuation<Void, Error>? in
+                let next = current
+                current = nil
+                return next
+            }
+            pending?.resume()
+        }
+
+        viewModel.setActivitySamplingMode(.scheduled)
+        for _ in 0..<200 where gateBox.withLock({ $0 }) == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(tickBox.withLock { $0 }, 1)
+
+        // 清空本地历史后，下一次后台采样必须重建基线而非把清空前 500 KB / 600 KB 写回历史桶。
+        try? await store.clearAll()
+        viewModel.clearHistoryState()
+
+        resumeNextTick(advanceBy: 60)
+        for _ in 0..<200 where tickBox.withLock({ $0 }) < 2 || gateBox.withLock({ $0 }) == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        XCTAssertEqual(viewModel.activitySnapshot.availability, .collecting)
+        let afterRebuild = await store.queryDiskTransfers(range: .hour, now: clockBox.withLock { $0 })
+        XCTAssertNil(afterRebuild.readBytes)
+        XCTAssertNil(afterRebuild.writeBytes)
+
+        // 再过 60s 的合法新增量应正常记入，仅包含 10 KB / 20 KB。
+        resumeNextTick(advanceBy: 60)
+        for _ in 0..<200 where tickBox.withLock({ $0 }) < 3 || gateBox.withLock({ $0 }) == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        try? await Task.sleep(for: .milliseconds(25))
+
+        let postClearTotals = await store.queryDiskTransfers(range: .hour, now: clockBox.withLock { $0 })
+        XCTAssertEqual(postClearTotals.readBytes, 10_000)
+        XCTAssertEqual(postClearTotals.writeBytes, 20_000)
+        XCTAssertEqual(postClearTotals.readCoveredDuration, 60, accuracy: 0.001)
+    }
 }
 
 private final class LockedBox<Value>: @unchecked Sendable {

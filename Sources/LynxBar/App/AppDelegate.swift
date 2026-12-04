@@ -127,7 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
     }
 
     /// 把「谁还需要这个模块」的 0↔1 边沿路由到对应 ViewModel 的
-    /// start/stop。双速模块（GPU / Battery）由 `handleSamplingModeChange` 驱动；
+    /// start/stop。双速模块（GPU / Battery / Process / Disk Activity）由 `handleSamplingModeChange` 驱动；
     /// `networkProcessAttribution` 路由到 `NetworkViewModel` 的独立归因控制。
     private func handleDemandChange(module: MonitoringModule, isDemanded: Bool) {
         switch module {
@@ -137,13 +137,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             isDemanded ? memory.startSampling() : memory.stopSampling()
         case .disk:
             isDemanded ? disk.startSampling() : disk.stopSampling()
-        case .diskActivity:
-            isDemanded ? disk.startActivitySampling() : disk.stopActivitySampling()
         case .diskProcessAttribution:
             isDemanded ? disk.startProcessAttribution() : disk.stopProcessAttribution()
         case .network:
             isDemanded ? network.startSampling() : network.stopSampling()
-        case .gpu, .battery, .process:
+        case .gpu, .battery, .process, .diskActivity:
             break
         case .networkProcessAttribution:
             isDemanded ? network.startAttribution() : network.stopAttribution()
@@ -158,7 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         }
     }
 
-    /// 将双速模块（Battery / GPU / Process）在 `.stopped` / `.scheduled` / `.live` 间的档位切换路由至对应 ViewModel。
+    /// 将双速模块（Battery / GPU / Process / Disk Activity）在 `.stopped` / `.scheduled` / `.live` 间的档位切换路由至对应 ViewModel。
     private func handleSamplingModeChange(module: MonitoringModule, mode: SamplingMode) {
         switch module {
         case .gpu:
@@ -167,6 +165,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             battery.setSamplingMode(mode)
         case .process:
             process.setSamplingMode(mode)
+        case .diskActivity:
+            disk.setActivitySamplingMode(mode)
         default:
             break
         }
@@ -376,12 +376,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         panelHost = PanelHost(
             statusItem: item,
             demandCoordinator: demandCoordinator,
-            initialSelectionProvider: { [weak self] in
-                guard let self else { return .overview }
+            initialContextProvider: { [weak self] in
+                guard let self else { return PanelDemandContext(section: .overview) }
                 let visible = DashboardSection.visibleSections(for: self.settings)
                 let target = self.sessionState.preferredOpeningSection(visibleSections: visible)
                 self.sessionState.select(target)
-                return target
+                return PanelDemandContext(
+                    section: target,
+                    diskMode: self.sessionState.diskPanelMode
+                )
             },
             onCommandShortcut: { [weak self] shortcut in
                 guard let self else { return false }
@@ -412,7 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 aiUsage,
                 processRemediationCoordinator,
                 diskCleanup
-            ] onSelectionChange in
+            ] onContextChange in
             NSHostingController(rootView: DashboardView(
                 cpu: cpu,
                 memory: memory,
@@ -425,7 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 accessoryPower: accessoryPower,
                 aiUsage: aiUsage,
                 sessionState: self?.sessionState,
-                onSelectionChange: onSelectionChange,
+                onContextChange: onContextChange,
                 openDiskCleanup: diskCleanup.showWindow,
                 openAbout: { [weak self] in self?.openAbout() },
                 openReportIssue: { [weak self] in self?.openReportIssue() },
@@ -600,6 +603,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         cpu.stopSampling()
         memory.stopSampling()
         disk.stopSampling()
+        disk.stopActivitySampling()
+        disk.stopProcessAttribution()
         network.stopSampling()
         gpu.stopSampling()
         battery.stopPowerSourceNotifications()
@@ -660,12 +665,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
 #if DEBUG
     /// 原生验收宿主使用与菜单栏面板完全相同的 DashboardView，仅增加可裁掉的标题栏。
     private func showVisualQAWindow(selection: DashboardSection) {
+        let diskMode = visualQADiskMode()
+        let qaContext = PanelDemandContext(section: selection, diskMode: diskMode)
+        let qaSessionState = DashboardSessionState(
+            initialSelection: selection,
+            diskPanelMode: diskMode
+        )
         // 这个调试窗口不经过 PanelHost 的显隐生命周期，必须自己为要截图的
-        // section acquire 一次 panel demand，否则 GPU / Battery / Process /
-        // networkProcessAttribution 这些不在 overviewHealth 常驻范围内的模块
+        // 上下文 acquire 一次 panel demand，否则 GPU / Battery / Process /
+        // networkProcessAttribution / diskActivity 这些不在 overviewHealth 常驻范围内的模块
         // 会在 QA 截图里静默停在「collecting」——不是功能问题，但会让既有的
         // design-qa 截图基线失真。
-        visualQATokens = MonitoringDemandBinding.modules(for: selection).map { module in
+        visualQATokens = MonitoringDemandBinding.modules(for: qaContext).map { module in
             demandCoordinator.acquire(module: module, reason: .panel(selection), owner: self)
         }
 
@@ -684,6 +695,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 thermal: thermal,
                 accessoryPower: accessoryPower,
                 aiUsage: aiUsage,
+                sessionState: qaSessionState,
                 initialSelection: selection,
                 openDiskCleanup: diskCleanup.showWindow,
                 openAbout: { [weak self] in self?.openAbout() },
@@ -789,6 +801,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 "Failed to write visual QA snapshot to \(path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
         }
+    }
+
+    /// 解析 `--visual-qa-disk-mode storage|activity` 参数，便于视觉验收覆盖磁盘双子视角。
+    private func visualQADiskMode() -> DiskPanelMode {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "--visual-qa-disk-mode") else {
+            return .storage
+        }
+        let next = arguments.index(after: index)
+        guard next < arguments.endIndex else { return .storage }
+        return DiskPanelMode.allCases.first {
+            $0.rawValue.caseInsensitiveCompare(arguments[next]) == .orderedSame
+        } ?? .storage
     }
 
     private func visualQASelection() -> DashboardSection? {

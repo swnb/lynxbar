@@ -144,6 +144,9 @@ final class Settings: ObservableObject {
     /// Allowed background attribution sampling intervals for recent top CPU apps history.
     static let cpuAttributionIntervals: [ScheduledRefreshInterval] = ScheduledRefreshModule.cpuAttribution.allowedIntervals
 
+    /// Allowed lightweight background IOKit sampling intervals for physical disk activity history.
+    static let diskActivityBackgroundIntervals: [ScheduledRefreshInterval] = ScheduledRefreshModule.diskActivity.allowedIntervals
+
     private static let xctestSuiteName = "com.swnb.LynxBar.xctest.\(ProcessInfo.processInfo.processIdentifier)"
     private static let xctestDefaultStore: UserDefaults = {
         let suite = UserDefaults(suiteName: xctestSuiteName) ?? UserDefaults()
@@ -191,6 +194,7 @@ final class Settings: ObservableObject {
         static let batteryBackgroundRefreshInterval = "battery.backgroundRefreshInterval"
         static let gpuBackgroundRefreshInterval = "gpu.backgroundRefreshInterval"
         static let cpuAttributionInterval = "process.cpuAttribution.interval"
+        static let diskActivityBackgroundInterval = "disk.activity.backgroundRefreshInterval"
     }
 
     private enum AIUsageSyncTarget: Equatable {
@@ -373,6 +377,9 @@ final class Settings: ObservableObject {
     /// Lightweight background attribution cadence for recent CPU top apps (`.thirtySeconds` by default).
     @NormalizedPublished var cpuAttributionInterval: ScheduledRefreshInterval
 
+    /// Lightweight background IOKit sampling cadence for physical disk activity history (`.oneMinute` by default; excludes process attribution).
+    @NormalizedPublished var diskActivityBackgroundInterval: ScheduledRefreshInterval
+
     /// 允许测试使用隔离的 UserDefaults suite；XCTest 宿主默认隔离，生产单例使用 standard。
     init(defaults: UserDefaults = Settings.makeDefaultStore()) {
         self.defaults = defaults
@@ -504,6 +511,18 @@ final class Settings: ObservableObject {
                 fallback: ScheduledRefreshModule.cpuAttribution.defaultInterval
             )
         }
+        let initialDiskActivityBackgroundInterval = ScheduledRefreshInterval.validated(
+            (defaults.object(forKey: Key.diskActivityBackgroundInterval) as? NSNumber)?.doubleValue,
+            allowed: Self.diskActivityBackgroundIntervals,
+            fallback: ScheduledRefreshModule.diskActivity.defaultInterval
+        )
+        self._diskActivityBackgroundInterval = NormalizedPublished(wrappedValue: initialDiskActivityBackgroundInterval) {
+            ScheduledRefreshInterval.validated(
+                $0.rawValue,
+                allowed: Self.diskActivityBackgroundIntervals,
+                fallback: ScheduledRefreshModule.diskActivity.defaultInterval
+            )
+        }
 
         self._updateInterval.onCommit = { defaults.set($0, forKey: Key.updateInterval) }
         self._processTopN.onCommit = { defaults.set($0, forKey: Key.processTopN) }
@@ -513,6 +532,7 @@ final class Settings: ObservableObject {
         self._batteryBackgroundRefreshInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.batteryBackgroundRefreshInterval) }
         self._gpuBackgroundRefreshInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.gpuBackgroundRefreshInterval) }
         self._cpuAttributionInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.cpuAttributionInterval) }
+        self._diskActivityBackgroundInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.diskActivityBackgroundInterval) }
     }
 
     /// 修改一个槽时交换重复项，保持用户选择的有序三槽，而不是静默丢弃另一槽。
@@ -626,6 +646,9 @@ final class Settings: ObservableObject {
         }
         if cpuAttributionInterval != ScheduledRefreshModule.cpuAttribution.defaultInterval {
             cpuAttributionInterval = ScheduledRefreshModule.cpuAttribution.defaultInterval
+        }
+        if diskActivityBackgroundInterval != ScheduledRefreshModule.diskActivity.defaultInterval {
+            diskActivityBackgroundInterval = ScheduledRefreshModule.diskActivity.defaultInterval
         }
         if processTopN != 10 { processTopN = 10 }
         if appearanceMode != .system { appearanceMode = .system }

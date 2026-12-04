@@ -1,12 +1,60 @@
 import SwiftUI
 
 /// 磁盘面板双子视角：将低频空间管理（`Storage`）与按需实时读写排查（`Activity`）清晰分流，避免单屏卡片与双时间轴互相干扰。
-enum DiskPanelMode: String, CaseIterable, Hashable {
+enum DiskPanelMode: String, CaseIterable, Hashable, Sendable {
     case storage = "Storage"
     case activity = "Activity"
 }
 
-/// 磁盘详情页：支持 `Storage`（主卷容量、APFS 可清除空间说明、清理与废纸篓、容量趋势、卷 Finder 与安全弹出）与 `Activity`（实时读写、趋势峰值与总量、全量 `All/Read/Write` 进程榜与物理盘）双视角切换。
+/// 磁盘面板纯展示判定与格式化辅助，便于脱离 AppKit/SwiftUI 单元测试。
+enum DiskPanelPresentation {
+    /// 忽略小于 1 MiB 的微小文件系统抖动，避免容量净变化标签在正常静息状态下频繁闪烁。
+    static let minimumSignificantDeltaBytes: Int64 = 1_048_576
+
+    /// 返回除主卷之外的其余可浏览卷；主卷已由顶部 `primaryCapacityCard` 展示，底部卷列表不再重复渲染主卷。
+    static func secondaryVolumes(
+        from visibleVolumes: [DiskVolume],
+        primary: DiskVolume?
+    ) -> [DiskVolume] {
+        guard let primary else { return visibleVolumes }
+        return visibleVolumes.filter { $0.id != primary.id }
+    }
+
+    /// 仅当存在主卷之外的其他挂载卷（或唯一卷本身与主卷不同/可弹出）时，才展示底部「已挂载卷」卡片。
+    static func shouldShowMountedVolumesCard(
+        visibleVolumes: [DiskVolume],
+        primary: DiskVolume?
+    ) -> Bool {
+        if !secondaryVolumes(from: visibleVolumes, primary: primary).isEmpty {
+            return true
+        }
+        return visibleVolumes.count == 1 && visibleVolumes[0].isEjectable
+    }
+
+    /// 将选定容量趋势窗口内已用空间的净变化格式化为带符号紧凑字节文案（`+2.4 GB` / `−1.8 GB` / `0 B`）。
+    static func formattedCapacityDelta(_ deltaBytes: Int64?) -> String? {
+        guard let deltaBytes else { return nil }
+        let magnitude = deltaBytes.magnitude
+        if magnitude < UInt64(minimumSignificantDeltaBytes) {
+            return "0 B"
+        }
+        let formatted = Formatters.bytes(magnitude)
+        return deltaBytes > 0 ? "+\(formatted)" : "−\(formatted)"
+    }
+
+    /// 当用户手动关闭后台磁盘读写历史且正在查看非 1 分钟长窗口、覆盖度尚未完整时，返回 `true` 以展示设置提示。
+    static func shouldShowBackgroundActivityHint(
+        backgroundInterval: ScheduledRefreshInterval,
+        selectedRange: HistoryRange,
+        totalsStatus: NetworkTransferCoverageStatus
+    ) -> Bool {
+        !backgroundInterval.isEnabled
+            && selectedRange != .minute
+            && totalsStatus != .complete
+    }
+}
+
+/// 磁盘详情页：支持 `Storage`（主卷容量、APFS 可清除空间说明、清理与废纸篓、容量趋势与净变化、多卷 Finder/安全弹出）与 `Activity`（实时读写、趋势峰值与总量、全量 `All/Read/Write` 进程榜与物理盘）双视角切换。
 struct DiskPanelView: View {
     @ObservedObject var viewModel: DiskViewModel
     @ObservedObject private var settings = Settings.shared
@@ -15,16 +63,19 @@ struct DiskPanelView: View {
     @State private var ejectingMountPoint: String?
     @State private var volumeActionError: String?
     private let openCleanup: () -> Void
+    private let onOpenSettings: (() -> Void)?
 
-    /// 构造磁盘面板，默认展示 `Storage` 空间管理视角，支持注入 `DashboardSessionState` 以跨关窗保留 `Storage/Activity` 选择。
+    /// 构造磁盘面板，默认展示 `Storage` 空间管理视角，支持注入 `DashboardSessionState` 与设置直达回调。
     init(
         viewModel: DiskViewModel,
         openCleanup: @escaping () -> Void = {},
         initialMode: DiskPanelMode = .storage,
-        sessionState: DashboardSessionState? = nil
+        sessionState: DashboardSessionState? = nil,
+        onOpenSettings: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.openCleanup = openCleanup
+        self.onOpenSettings = onOpenSettings
         _sessionState = StateObject(
             wrappedValue: sessionState ?? DashboardSessionState(diskPanelMode: initialMode)
         )
@@ -38,6 +89,22 @@ struct DiskPanelView: View {
     private var visibleVolumes: [DiskVolume] {
         let browsable = viewModel.snapshot.volumes.filter(\.isBrowsable)
         return browsable.isEmpty ? viewModel.snapshot.volumes : browsable
+    }
+    private var secondaryVolumes: [DiskVolume] {
+        let others = DiskPanelPresentation.secondaryVolumes(
+            from: visibleVolumes,
+            primary: primary
+        )
+        if !others.isEmpty {
+            return others
+        }
+        return visibleVolumes.count == 1 && visibleVolumes[0].isEjectable ? visibleVolumes : []
+    }
+    private var showsMountedVolumesCard: Bool {
+        DiskPanelPresentation.shouldShowMountedVolumesCard(
+            visibleVolumes: visibleVolumes,
+            primary: primary
+        )
     }
     private var physicalDisks: [PhysicalDiskActivity] {
         viewModel.activitySnapshot.disks
@@ -66,13 +133,15 @@ struct DiskPanelView: View {
         }
     }
 
-    /// 空间与卷子视角内容：主卷容量（含 APFS 可清除空间提示）、安全清理与废纸篓、容量趋势、全卷 Finder/Eject 列表。
+    /// 空间与卷子视角内容：主卷容量（单卷时内嵌访达入口）、安全清理与废纸篓、容量趋势（含区间净变化），以及多卷/外接卷时的「已挂载卷」卡片。
     @ViewBuilder
     private var storageContent: some View {
         primaryCapacityCard
         safeCleanupCard
         capacityTrendCard
-        mountedVolumesCard
+        if showsMountedVolumesCard {
+            mountedVolumesCard
+        }
     }
 
     /// 实时读写活动子视角内容：读写双 Hero、趋势峰值与累计总量、`All/Read/Write` 进程榜、物理磁盘明细。
@@ -155,9 +224,14 @@ struct DiskPanelView: View {
                         .accessibilityHidden(true)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(primary.name)
-                                .font(Theme.Font.body.weight(.semibold))
-                                .lineLimit(1)
+                            HStack(spacing: 4) {
+                                Text(primary.name)
+                                    .font(Theme.Font.body.weight(.semibold))
+                                    .lineLimit(1)
+                                PrimaryVolumeRevealButton(volumeName: primary.name) {
+                                    DiskVolumeActions.revealInFinder(mountPoint: primary.mountPoint)
+                                }
+                            }
                             HStack(spacing: 5) {
                                 Circle().fill(storageColor).frame(width: 6, height: 6)
                                 Text(LocalizedStringKey(storageState))
@@ -287,7 +361,8 @@ struct DiskPanelView: View {
     // MARK: - 磁盘容量趋势卡（低频）
 
     private var capacityTrendCard: some View {
-        V2Card {
+        let deltaLabel = DiskPanelPresentation.formattedCapacityDelta(viewModel.capacityDeltaBytes)
+        return V2Card {
             VStack(
                 alignment: .leading,
                 spacing: V2LayoutPolicy.chartHeaderToPlot
@@ -299,6 +374,26 @@ struct DiskPanelView: View {
                     accessibilityLabel: "Disk capacity used"
                 ) {
                     HStack(spacing: 6) {
+                        if let deltaLabel {
+                            Text(deltaLabel)
+                                .font(Theme.Font.microMono.weight(.semibold))
+                                .foregroundStyle(capacityDeltaColor)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .help(
+                                    String(
+                                        format: NSLocalizedString("Net used-space change over %@", comment: ""),
+                                        viewModel.selectedRange.rawValue
+                                    )
+                                )
+                                .accessibilityLabel(
+                                    String(
+                                        format: NSLocalizedString("Capacity change in %@: %@", comment: ""),
+                                        viewModel.selectedRange.rawValue,
+                                        deltaLabel
+                                    )
+                                )
+                        }
                         LynxSegmentedPill(
                             options: DiskViewModel.allowedRanges,
                             selection: viewModel.selectedRange,
@@ -337,7 +432,7 @@ struct DiskPanelView: View {
     // MARK: - 已挂载卷列表（自动隐藏内核 `MNT_DONTBROWSE` 系统分区，支持 Finder 显示与外接卷安全弹出）
 
     private var mountedVolumesCard: some View {
-        let volumes = visibleVolumes
+        let volumes = secondaryVolumes
         return V2Card {
             VStack(alignment: .leading, spacing: 0) {
                 IconSectionHeader(
@@ -533,6 +628,15 @@ struct DiskPanelView: View {
                 Divider().overlay(Theme.divider)
 
                 DiskActivityRangeTotalsStrip(totals: viewModel.selectedActivityTotals)
+
+                if DiskPanelPresentation.shouldShowBackgroundActivityHint(
+                    backgroundInterval: settings.diskActivityBackgroundInterval,
+                    selectedRange: viewModel.selectedActivityRange,
+                    totalsStatus: viewModel.selectedActivityTotals.status
+                ) {
+                    Divider().overlay(Theme.divider)
+                    DiskActivityBackgroundOffHintRow(onOpenSettings: onOpenSettings)
+                }
             }
         }
     }
@@ -640,6 +744,18 @@ struct DiskPanelView: View {
         storageState == "Storage critical" || storageState == "Storage needs attention"
     }
 
+    /// 根据容量净变化方向与当前主卷余量选择语义色：释放空间呈绿色，增长视余量呈琥珀/次要色，零变化呈中性色。
+    private var capacityDeltaColor: Color {
+        guard let delta = viewModel.capacityDeltaBytes else { return Theme.mutedInk }
+        if delta.magnitude < UInt64(DiskPanelPresentation.minimumSignificantDeltaBytes) {
+            return Theme.mutedInk
+        }
+        if delta < 0 {
+            return Theme.health
+        }
+        return isStorageConstrained ? Theme.warning : Theme.secondaryInk
+    }
+
     private var storageTint: Color {
         switch storageState {
         case "Storage critical": return Theme.critical
@@ -690,7 +806,89 @@ struct DiskPanelView: View {
     }
 }
 
-// MARK: - 已挂载卷单行（Finder 打开与外接可弹出卷安全 Eject）
+// MARK: - 主卷卡内嵌访达定位按钮与已挂载卷单行
+
+/// 单卷隐藏底部「已挂载卷」卡片时，内嵌于主卷容量卡标题行的紧凑访达定位按钮，保持与 `DiskVolumeRow` 一致的交互与无障碍规范。
+private struct PrimaryVolumeRevealButton: View {
+    let volumeName: String
+    let action: () -> Void
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "folder")
+                .font(Theme.Font.micro.weight(.semibold))
+                .foregroundStyle(isHovered ? Theme.ink : Theme.secondaryInk)
+                .frame(width: 20, height: 20)
+                .v2InteractiveSurface()
+                .background(isHovered ? Theme.hoverFill : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                .overlay {
+                    if isFocused {
+                        RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                            .stroke(Theme.selection, lineWidth: 2)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .focused($isFocused)
+        .onHover { isHovered = $0 }
+        .help(NSLocalizedString("Reveal in Finder", comment: ""))
+        .accessibilityLabel(
+            String(
+                format: NSLocalizedString("Reveal %@ in Finder", comment: ""),
+                volumeName
+            )
+        )
+    }
+}
+
+/// 当用户将后台磁盘读写历史设为 `Off` 且在长窗口覆盖未满时显示的紧凑设置直达提示行。
+private struct DiskActivityBackgroundOffHintRow: View {
+    let onOpenSettings: (() -> Void)?
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "clock")
+                .font(Theme.Font.micro)
+                .foregroundStyle(Theme.mutedInk)
+                .accessibilityHidden(true)
+            Text("Background disk history is off")
+                .font(Theme.Font.micro)
+                .foregroundStyle(Theme.mutedInk)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if let onOpenSettings {
+                Button(action: onOpenSettings) {
+                    Text("Open Settings")
+                        .font(Theme.Font.micro.weight(.semibold))
+                        .foregroundStyle(Theme.selection)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .v2InteractiveSurface()
+                        .background(isHovered ? Theme.selectionSoft : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay {
+                            if isFocused {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .stroke(Theme.selection, lineWidth: 2)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .focused($isFocused)
+                .onHover { isHovered = $0 }
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 24)
+    }
+}
 
 private struct DiskVolumeRow: View {
     let volume: DiskVolume

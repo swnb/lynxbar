@@ -82,6 +82,8 @@ enum ScheduledRefreshModule: String, CaseIterable, Identifiable, Sendable {
     case gpu
     /// 面板关闭后的轻量级后台进程 CPU 归因采样，用于支撑 CPU 近期大头应用分布。
     case cpuAttribution
+    /// 面板关闭后的轻量级物理磁盘 IOKit 读写统计采样（不含进程归因），用于支撑读写活动 1h / 5h / 1d 区间统计。
+    case diskActivity
 
     /// 稳定的 `Identifiable` 标识。
     var id: Self { self }
@@ -93,6 +95,7 @@ enum ScheduledRefreshModule: String, CaseIterable, Identifiable, Sendable {
         case .battery: return .battery
         case .gpu: return .gpu
         case .cpuAttribution: return .process
+        case .diskActivity: return .diskActivity
         }
     }
 
@@ -103,7 +106,7 @@ enum ScheduledRefreshModule: String, CaseIterable, Identifiable, Sendable {
             return [.off, .oneMinute, .fiveMinutes, .fifteenMinutes, .thirtyMinutes, .oneHour]
         case .battery, .gpu:
             return [.off, .oneMinute, .fiveMinutes, .fifteenMinutes, .thirtyMinutes]
-        case .cpuAttribution:
+        case .cpuAttribution, .diskActivity:
             return [.off, .thirtySeconds, .oneMinute, .fiveMinutes]
         }
     }
@@ -114,6 +117,7 @@ enum ScheduledRefreshModule: String, CaseIterable, Identifiable, Sendable {
         case .aiUsage: return .fiveMinutes
         case .battery, .gpu: return .off
         case .cpuAttribution: return .thirtySeconds
+        case .diskActivity: return .oneMinute
         }
     }
 }
@@ -144,6 +148,7 @@ final class ScheduledRefreshCoordinator: MonitoringDemandOwner {
         var batteryInterval: ScheduledRefreshInterval
         var gpuInterval: ScheduledRefreshInterval
         var cpuAttributionInterval: ScheduledRefreshInterval
+        var diskActivityInterval: ScheduledRefreshInterval
 
         var anyAIUsageEnabled: Bool {
             claudeEnabled || codexEnabled || antigravityEnabled
@@ -194,7 +199,8 @@ final class ScheduledRefreshCoordinator: MonitoringDemandOwner {
             aiUsageInterval: settings.aiUsageRefreshInterval,
             batteryInterval: settings.batteryBackgroundRefreshInterval,
             gpuInterval: settings.gpuBackgroundRefreshInterval,
-            cpuAttributionInterval: settings.cpuAttributionInterval
+            cpuAttributionInterval: settings.cpuAttributionInterval,
+            diskActivityInterval: settings.diskActivityBackgroundInterval
         )
         subscribeToSettings()
     }
@@ -330,6 +336,15 @@ final class ScheduledRefreshCoordinator: MonitoringDemandOwner {
                 self?.reconcileLeases()
             }
             .store(in: &cancellables)
+
+        settings.$diskActivityBackgroundInterval
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] interval in
+                self?.mirror.diskActivityInterval = interval
+                self?.reconcileLeases()
+            }
+            .store(in: &cancellables)
     }
 
     /// 根据当前设置镜像对所有注册模块逐一对齐 `.scheduledRefresh` 租约（只增删变更项，不抖动既有租约）。
@@ -360,6 +375,8 @@ final class ScheduledRefreshCoordinator: MonitoringDemandOwner {
             return mirror.gpuInterval.isEnabled
         case .cpuAttribution:
             return mirror.cpuAttributionInterval.isEnabled
+        case .diskActivity:
+            return mirror.diskActivityInterval.isEnabled
         }
     }
 }

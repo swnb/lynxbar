@@ -26,6 +26,8 @@ enum MetricSeries: String, Codable, Sendable, CaseIterable {
     case memoryUsage
     case memorySwapUsed
     case diskCapacityUsage
+    /// 根卷 `/` 已用字节数序列，用于计算容量观察窗（`1h / 1d / 1w`）内的有符号空间净变化。
+    case diskCapacityUsedBytes
     case diskRead
     case diskWrite
     case networkDownload
@@ -497,7 +499,7 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         #endif
     }
 
-    /// 记录一次物理磁盘连续采样之间的真实读写字节增量，维护 5 分钟内存明细与 24 小时有界 15 秒桶。
+    /// 记录一次物理磁盘连续采样之间的真实读写字节增量，维护 5 分钟内存明细与 24 小时跨桶守恒分摊的 15 秒桶。
     mutating func recordDiskTransfer(_ delta: DiskTransferDelta) {
         guard delta.duration.isFinite, delta.duration > 0 else { return }
 
@@ -509,23 +511,138 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
             cutoff: delta.end.addingTimeInterval(-Self.liveRetention),
             timestamp: \.end
         )
+        dropExpiredPrefixCallCount += 1
+        dropExpiredPrefixEvaluationCount += Self.recordDiskTransferBuckets(
+            delta,
+            buckets: &diskTransferBuckets,
+            bucketWidth: Self.transferBucketWidth,
+            retention: Self.transferRetention
+        )
         #else
         Self.dropExpiredPrefix(
             &liveDiskTransfers,
             cutoff: delta.end.addingTimeInterval(-Self.liveRetention),
             timestamp: \.end
         )
+        Self.recordDiskTransferBuckets(
+            delta,
+            buckets: &diskTransferBuckets,
+            bucketWidth: Self.transferBucketWidth,
+            retention: Self.transferRetention
+        )
         #endif
+    }
 
-        let bucketTime = floor(
-            delta.end.timeIntervalSince1970 / Self.transferBucketWidth
-        ) * Self.transferBucketWidth
-        let bucketDate = Date(timeIntervalSince1970: bucketTime)
+    /// 将单次物理磁盘传输增量按时间交集比例守恒分摊至重叠的 15 秒有界持久化桶，并维护严格递增时间戳与对齐裁剪边界。
+    @discardableResult
+    private static func recordDiskTransferBuckets(
+        _ delta: DiskTransferDelta,
+        buckets: inout [DiskTransferBucket],
+        bucketWidth: TimeInterval,
+        retention: TimeInterval
+    ) -> Int {
+        let totalDuration = delta.duration
+        guard totalDuration.isFinite, totalDuration > 0, bucketWidth > 0 else { return 0 }
 
-        if let last = diskTransferBuckets.indices.last,
-           diskTransferBuckets[last].timestamp == bucketDate {
-            Self.add(delta, to: &diskTransferBuckets[last])
-        } else {
+        let startSec = delta.start.timeIntervalSince1970
+        let endSec = delta.end.timeIntervalSince1970
+        let earliestRelevantSec = max(startSec, endSec - retention - bucketWidth)
+        let firstSlotStart = floor(earliestRelevantSec / bucketWidth) * bucketWidth
+        let maxSlotCount = max(1, Int(ceil(retention / bucketWidth)) + 2)
+
+        var slices: [(slotStart: TimeInterval, overlap: TimeInterval)] = []
+        var slotStart = firstSlotStart
+        var slotCount = 0
+        while slotStart < endSec, slotCount < maxSlotCount {
+            let slotEnd = slotStart + bucketWidth
+            let overlapStart = max(startSec, slotStart)
+            let overlapEnd = min(endSec, slotEnd)
+            let overlap = overlapEnd - overlapStart
+            if overlap > 0 {
+                slices.append((slotStart: slotStart, overlap: overlap))
+            }
+            slotStart = slotEnd
+            slotCount += 1
+        }
+
+        if !slices.isEmpty {
+            let isTruncated = earliestRelevantSec > startSec
+            let coveredFraction: Double
+            if isTruncated {
+                let coveredDuration = slices.reduce(0.0) { $0 + $1.overlap }
+                coveredFraction = min(1.0, max(0.0, coveredDuration / totalDuration))
+            } else {
+                coveredFraction = 1.0
+            }
+
+            var remainingRead: UInt64? = delta.readBytes.map {
+                isTruncated ? Self.scaledBytes($0, fraction: coveredFraction) : $0
+            }
+            var remainingWrite: UInt64? = delta.writeBytes.map {
+                isTruncated ? Self.scaledBytes($0, fraction: coveredFraction) : $0
+            }
+
+            func allocateSliceBytes(
+                total: UInt64?,
+                remaining: inout UInt64?,
+                fraction: Double,
+                isLast: Bool
+            ) -> UInt64? {
+                guard let total, let rem = remaining else { return nil }
+                if isLast {
+                    remaining = 0
+                    return rem
+                }
+                let allocated = min(Self.scaledBytes(total, fraction: fraction), rem)
+                remaining = rem - allocated
+                return allocated
+            }
+
+            for (index, slice) in slices.enumerated() {
+                let isLast = index == slices.count - 1
+                let fraction = min(1.0, max(0.0, slice.overlap / totalDuration))
+                let sliceRead = allocateSliceBytes(
+                    total: delta.readBytes,
+                    remaining: &remainingRead,
+                    fraction: fraction,
+                    isLast: isLast
+                )
+                let sliceWrite = allocateSliceBytes(
+                    total: delta.writeBytes,
+                    remaining: &remainingWrite,
+                    fraction: fraction,
+                    isLast: isLast
+                )
+
+                Self.insertOrMergeDiskTransferBucket(
+                    readBytes: sliceRead,
+                    writeBytes: sliceWrite,
+                    duration: slice.overlap,
+                    bucketDate: Date(timeIntervalSince1970: slice.slotStart),
+                    bucketWidth: bucketWidth,
+                    buckets: &buckets
+                )
+            }
+        }
+
+        let referenceEnd = max(delta.end, buckets.last?.timestamp ?? delta.end)
+        let cutoff = referenceEnd.addingTimeInterval(-retention)
+        let alignedCutoff = Date(
+            timeIntervalSince1970: floor(cutoff.timeIntervalSince1970 / bucketWidth) * bucketWidth
+        )
+        return Self.dropExpiredPrefix(&buckets, cutoff: alignedCutoff, timestamp: \.timestamp)
+    }
+
+    /// 按严格递增时间戳将分摊后的磁盘读写切片写入或合并到目标 15 秒桶，兼容正常追加与时钟回拨乱序写入。
+    private static func insertOrMergeDiskTransferBucket(
+        readBytes: UInt64?,
+        writeBytes: UInt64?,
+        duration: TimeInterval,
+        bucketDate: Date,
+        bucketWidth: TimeInterval,
+        buckets: inout [DiskTransferBucket]
+    ) {
+        func makeBucket() -> DiskTransferBucket {
             var bucket = DiskTransferBucket(
                 timestamp: bucketDate,
                 readBytes: 0,
@@ -533,21 +650,58 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
                 readCoveredDuration: 0,
                 writeCoveredDuration: 0
             )
-            Self.add(delta, to: &bucket)
-            diskTransferBuckets.append(bucket)
+            Self.addDiskTransferSlice(
+                readBytes: readBytes,
+                writeBytes: writeBytes,
+                duration: duration,
+                bucketWidth: bucketWidth,
+                to: &bucket
+            )
+            return bucket
         }
 
-        let cutoff = delta.end.addingTimeInterval(-Self.transferRetention)
-        #if DEBUG
-        dropExpiredPrefixCallCount += 1
-        dropExpiredPrefixEvaluationCount += Self.dropExpiredPrefix(
-            &diskTransferBuckets,
-            cutoff: cutoff,
-            timestamp: \.timestamp
-        )
-        #else
-        Self.dropExpiredPrefix(&diskTransferBuckets, cutoff: cutoff, timestamp: \.timestamp)
-        #endif
+        guard let lastIndex = buckets.indices.last else {
+            buckets.append(makeBucket())
+            return
+        }
+
+        let lastTimestamp = buckets[lastIndex].timestamp
+        if lastTimestamp == bucketDate {
+            Self.addDiskTransferSlice(
+                readBytes: readBytes,
+                writeBytes: writeBytes,
+                duration: duration,
+                bucketWidth: bucketWidth,
+                to: &buckets[lastIndex]
+            )
+            return
+        }
+        if bucketDate > lastTimestamp {
+            buckets.append(makeBucket())
+            return
+        }
+        if let existingIndex = buckets.lastIndex(where: { $0.timestamp == bucketDate }) {
+            Self.addDiskTransferSlice(
+                readBytes: readBytes,
+                writeBytes: writeBytes,
+                duration: duration,
+                bucketWidth: bucketWidth,
+                to: &buckets[existingIndex]
+            )
+            return
+        }
+        let insertionIndex = buckets.firstIndex(where: { $0.timestamp > bucketDate }) ?? buckets.endIndex
+        buckets.insert(makeBucket(), at: insertionIndex)
+    }
+
+    /// 按重叠时间比例缩放字节数并做非负与无溢出上界保护。
+    private static func scaledBytes(_ value: UInt64, fraction: Double) -> UInt64 {
+        guard value > 0, fraction.isFinite, fraction > 0 else { return 0 }
+        if fraction >= 1.0 { return value }
+        let scaled = (Double(value) * fraction).rounded()
+        guard scaled.isFinite, scaled > 0 else { return 0 }
+        if scaled >= Double(UInt64.max) { return value }
+        return UInt64(scaled)
     }
 
     /// 记录一次采样周期的应用级 CPU 归因增量，维护 5 分钟内存明细及 1 分钟/5 分钟两层有界持久化桶。
@@ -878,16 +1032,26 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
             let deltas = liveDiskTransfers.filter {
                 $0.end > cutoff && $0.end <= now
             }
-            (readBytes, readCoverage) = Self.sumDirection(
-                deltas.compactMap { delta in
-                    delta.readBytes.map { ($0, delta.duration) }
+            var readEntries: [(bytes: UInt64, duration: TimeInterval)] = []
+            var writeEntries: [(bytes: UInt64, duration: TimeInterval)] = []
+            for delta in deltas {
+                guard delta.duration > 0 else { continue }
+                let overlapStart = max(delta.start, cutoff)
+                let overlap = delta.end.timeIntervalSince(overlapStart)
+                guard overlap > 0 else { continue }
+                let isPartial = overlap < delta.duration
+                let fraction = isPartial ? min(1.0, max(0.0, overlap / delta.duration)) : 1.0
+                if let bytes = delta.readBytes {
+                    let scaled = isPartial ? Self.scaledBytes(bytes, fraction: fraction) : bytes
+                    readEntries.append((scaled, overlap))
                 }
-            )
-            (writeBytes, writeCoverage) = Self.sumDirection(
-                deltas.compactMap { delta in
-                    delta.writeBytes.map { ($0, delta.duration) }
+                if let bytes = delta.writeBytes {
+                    let scaled = isPartial ? Self.scaledBytes(bytes, fraction: fraction) : bytes
+                    writeEntries.append((scaled, overlap))
                 }
-            )
+            }
+            (readBytes, readCoverage) = Self.sumDirection(readEntries)
+            (writeBytes, writeCoverage) = Self.sumDirection(writeEntries)
         } else {
             let bucketCutoff = floor(
                 cutoff.timeIntervalSince1970 / Self.transferBucketWidth
@@ -1196,22 +1360,32 @@ struct MetricHistoryArchive: Codable, Sendable, Equatable {
         return min(max(value, 0), 1)
     }
 
-    private static func add(
-        _ delta: DiskTransferDelta,
+    /// 将单槽读写分摊切片累加至目标 15 秒磁盘传输桶，并对每桶覆盖时长做 `<= bucketWidth` 钳位。
+    private static func addDiskTransferSlice(
+        readBytes: UInt64?,
+        writeBytes: UInt64?,
+        duration: TimeInterval,
+        bucketWidth: TimeInterval,
         to bucket: inout DiskTransferBucket
     ) {
-        if let readBytes = delta.readBytes {
+        if let readBytes {
             let addition = bucket.readBytes.addingReportingOverflow(readBytes)
             if !addition.overflow {
                 bucket.readBytes = addition.partialValue
-                bucket.readCoveredDuration += delta.duration
+                bucket.readCoveredDuration = min(
+                    bucketWidth,
+                    bucket.readCoveredDuration + duration
+                )
             }
         }
-        if let writeBytes = delta.writeBytes {
+        if let writeBytes {
             let addition = bucket.writeBytes.addingReportingOverflow(writeBytes)
             if !addition.overflow {
                 bucket.writeBytes = addition.partialValue
-                bucket.writeCoveredDuration += delta.duration
+                bucket.writeCoveredDuration = min(
+                    bucketWidth,
+                    bucket.writeCoveredDuration + duration
+                )
             }
         }
     }

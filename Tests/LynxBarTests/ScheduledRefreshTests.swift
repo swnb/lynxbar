@@ -112,7 +112,17 @@ final class ScheduledRefreshTests: XCTestCase {
         XCTAssertFalse(scheduler.isLeaseActive(for: .aiUsage))
         XCTAssertFalse(scheduler.isLeaseActive(for: .battery))
         XCTAssertFalse(scheduler.isLeaseActive(for: .gpu))
+        XCTAssertTrue(scheduler.isLeaseActive(for: .diskActivity))
+        XCTAssertEqual(demandCoordinator.samplingMode(for: .diskActivity), .scheduled)
         XCTAssertEqual(demandCoordinator.demandCount(for: .aiUsage), 0)
+
+        // 关闭后台磁盘活动历史 -> 释放 `.diskActivity` 后台租约；重新开启 5m -> 恢复 `.scheduled`。
+        settings.diskActivityBackgroundInterval = .off
+        XCTAssertFalse(scheduler.isLeaseActive(for: .diskActivity))
+        XCTAssertEqual(demandCoordinator.samplingMode(for: .diskActivity), .stopped)
+        settings.diskActivityBackgroundInterval = .fiveMinutes
+        XCTAssertTrue(scheduler.isLeaseActive(for: .diskActivity))
+        XCTAssertEqual(demandCoordinator.samplingMode(for: .diskActivity), .scheduled)
 
         // 开启 Codex 且默认 AI 刷新间隔为 5 分钟 -> 自动持有 `.aiUsage` 后台租约。
         settings.codexUsageEnabled = true
@@ -145,6 +155,7 @@ final class ScheduledRefreshTests: XCTestCase {
         XCTAssertEqual(demandCoordinator.samplingMode(for: .aiUsage), .stopped)
         XCTAssertEqual(demandCoordinator.samplingMode(for: .battery), .stopped)
         XCTAssertEqual(demandCoordinator.samplingMode(for: .gpu), .stopped)
+        XCTAssertEqual(demandCoordinator.samplingMode(for: .diskActivity), .stopped)
 
         center.post(name: NSWorkspace.didWakeNotification, object: nil)
         try? await Task.sleep(for: .milliseconds(30))
@@ -419,6 +430,101 @@ final class ScheduledRefreshTests: XCTestCase {
         XCTAssertEqual(gpuLiveDelay, 2, accuracy: 0.001)
     }
 
+    /// 验证 `DiskViewModel` 后台双速物理盘采样（默认 1m）在 `.scheduled <-> .live` 间保留基线不断档、降档等待剩余周期，以及唤醒断档重置。
+    func testDiskActivityDualRateSamplingModeTransitionsAndWakeReset() async {
+        let defaults = makeIsolatedDefaults()
+        let settings = Settings(defaults: defaults)
+        settings.updateInterval = 2
+        settings.diskActivityBackgroundInterval = .oneMinute
+
+        let start = Date(timeIntervalSince1970: 1_760_040_000)
+        let clock = LockedClock(start)
+        let historyStore = MetricHistoryStore(fileURL: nil)
+        let sleeper = RecordingSleeper()
+        let readCounter = ScriptedDiskCounterFeed(counters: [
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 1_000_000,
+                writeBytes: 2_000_000,
+                readOperations: 100,
+                writeOperations: 200
+            ),
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 7_000_000,
+                writeBytes: 5_000_000,
+                readOperations: 700,
+                writeOperations: 500
+            ),
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 99_000_000,
+                writeBytes: 88_000_000,
+                readOperations: 9_900,
+                writeOperations: 8_800
+            ),
+        ])
+
+        let viewModel = DiskViewModel(
+            settings: settings,
+            historyStore: historyStore,
+            activitySampler: { .success([await readCounter.next()]) },
+            sleeper: { try await sleeper.sleep($0) },
+            now: { clock.now() },
+            nameCache: ProcessDisplayNameCache(resolve: { _ in nil })
+        )
+        defer { viewModel.stopActivitySampling() }
+
+        // 1. 后台 `.scheduled` 启动：首帧建立基线并按 60s 周期休眠。
+        viewModel.setActivitySamplingMode(.scheduled)
+        await waitUntil("Disk 后台活动采样应建立基线并按 60s 等待") {
+            await sleeper.delays.count == 1
+        }
+        let scheduledDelay = await sleeper.delays[0]
+        XCTAssertEqual(scheduledDelay, 60, accuracy: 0.001)
+        XCTAssertEqual(viewModel.activitySnapshot.availability, .collecting)
+
+        // 2. 经过 30s 后用户切入 Activity 升档 `.live`：保留基线不断档，立即产出 `.ready` 速率并按 2s 等待。
+        clock.advance(by: 30)
+        viewModel.setActivitySamplingMode(.live)
+        await waitUntil("`.scheduled -> .live` 应保留基线并立刻产出有效速率") {
+            let count = await sleeper.delays.count
+            return viewModel.activitySnapshot.availability == .ready && count == 2
+        }
+        let liveDelay = await sleeper.delays[1]
+        XCTAssertEqual(liveDelay, 2, accuracy: 0.001)
+        XCTAssertEqual(viewModel.activitySnapshot.readBytesPerSecond, 200_000, accuracy: 1)
+        XCTAssertEqual(viewModel.activitySnapshot.writeBytesPerSecond, 100_000, accuracy: 1)
+
+        // 3. 10s 后离开 Activity 降档回 `.scheduled`：先等待剩余 50s，不立即重复采样。
+        clock.advance(by: 10)
+        viewModel.setActivitySamplingMode(.scheduled)
+        await waitUntil("`.live -> .scheduled` 应等待剩余 50s 周期") {
+            await sleeper.delays.count == 3
+        }
+        let downshiftDelay = await sleeper.delays[2]
+        XCTAssertEqual(downshiftDelay, 50, accuracy: 0.001)
+
+        // 4. 系统休眠 2 小时后唤醒：触发基线重置并立即重建新基线，不把休眠期巨额字节写进历史。
+        clock.advance(by: 7_200)
+        viewModel.refreshAfterSystemWakeIfDue()
+        await waitUntil("休眠 2 小时唤醒后应重建基线并重新按 60s 等待") {
+            let count = await sleeper.delays.count
+            return viewModel.activitySnapshot.availability == .collecting && count == 4
+        }
+        let postWakeDelay = await sleeper.delays[3]
+        XCTAssertEqual(postWakeDelay, 60, accuracy: 0.001)
+        let dayTotals = await historyStore.queryDiskTransfers(range: .day, now: clock.now())
+        XCTAssertEqual(dayTotals.readBytes, 6_000_000, "休眠断档增量不得污染历史累计读写")
+        XCTAssertEqual(dayTotals.writeBytes, 3_000_000)
+    }
+
     // MARK: - Settings Persistence & Normalization
 
     /// 验证所有新增定时更新周期的默认值、持久化与非法值安全回落。
@@ -430,29 +536,38 @@ final class ScheduledRefreshTests: XCTestCase {
         XCTAssertEqual(fresh.publicIPRefreshInterval, .tenMinutes)
         XCTAssertEqual(fresh.batteryBackgroundRefreshInterval, .off)
         XCTAssertEqual(fresh.gpuBackgroundRefreshInterval, .off)
+        XCTAssertEqual(fresh.diskActivityBackgroundInterval, .oneMinute)
+        XCTAssertEqual(
+            ScheduledRefreshModule.diskActivity.allowedIntervals,
+            [.off, .thirtySeconds, .oneMinute, .fiveMinutes]
+        )
 
         fresh.aiUsageRefreshInterval = .thirtyMinutes
         fresh.publicIPRefreshInterval = .oneHour
         fresh.batteryBackgroundRefreshInterval = .fiveMinutes
         fresh.gpuBackgroundRefreshInterval = .fifteenMinutes
+        fresh.diskActivityBackgroundInterval = .fiveMinutes
 
         let reloaded = Settings(defaults: defaults)
         XCTAssertEqual(reloaded.aiUsageRefreshInterval, .thirtyMinutes)
         XCTAssertEqual(reloaded.publicIPRefreshInterval, .oneHour)
         XCTAssertEqual(reloaded.batteryBackgroundRefreshInterval, .fiveMinutes)
         XCTAssertEqual(reloaded.gpuBackgroundRefreshInterval, .fifteenMinutes)
+        XCTAssertEqual(reloaded.diskActivityBackgroundInterval, .fiveMinutes)
 
-        // 写入非法或不允许的周期（例如 30s 或 AI 不允许的 6h）时必须安全回落默认值。
+        // 写入非法或不允许的周期（例如 30s 或 AI 不允许的 6h、Disk activity 不允许的 1h）时必须安全回落默认值。
         defaults.set(30.0, forKey: "aiUsage.refreshInterval")
         defaults.set(60.0, forKey: "network.publicIP.refreshInterval")
         defaults.set(3_600.0, forKey: "battery.backgroundRefreshInterval")
         defaults.set(-5.0, forKey: "gpu.backgroundRefreshInterval")
+        defaults.set(3_600.0, forKey: "disk.activity.backgroundRefreshInterval")
 
         let sanitized = Settings(defaults: defaults)
         XCTAssertEqual(sanitized.aiUsageRefreshInterval, .fiveMinutes)
         XCTAssertEqual(sanitized.publicIPRefreshInterval, .tenMinutes)
         XCTAssertEqual(sanitized.batteryBackgroundRefreshInterval, .off)
         XCTAssertEqual(sanitized.gpuBackgroundRefreshInterval, .off)
+        XCTAssertEqual(sanitized.diskActivityBackgroundInterval, .oneMinute)
     }
 
     // MARK: - Helpers
@@ -548,5 +663,20 @@ private actor ScriptedPublicIPFetcher {
         count += 1
         guard index < responses.count else { return nil }
         return responses[index]
+    }
+}
+
+private actor ScriptedDiskCounterFeed {
+    private let counters: [DiskActivityProvider.RawDiskCounter]
+    private var index = 0
+
+    init(counters: [DiskActivityProvider.RawDiskCounter]) {
+        self.counters = counters
+    }
+
+    func next() -> DiskActivityProvider.RawDiskCounter {
+        let current = counters[min(index, max(0, counters.count - 1))]
+        index += 1
+        return current
     }
 }
