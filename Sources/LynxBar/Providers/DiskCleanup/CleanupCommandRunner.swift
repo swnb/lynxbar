@@ -619,6 +619,12 @@ struct CleanupCommandRunner: CleanupCommandRunning {
         init(_ process: Process) { self.process = process }
     }
 
+    private struct ProcessIdentity: Hashable, Sendable {
+        let pid: pid_t
+        let startSec: UInt64
+        let startUsec: UInt64
+    }
+
     private struct ProcessControlState: Sendable {
         var pid: pid_t?
         var exited = false
@@ -628,6 +634,158 @@ struct CleanupCommandRunner: CleanupCommandRunning {
     }
 
     private static let maxPendingLineBytes = 65_536
+
+    /// Reads the process start timestamp via `proc_pidinfo` so delayed descendant signals cannot hit a reused PID.
+    private static func processStartIdentity(for pid: pid_t) -> ProcessIdentity? {
+        guard pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let bytesRead = Darwin.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expectedSize)
+        guard bytesRead == expectedSize else { return nil }
+        return ProcessIdentity(
+            pid: pid,
+            startSec: info.pbi_start_tvsec,
+            startUsec: info.pbi_start_tvusec
+        )
+    }
+
+    /// Collects live descendant processes beneath `rootPID` via `proc_listchildpids`, deepest-first and bounded against loops.
+    private static func collectDescendantIdentities(rootPID: pid_t) -> [ProcessIdentity] {
+        guard rootPID > 1 else { return [] }
+        let selfPID = Darwin.getpid()
+        var visited: Set<pid_t> = [rootPID, selfPID]
+        var frontier: [pid_t] = [rootPID]
+        var collected: [ProcessIdentity] = []
+        let maxDepth = 8
+        let maxDescendants = 256
+
+        for _ in 0..<maxDepth {
+            guard !frontier.isEmpty, collected.count < maxDescendants else { break }
+            var nextFrontier: [pid_t] = []
+            for parentPID in frontier {
+                let estimatedBytes = Darwin.proc_listchildpids(parentPID, nil, 0)
+                guard estimatedBytes > 0 else { continue }
+                let capacity = max(Int(estimatedBytes) / MemoryLayout<pid_t>.stride + 8, 16)
+                var childPIDs = [pid_t](repeating: 0, count: capacity)
+                let actualBytes = childPIDs.withUnsafeMutableBytes { rawBuf -> Int32 in
+                    guard let base = rawBuf.baseAddress else { return 0 }
+                    return Darwin.proc_listchildpids(parentPID, base, Int32(rawBuf.count))
+                }
+                guard actualBytes > 0 else { continue }
+                let count = min(Int(actualBytes) / MemoryLayout<pid_t>.stride, childPIDs.count)
+                for idx in 0..<count {
+                    let childPID = childPIDs[idx]
+                    guard childPID > 1,
+                          visited.insert(childPID).inserted,
+                          let identity = processStartIdentity(for: childPID) else {
+                        continue
+                    }
+                    collected.append(identity)
+                    nextFrontier.append(childPID)
+                    if collected.count >= maxDescendants {
+                        break
+                    }
+                }
+                if collected.count >= maxDescendants {
+                    break
+                }
+            }
+            frontier = nextFrontier
+        }
+        return collected.reversed()
+    }
+
+    /// Sends `signal` only when `identity.pid` still matches its original kernel start timestamp.
+    private static func killVerified(_ identity: ProcessIdentity, signal: Int32) {
+        guard processStartIdentity(for: identity.pid) == identity else { return }
+        _ = Darwin.kill(identity.pid, signal)
+    }
+
+    /// Terminates `rootPID` and its verified descendant tree with `SIGTERM`, escalating survivors to `SIGKILL` after `killGraceSeconds`.
+    private static func terminateProcessTree(
+        rootPID: pid_t,
+        processRef: SendableProcessRef,
+        state: OSAllocatedUnfairLock<ProcessControlState>,
+        killGraceSeconds: TimeInterval
+    ) {
+        let initialDescendants = collectDescendantIdentities(rootPID: rootPID)
+        for descendant in initialDescendants {
+            killVerified(descendant, signal: SIGTERM)
+        }
+        _ = Darwin.kill(rootPID, SIGTERM)
+
+        var seen = Set(initialDescendants)
+        var allDescendants = initialDescendants
+        for straggler in collectDescendantIdentities(rootPID: rootPID) where seen.insert(straggler).inserted {
+            killVerified(straggler, signal: SIGTERM)
+            allDescendants.append(straggler)
+        }
+
+        let trackedDescendants = allDescendants
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + killGraceSeconds) {
+            let stillAliveRoot: pid_t? = state.withLock { st in
+                guard !st.exited, let current = st.pid, current == rootPID, processRef.process.isRunning else {
+                    return nil
+                }
+                return current
+            }
+            if let stillAliveRoot {
+                let lateDescendants = collectDescendantIdentities(rootPID: stillAliveRoot)
+                for descendant in lateDescendants {
+                    killVerified(descendant, signal: SIGKILL)
+                }
+                _ = Darwin.kill(stillAliveRoot, SIGKILL)
+            }
+            for descendant in trackedDescendants {
+                killVerified(descendant, signal: SIGKILL)
+            }
+        }
+    }
+
+    /// Reads bytes from a pipe file descriptor using `poll(2)` so an aborted child whose grandchild still holds the write end cannot stall EOF.
+    private static func readPipeChunks(
+        fileDescriptor: Int32,
+        shouldStopAfterAbort: () -> Bool,
+        onChunk: (Data) -> Void
+    ) {
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            var pfd = pollfd(fd: fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, 50)
+            if rc < 0 {
+                if errno == EINTR {
+                    continue
+                }
+                break
+            }
+            if rc == 0 {
+                if shouldStopAfterAbort() {
+                    break
+                }
+                continue
+            }
+            if (pfd.revents & Int16(POLLIN)) != 0 {
+                let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return Darwin.read(fileDescriptor, base, rawBuf.count)
+                }
+                if bytesRead > 0 {
+                    onChunk(Data(buffer.prefix(bytesRead)))
+                    continue
+                }
+                if bytesRead == 0 {
+                    break
+                }
+                if errno == EINTR {
+                    continue
+                }
+                break
+            }
+            if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                break
+            }
+        }
+    }
 
     /// Launches a fixed-argument process and streams line-buffered stdout/stderr with bounded retention and timeout/cancel termination.
     private func streamProcess(
@@ -668,18 +826,12 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                 }
                 action.timer?.timer.cancel()
                 guard let pid = action.pid else { return }
-                _ = Darwin.kill(pid, SIGTERM)
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
-                    let stillAlive: pid_t? = state.withLock { st in
-                        guard !st.exited, let current = st.pid, current == pid, processRef.process.isRunning else {
-                            return nil
-                        }
-                        return current
-                    }
-                    if let stillAlive {
-                        _ = Darwin.kill(stillAlive, SIGKILL)
-                    }
-                }
+                Self.terminateProcessTree(
+                    rootPID: pid,
+                    processRef: processRef,
+                    state: state,
+                    killGraceSeconds: 2.0
+                )
             }
 
             processRef.process.terminationHandler = { _ in
@@ -775,13 +927,15 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                     }
                 }
 
-                while true {
-                    let chunk = readHandle.availableData
-                    if chunk.isEmpty {
-                        break
+                Self.readPipeChunks(
+                    fileDescriptor: readHandle.fileDescriptor,
+                    shouldStopAfterAbort: {
+                        state.withLock { $0.exited && ($0.cancelled || $0.timedOut) }
+                    },
+                    onChunk: { chunk in
+                        emitLines(from: chunk, flushRemainder: false)
                     }
-                    emitLines(from: chunk, flushRemainder: false)
-                }
+                )
                 emitLines(from: Data(), flushRemainder: true)
                 try? readHandle.close()
 
@@ -849,18 +1003,12 @@ struct CleanupCommandRunner: CleanupCommandRunning {
             }
             action.timer?.timer.cancel()
             guard let pid = action.pid else { return }
-            _ = Darwin.kill(pid, SIGTERM)
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
-                let still: pid_t? = state.withLock { st in
-                    guard !st.exited, let current = st.pid, current == pid, processRef.process.isRunning else {
-                        return nil
-                    }
-                    return current
-                }
-                if let still {
-                    _ = Darwin.kill(still, SIGKILL)
-                }
-            }
+            Self.terminateProcessTree(
+                rootPID: pid,
+                processRef: processRef,
+                state: state,
+                killGraceSeconds: 1.0
+            )
         }
 
         processRef.process.terminationHandler = { _ in
@@ -920,14 +1068,31 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                     try? outPipe.fileHandleForWriting.close()
                     try? errPipe.fileHandleForWriting.close()
 
-                    // Drain stderr concurrently so large stderr never deadlocks stdout reads.
-                    DispatchQueue.global(qos: .utility).async {
-                        _ = errPipe.fileHandleForReading.readDataToEndOfFile()
-                        try? errPipe.fileHandleForReading.close()
+                    let shouldStopAfterAbort: @Sendable () -> Bool = {
+                        state.withLock { $0.exited && ($0.cancelled || $0.timedOut) }
                     }
 
-                    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    try? outPipe.fileHandleForReading.close()
+                    // Drain stderr concurrently so large stderr never deadlocks stdout reads.
+                    DispatchQueue.global(qos: .utility).async {
+                        let errHandle = errPipe.fileHandleForReading
+                        Self.readPipeChunks(
+                            fileDescriptor: errHandle.fileDescriptor,
+                            shouldStopAfterAbort: shouldStopAfterAbort,
+                            onChunk: { _ in }
+                        )
+                        try? errHandle.close()
+                    }
+
+                    var data = Data()
+                    let outHandle = outPipe.fileHandleForReading
+                    Self.readPipeChunks(
+                        fileDescriptor: outHandle.fileDescriptor,
+                        shouldStopAfterAbort: shouldStopAfterAbort,
+                        onChunk: { chunk in
+                            data.append(chunk)
+                        }
+                    )
+                    try? outHandle.close()
 
                     processRef.process.waitUntilExit()
 
