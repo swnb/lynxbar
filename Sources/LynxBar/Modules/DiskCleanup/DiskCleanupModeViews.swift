@@ -285,10 +285,13 @@ struct PurgeModeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(viewModel.workspaceRoots, id: \.self) { rootPath in
+                        let displayPath = abbreviatedPath(rootPath)
                         HStack(spacing: 4) {
-                            Text(abbreviatedPath(rootPath))
+                            Text(displayPath)
                                 .font(Theme.Font.microMono)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 220, alignment: .leading)
                             Button {
                                 viewModel.removeWorkspaceRoot(rootPath)
                             } label: {
@@ -303,22 +306,25 @@ struct PurgeModeView: View {
                         .padding(.vertical, 4)
                         .background(Theme.controlTrack)
                         .clipShape(Capsule(style: .circular))
+                        .help(displayPath)
                     }
-
-                    Button {
-                        viewModel.pickAndAddWorkspaceRoot()
-                    } label: {
-                        Label("Add folder", systemImage: "plus")
-                            .font(Theme.Font.micro.weight(.semibold))
-                            .foregroundStyle(Theme.selection)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Theme.selectionSoft)
-                            .clipShape(Capsule(style: .circular))
-                    }
-                    .buttonStyle(.plain)
                 }
             }
+
+            Button {
+                viewModel.pickAndAddWorkspaceRoot()
+            } label: {
+                Label("Add folder", systemImage: "plus")
+                    .font(Theme.Font.micro.weight(.semibold))
+                    .foregroundStyle(Theme.selection)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.selectionSoft)
+                    .clipShape(Capsule(style: .circular))
+            }
+            .buttonStyle(.plain)
 
             LynxSegmentedPill(
                 options: PurgeActivityFilter.allCases,
@@ -726,6 +732,10 @@ struct AnalyzeModeView: View {
                                     let canTrash = viewModel.canTrashAnalyzeURL(file.url)
                                     AnalyzeLargeFileRow(
                                         file: file,
+                                        displayParentPath: ProtectedPathGuard.abbreviatedPath(
+                                            file.parentPath,
+                                            homeURL: viewModel.homeURL
+                                        ),
                                         isFocusedRow: viewModel.analyzeFocusedRowID == file.id,
                                         isSelectedForTrash: viewModel.selectedAnalyzeIDs.contains(file.id),
                                         canTrash: canTrash,
@@ -878,6 +888,7 @@ private struct AnalyzeTreeRow: View {
 
 private struct AnalyzeLargeFileRow: View {
     let file: FastLargeFileEntry
+    let displayParentPath: String
     let isFocusedRow: Bool
     let isSelectedForTrash: Bool
     let canTrash: Bool
@@ -912,7 +923,7 @@ private struct AnalyzeLargeFileRow: View {
                 Text(file.name)
                     .font(Theme.Font.subheadline.weight(.medium))
                     .lineLimit(1)
-                Text(file.parentPath)
+                Text(displayParentPath)
                     .font(Theme.Font.microMono)
                     .foregroundStyle(Theme.mutedInk)
                     .lineLimit(1)
@@ -1112,7 +1123,10 @@ struct UninstallModeView: View {
                         VStack(spacing: 0) {
                             UninstallItemRow(
                                 title: app.bundleURL.lastPathComponent,
-                                subtitle: app.bundleURL.path,
+                                subtitle: ProtectedPathGuard.abbreviatedPath(
+                                    app.bundleURL.path,
+                                    homeURL: viewModel.homeURL
+                                ),
                                 category: "Application",
                                 bytes: app.bundleBytes,
                                 isSelected: viewModel.selectedUninstallURLs.contains(app.bundleURL),
@@ -1124,7 +1138,10 @@ struct UninstallModeView: View {
                                 Divider().overlay(Theme.divider)
                                 UninstallItemRow(
                                     title: related.displayName,
-                                    subtitle: related.url.path,
+                                    subtitle: ProtectedPathGuard.abbreviatedPath(
+                                        related.url.path,
+                                        homeURL: viewModel.homeURL
+                                    ),
                                     category: related.category,
                                     bytes: related.allocatedBytes,
                                     isSelected: viewModel.selectedUninstallURLs.contains(related.url),
