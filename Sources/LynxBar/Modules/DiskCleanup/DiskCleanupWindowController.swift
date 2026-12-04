@@ -4,15 +4,15 @@ import SwiftUI
 @MainActor
 final class DiskCleanupWindowController: NSWindowController,
     NSWindowDelegate {
-    private let viewModel: DiskCleanupViewModel
+    private let viewModel: DiskCleanupStudioViewModel
 
-    init(viewModel: DiskCleanupViewModel) {
+    init(viewModel: DiskCleanupStudioViewModel) {
         self.viewModel = viewModel
         let hostingController = NSHostingController(
             rootView: DiskCleanupView(viewModel: viewModel)
         )
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 720, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 520),
             styleMask: [
                 .titled,
                 .closable,
@@ -27,10 +27,9 @@ final class DiskCleanupWindowController: NSWindowController,
             comment: ""
         )
         window.contentViewController = hostingController
-        // NSHostingController 在首轮 SwiftUI layout 前的 fitting size 可能接近零；
-        // 赋值后重新固定初始内容尺寸，避免首次打开只得到 1×0 的窗口。
-        window.setContentSize(NSSize(width: 720, height: 560))
-        window.minSize = NSSize(width: 640, height: 500)
+        // Re-lock initial content size after assigning NSHostingController so first layout never collapses.
+        window.setContentSize(NSSize(width: 760, height: 520))
+        window.minSize = NSSize(width: 680, height: 460)
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
@@ -41,6 +40,7 @@ final class DiskCleanupWindowController: NSWindowController,
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// Presents the Disk Cleanup window centered and brought to front.
     func present() {
         showWindow(nil)
         window?.center()
@@ -48,7 +48,9 @@ final class DiskCleanupWindowController: NSWindowController,
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// Cancels in-flight scans or cleanup execution and dismisses Quick Look when the user closes the window.
     func windowWillClose(_ notification: Notification) {
+        DiskCleanupQuickLookCoordinator.shared.dismissIfVisible()
         viewModel.cancelActiveWork()
     }
 }

@@ -62,13 +62,13 @@ struct DiskPanelView: View {
     @State private var selectedProcess: DiskProcessProvider.Usage?
     @State private var ejectingMountPoint: String?
     @State private var volumeActionError: String?
-    private let openCleanup: () -> Void
+    private let openCleanup: (DiskCleanupMode) -> Void
     private let onOpenSettings: (() -> Void)?
 
     /// 构造磁盘面板，默认展示 `Storage` 空间管理视角，支持注入 `DashboardSessionState` 与设置直达回调。
     init(
         viewModel: DiskViewModel,
-        openCleanup: @escaping () -> Void = {},
+        openCleanup: @escaping (DiskCleanupMode) -> Void = { _ in },
         initialMode: DiskPanelMode = .storage,
         sessionState: DashboardSessionState? = nil,
         onOpenSettings: (() -> Void)? = nil
@@ -346,10 +346,15 @@ struct DiskPanelView: View {
                         action: { DiskVolumeActions.openTrash() }
                     )
                     LynxActionPillButton(
-                        title: "Review Files…",
+                        title: "Analyze",
+                        tint: Theme.secondaryInk,
+                        action: { openCleanup(.analyze) }
+                    )
+                    LynxActionPillButton(
+                        title: "Clean Space…",
                         tint: isStorageConstrained ? storageColor : Theme.disk,
-                        isProminent: isStorageConstrained,
-                        action: openCleanup
+                        isProminent: true,
+                        action: { openCleanup(.clean) }
                     )
                 }
             }

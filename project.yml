@@ -42,6 +42,7 @@ targets:
       - sdk: GameController.framework
       - sdk: CoreBluetooth.framework
       - sdk: Security.framework
+      - sdk: Quartz.framework
     settings:
       base:
         PRODUCT_NAME: LynxBar

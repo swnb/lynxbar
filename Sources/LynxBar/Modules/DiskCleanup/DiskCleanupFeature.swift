@@ -1,16 +1,20 @@
 import AppKit
 
+/// Owns the Disk Cleanup Studio window controller, unified 4-mode view model, and remediation demand bridge.
 @MainActor
 final class DiskCleanupFeature {
-    let viewModel: DiskCleanupViewModel
-    // 保持存活：RemediationCoordinator 持有的 onBeginVerification/
-    // onEndVerification 闭包只弱引用它，没有别的强引用会让它撑到验证发生时。
+    let viewModel: DiskCleanupStudioViewModel
+    // Keep alive while RemediationCoordinator holds weak closures to it.
     private let remediationDemandBridge: RemediationDemandBridge
     private lazy var windowController = DiskCleanupWindowController(
         viewModel: viewModel
     )
 
-    init(demandCoordinator: MonitoringDemandCoordinator) {
+    /// Wires the native 4-mode cleanup engine, single Trash/command executor, and post-cleanup capacity callback.
+    init(
+        demandCoordinator: MonitoringDemandCoordinator,
+        onCapacityChanged: (@MainActor () -> Void)? = nil
+    ) {
         let reader = LocalDiskReadAdapter()
         let ledger = SessionActionLedger()
         let remediationDemandBridge = RemediationDemandBridge(
@@ -24,27 +28,33 @@ final class DiskCleanupFeature {
                 await remediationDemandBridge?.end(preparedID: preparedID)
             }
         )
-        let scanner = DiskCleanupScanner(reader: reader)
+        let commandRunner = CleanupCommandRunner()
+        let scanner = FastDiskScanner()
         let executor = DiskCleanupExecutor(
             reader: reader,
             trash: LocalDiskTrashAdapter(),
-            ledger: ledger
+            ledger: ledger,
+            commandRunner: commandRunner
         )
         self.remediationDemandBridge = remediationDemandBridge
-        self.viewModel = DiskCleanupViewModel(
+        self.viewModel = DiskCleanupStudioViewModel(
             scanner: scanner,
-            reader: reader,
+            commandRunner: commandRunner,
             executor: executor,
             coordinator: coordinator,
             directoryPicker: LocalDiskCleanupDirectoryPicker(),
-            fileRevealer: LocalDiskCleanupFileRevealer()
+            fileRevealer: LocalDiskCleanupFileRevealer(),
+            onCapacityChanged: onCapacityChanged
         )
     }
 
-    func showWindow() {
+    /// Opens the `760 × 520` Disk Cleanup window in the requested mode (`Clean` by default).
+    func showWindow(mode: DiskCleanupMode = .clean) {
+        viewModel.switchMode(to: mode, autoScan: true)
         windowController.present()
     }
 
+    /// Cancels active work and closes the cleanup window during application termination.
     func shutdown() {
         viewModel.cancelActiveWork()
         windowController.close()

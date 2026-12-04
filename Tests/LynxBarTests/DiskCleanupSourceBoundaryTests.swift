@@ -21,7 +21,10 @@ final class DiskCleanupSourceBoundaryTests: XCTestCase {
             "emptyTrash",
             "/bin/rm",
             "/usr/bin/rm",
-            "Process(",
+            "/bin/sh",
+            "/bin/zsh",
+            "/bin/bash",
+            "/usr/bin/env",
             "posix_spawn",
             "execve(",
             "Darwin.system(",
@@ -34,6 +37,7 @@ final class DiskCleanupSourceBoundaryTests: XCTestCase {
         ])
         var directTrashCallFiles: [String] = []
         var directFinderRevealFiles: [String] = []
+        var directProcessCallFiles: [String] = []
 
         for file in sourceFiles {
             let contents = try String(contentsOf: file, encoding: .utf8)
@@ -48,6 +52,9 @@ final class DiskCleanupSourceBoundaryTests: XCTestCase {
             }
             if contents.contains(".activateFileViewerSelecting(") {
                 directFinderRevealFiles.append(file.lastPathComponent)
+            }
+            if contents.contains("Process(") {
+                directProcessCallFiles.append(file.lastPathComponent)
             }
             if contents.contains("DiskTrashMoving") {
                 XCTAssertTrue(
@@ -64,6 +71,10 @@ final class DiskCleanupSourceBoundaryTests: XCTestCase {
         XCTAssertEqual(
             directFinderRevealFiles,
             ["DiskCleanupFileRevealer.swift"]
+        )
+        XCTAssertEqual(
+            directProcessCallFiles,
+            ["CleanupCommandRunner.swift"]
         )
     }
 

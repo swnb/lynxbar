@@ -165,6 +165,24 @@ final class Settings: ObservableObject {
         min(processTopNRange.upperBound, max(processTopNRange.lowerBound, rawValue))
     }
 
+    /// Normalizes persisted disk cleanup path lists (trims whitespace, expands `~`, standardizes, and deduplicates preserving order).
+    static func normalizedCleanupPaths(
+        _ rawPaths: [String]?,
+        homeURL: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [String] {
+        guard let rawPaths else { return [] }
+        var seen = Set<String>()
+        var normalized: [String] = []
+        for raw in rawPaths {
+            let canonical = ProtectedPathGuard.normalizedPath(raw, homeURL: homeURL)
+            guard !canonical.isEmpty, seen.insert(canonical.lowercased()).inserted else {
+                continue
+            }
+            normalized.append(canonical)
+        }
+        return normalized
+    }
+
     private enum Key {
         static let updateInterval = "updateInterval"
         static let cpuEnabled = "module.cpu.enabled"
@@ -195,6 +213,8 @@ final class Settings: ObservableObject {
         static let gpuBackgroundRefreshInterval = "gpu.backgroundRefreshInterval"
         static let cpuAttributionInterval = "process.cpuAttribution.interval"
         static let diskActivityBackgroundInterval = "disk.activity.backgroundRefreshInterval"
+        static let diskCleanupWhitelistPaths = "disk.cleanup.whitelistPaths"
+        static let diskCleanupWorkspaceRoots = "disk.cleanup.workspaceRoots"
     }
 
     private enum AIUsageSyncTarget: Equatable {
@@ -380,6 +400,12 @@ final class Settings: ObservableObject {
     /// Lightweight background IOKit sampling cadence for physical disk activity history (`.oneMinute` by default; excludes process attribution).
     @NormalizedPublished var diskActivityBackgroundInterval: ScheduledRefreshInterval
 
+    /// User-configured permanent whitelist paths skipped by Disk Cleanup scans (`Clean` and `Purge`).
+    @NormalizedPublished var diskCleanupWhitelistPaths: [String]
+
+    /// User-authorized developer workspace root folders scanned by Disk Cleanup `Purge` mode.
+    @NormalizedPublished var diskCleanupWorkspaceRoots: [String]
+
     /// 允许测试使用隔离的 UserDefaults suite；XCTest 宿主默认隔离，生产单例使用 standard。
     init(defaults: UserDefaults = Settings.makeDefaultStore()) {
         self.defaults = defaults
@@ -523,6 +549,18 @@ final class Settings: ObservableObject {
                 fallback: ScheduledRefreshModule.diskActivity.defaultInterval
             )
         }
+        let initialCleanupWhitelist = Self.normalizedCleanupPaths(
+            defaults.stringArray(forKey: Key.diskCleanupWhitelistPaths)
+        )
+        self._diskCleanupWhitelistPaths = NormalizedPublished(wrappedValue: initialCleanupWhitelist) {
+            Self.normalizedCleanupPaths($0)
+        }
+        let initialCleanupWorkspaces = Self.normalizedCleanupPaths(
+            defaults.stringArray(forKey: Key.diskCleanupWorkspaceRoots)
+        )
+        self._diskCleanupWorkspaceRoots = NormalizedPublished(wrappedValue: initialCleanupWorkspaces) {
+            Self.normalizedCleanupPaths($0)
+        }
 
         self._updateInterval.onCommit = { defaults.set($0, forKey: Key.updateInterval) }
         self._processTopN.onCommit = { defaults.set($0, forKey: Key.processTopN) }
@@ -533,6 +571,20 @@ final class Settings: ObservableObject {
         self._gpuBackgroundRefreshInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.gpuBackgroundRefreshInterval) }
         self._cpuAttributionInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.cpuAttributionInterval) }
         self._diskActivityBackgroundInterval.onCommit = { defaults.set($0.rawValue, forKey: Key.diskActivityBackgroundInterval) }
+        self._diskCleanupWhitelistPaths.onCommit = { values in
+            if values.isEmpty {
+                defaults.removeObject(forKey: Key.diskCleanupWhitelistPaths)
+            } else {
+                defaults.set(values, forKey: Key.diskCleanupWhitelistPaths)
+            }
+        }
+        self._diskCleanupWorkspaceRoots.onCommit = { values in
+            if values.isEmpty {
+                defaults.removeObject(forKey: Key.diskCleanupWorkspaceRoots)
+            } else {
+                defaults.set(values, forKey: Key.diskCleanupWorkspaceRoots)
+            }
+        }
     }
 
     /// 修改一个槽时交换重复项，保持用户选择的有序三槽，而不是静默丢弃另一槽。
@@ -650,6 +702,8 @@ final class Settings: ObservableObject {
         if diskActivityBackgroundInterval != ScheduledRefreshModule.diskActivity.defaultInterval {
             diskActivityBackgroundInterval = ScheduledRefreshModule.diskActivity.defaultInterval
         }
+        if !diskCleanupWhitelistPaths.isEmpty { diskCleanupWhitelistPaths = [] }
+        if !diskCleanupWorkspaceRoots.isEmpty { diskCleanupWorkspaceRoots = [] }
         if processTopN != 10 { processTopN = 10 }
         if appearanceMode != .system { appearanceMode = .system }
         if launchAtLogin { launchAtLogin = false }

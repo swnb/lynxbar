@@ -1,6 +1,6 @@
 # LynxBar 磁盘面板演进与 Mole 风格磁盘清理架构方案
 
-> **状态**：Phase 1 已获批实施（分支 `feat/disk-panel-isolation-and-stats`）；Phase 2 已定型为 Mole 风格四模式极简方案（后续分支 `feat/disk-cleanup-mole-design`）  
+> **状态**：Phase 1（`feat/disk-panel-isolation-and-stats`）与 Phase 2（`feat/disk-cleanup-mole-design`，Mole 风格四模式极简清理）均已完成实现与测试验证  
 > **适用基线**：macOS 14.0+ · Swift 6（`SWIFT_STRICT_CONCURRENCY: complete`）· `com.swnb.LynxBar` · MIT 协议  
 > **关联文档**：[核心架构与设计规范](./v2-architecture-design.md) · [统一后台定时更新方案](./background-scheduled-refresh-plan.md) · [用户使用指南](../guides/user-guide.md)
 

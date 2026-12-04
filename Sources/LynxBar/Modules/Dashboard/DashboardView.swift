@@ -71,7 +71,7 @@ struct DashboardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var sessionState: DashboardSessionState
     private let onContextChange: (PanelDemandContext) -> Void
-    private let openDiskCleanup: () -> Void
+    private let openDiskCleanup: (DiskCleanupMode) -> Void
     private let openAbout: () -> Void
     private let openReportIssue: () -> Void
     private let quitApp: () -> Void
@@ -91,7 +91,7 @@ struct DashboardView: View {
         sessionState: DashboardSessionState? = nil,
         initialSelection: DashboardSection = .overview,
         onContextChange: @escaping (PanelDemandContext) -> Void = { _ in },
-        openDiskCleanup: @escaping () -> Void = {},
+        openDiskCleanup: @escaping (DiskCleanupMode) -> Void = { _ in },
         openAbout: @escaping () -> Void = {},
         openReportIssue: @escaping () -> Void = {},
         quitApp: @escaping () -> Void = {}

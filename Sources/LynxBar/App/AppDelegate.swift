@@ -106,7 +106,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             demandCoordinator: demandCoordinator,
             wakeRefreshables: [aiUsage, network, disk, battery, gpu, process]
         )
-        self.diskCleanup = DiskCleanupFeature(demandCoordinator: demandCoordinator)
+        self.diskCleanup = DiskCleanupFeature(
+            demandCoordinator: demandCoordinator,
+            onCapacityChanged: { [weak disk] in
+                disk?.requestRefreshAfterVolumeChange()
+            }
+        )
         let processBridge = RemediationDemandBridge(demandCoordinator: demandCoordinator)
         self.processRemediationDemandBridge = processBridge
         self.processRemediationCoordinator = RemediationCoordinator(
@@ -220,26 +225,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                     // 仅验收参数下临时成为普通前台 App，让 app-scoped 自动化能够读取
                     // 这个窗口；正式菜单栏运行和 Release 仍保持 LSUIElement / accessory。
                     NSApp.setActivationPolicy(.regular)
-                    diskCleanup.showWindow()
-                    if let root = visualQACleanupRoot() {
-                        // 可选 root 仅用于 disposable fixture 的 review-state 截图；
-                        // 仍走正式 root policy 与 scanner，不绕过任何安全检查。
-                        diskCleanup.viewModel.startScan(at: root)
+                    let qaMode = visualQACleanupMode()
+                    diskCleanup.showWindow(mode: qaMode)
+                    if let root = visualQACleanupRoot(), qaMode == .analyze {
+                        diskCleanup.viewModel.scanAnalyze(at: root)
+                    } else if let root = visualQACleanupRoot(), qaMode == .purge {
+                        diskCleanup.viewModel.scanPurgeEphemeral(roots: [root])
                     }
-                    // Task E.2：DiskCleanup 用的是独立 NSWindowController，没有像
-                    // showVisualQAWindow 那样把 NSWindow 暴露出来；不为此改
-                    // DiskCleanupWindowController 的公开面，改用标题匹配从
-                    // NSApp.windows 里找回来——只用于本次性验收，不是产品逻辑。
-                    if let capturePath = visualQACapturePath() {
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(600))
-                            guard let window = NSApp.windows.first(where: {
-                                $0.title == NSLocalizedString(
-                                    "LynxBar — Free Up Space Safely",
-                                    comment: ""
-                                )
-                            }) else { return }
-                            Self.captureVisualQASnapshot(window: window, to: capturePath)
+                    if let window = NSApp.windows.first(where: {
+                        $0.title == NSLocalizedString(
+                            "LynxBar — Free Up Space Safely",
+                            comment: ""
+                        )
+                    }) {
+                        applyVisualQAAppearance(to: window)
+                        if let capturePath = visualQACapturePath() {
+                            Task { @MainActor in
+                                for _ in 0..<80 {
+                                    try? await Task.sleep(for: .milliseconds(100))
+                                    if !self.diskCleanup.viewModel.isCurrentModeScanning {
+                                        break
+                                    }
+                                }
+                                try? await Task.sleep(for: .milliseconds(150))
+                                Self.captureVisualQASnapshot(window: window, to: capturePath)
+                            }
                         }
                     }
                 } else if ProcessInfo.processInfo.arguments.contains("--visual-qa-report-issue") {
@@ -413,8 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 thermal,
                 accessoryPower,
                 aiUsage,
-                processRemediationCoordinator,
-                diskCleanup
+                processRemediationCoordinator
             ] onContextChange in
             NSHostingController(rootView: DashboardView(
                 cpu: cpu,
@@ -429,7 +438,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 aiUsage: aiUsage,
                 sessionState: self?.sessionState,
                 onContextChange: onContextChange,
-                openDiskCleanup: diskCleanup.showWindow,
+                openDiskCleanup: { [weak self] mode in
+                    self?.openDiskCleanup(mode: mode)
+                },
                 openAbout: { [weak self] in self?.openAbout() },
                 openReportIssue: { [weak self] in self?.openReportIssue() },
                 quitApp: { [weak self] in self?.quit() }
@@ -499,6 +510,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         guard isHistoryLoaded else { return }
         sessionState.select(.settings)
         panelHost?.open(to: .settings)
+    }
+
+    /// 打开独立的磁盘清理窗口，先收起状态栏弹出面板避免窗口层级遮挡。
+    private func openDiskCleanup(mode: DiskCleanupMode = .clean) {
+        panelHost?.close()
+        diskCleanup.showWindow(mode: mode)
     }
 
     /// 打开独立的「报告问题（GitHub Issue）」窗口，先收起状态栏弹出面板避免窗口层级遮挡。
@@ -697,7 +714,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                 aiUsage: aiUsage,
                 sessionState: qaSessionState,
                 initialSelection: selection,
-                openDiskCleanup: diskCleanup.showWindow,
+                openDiskCleanup: { [weak self] mode in
+                    self?.openDiskCleanup(mode: mode)
+                },
                 openAbout: { [weak self] in self?.openAbout() },
                 openReportIssue: { [weak self] in self?.openReportIssue() },
                 quitApp: { [weak self] in self?.quit() }
@@ -855,6 +874,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         let next = arguments.index(after: index)
         guard next < arguments.endIndex else { return nil }
         return Self.visualQATextSizesByName[arguments[next].lowercased()]
+    }
+
+    private func visualQACleanupMode() -> DiskCleanupMode {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "--visual-qa-cleanup-mode") else {
+            return .clean
+        }
+        let next = arguments.index(after: index)
+        guard next < arguments.endIndex else { return .clean }
+        return DiskCleanupMode.allCases.first {
+            $0.rawValue.caseInsensitiveCompare(arguments[next]) == .orderedSame
+        } ?? .clean
     }
 
     private func visualQACleanupRoot() -> URL? {
