@@ -14,7 +14,7 @@ cd "$REPO_ROOT"
 
 APP_NAME="LynxBar"
 BUNDLE_ID="com.swnb.LynxBar"
-DERIVED_DATA="${REPO_ROOT}/build/local-release-dd.noindex"
+DERIVED_DATA="${REPO_ROOT}/build/DerivedData.noindex"
 BUILD_LOG="${REPO_ROOT}/build/local-release-build.log"
 BUILT_APP="${DERIVED_DATA}/Build/Products/Release/${APP_NAME}.app"
 TARGET_APP="/Applications/${APP_NAME}.app"
@@ -129,11 +129,17 @@ done
   exit 1
 }
 
-# Wait briefly for initial UI/menu bar startup before checking resident memory.
-sleep 1.5
+# Wait briefly for initial UI/menu bar startup and non-zero RSS reading.
+RSS_KB="0"
+for _ in 1 2 3 4 5 6; do
+  sleep 0.5
+  RSS_KB="$(ps -o rss= -p "$LIVE_PID" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -n "$RSS_KB" && "$RSS_KB" -gt 0 ]]; then
+    break
+  fi
+done
 INSTALLED_SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${TARGET_APP}/Contents/Info.plist")"
 INSTALLED_BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${TARGET_APP}/Contents/Info.plist")"
-RSS_KB="$(ps -o rss= -p "$LIVE_PID" | tr -d '[:space:]')"
 RSS_MB="$(awk -v kb="${RSS_KB:-0}" 'BEGIN { printf "%.1f", kb / 1024.0 }')"
 
 echo "==> Deploy SUCCEEDED"
