@@ -1237,3 +1237,9 @@
 "metricHelp.aiQuotaPace.title" = "Quota burn-rate pace";
 "metricHelp.aiQuotaPace.what" = "In-memory estimate of your hourly quota consumption rate and projected depletion time once at least 2 minutes and 1% change are observed.";
 "metricHelp.aiQuotaPace.why" = "Warns early if your current pace will exhaust the window before reset; resets automatically when a new cycle starts.";
+
+"Physical disk I/O totals while closed" = "Physical disk I/O totals while closed";
+"Disk activity history interval" = "Disk activity history interval";
+"Background disk history is off" = "Background disk history is off";
+"Net used-space change over %@" = "Net used-space change over %@";
+"Capacity change in %@: %@" = "Capacity change in %@: %@";

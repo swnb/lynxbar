@@ -2,7 +2,7 @@
 
 > **状态**：已确认并实施  
 > **适用基线**：macOS 14.0+ · Swift 6（`SWIFT_STRICT_CONCURRENCY: complete`）· `com.swnb.LynxBar`  
-> **关联文档**：[核心架构与设计规范](./v2-architecture-design.md) · [AI 配额与开源方案](./lynxbar-ai-quota-and-opensource-plan.md) · [CPU 排行与持久化方案](./cpu-ranking-and-persistence-plan.md)
+> **关联文档**：[核心架构与设计规范](./v2-architecture-design.md) · [磁盘面板演进与 Mole 风格磁盘清理方案](./disk-panel-and-cleanup-plan.md) · [AI 配额与开源方案](./lynxbar-ai-quota-and-opensource-plan.md) · [CPU 排行与持久化方案](./cpu-ranking-and-persistence-plan.md)
 
 ---
 
@@ -26,7 +26,7 @@
 本方案引入一套**通用的后台定时更新框架**，核心目标：
 1. **后台持续更新**：开启定时更新的模块在隐藏弹窗、切换 Tab 后继续按设定周期在后台更新，不取消在途请求。
 2. **明确 `Off` 语义**：当某模块关闭后台定时更新（`.off`）时，仅在面板打开/可见时刷新一次（配节流冷却保护）以提供最新数据，不在后台持续轮询。
-3. **双速采样降功耗**：对原本高频秒级采样的模块（`Battery` / `GPU` / `Process` 后台 CPU 归因），后台仅持有 `.scheduledRefresh` 时自动降档为低频采样（且 `Process` 后台仅走轻量无特权 `libproc`），面板打开或菜单栏展示时自动切回实时 `liveInterval`。
+3. **双速采样降功耗**：对原本高频秒级采样的模块（`Battery` / `GPU` / `Process` 后台 CPU 归因 / `DiskActivity` 物理盘 IOKit 读写统计），后台仅持有 `.scheduledRefresh` 时自动降档为低频采样（且 `Process` 后台仅走轻量无特权 `libproc`，`DiskActivity` 后台仅读取物理盘 IOKit 计数器而不触发 `libproc` 进程归因），面板打开或菜单栏展示时自动切回实时 `liveInterval`。
 4. **可扩展统一注册表**：新模块只需在 `ScheduledRefreshModule` 注册周期选项、默认值与前置门控，即可无缝接入后台定时更新与系统唤醒补采。
 
 ---
@@ -59,7 +59,7 @@ flowchart TD
 ### 2.2 统一调度模型：`ScheduledRefreshInterval` 与 `ScheduledRefreshCoordinator`
 
 新增 `Sources/LynxBar/Kit/ScheduledRefresh.swift`：
-- `ScheduledRefreshInterval: TimeInterval`（秒/分钟/小时档位，其中 `.thirtySeconds` 仅开放给本地无网络开销的 `cpuAttribution`）：
+- `ScheduledRefreshInterval: TimeInterval`（秒/分钟/小时档位，其中 `.thirtySeconds` 仅开放给本地无网络开销的 `cpuAttribution` 与 `diskActivity`）：
   - `.off` (`0`)
   - `.thirtySeconds` (`30`)
   - `.oneMinute` (`60`)
@@ -97,6 +97,7 @@ flowchart TD
 | **Battery (`battery`)** | `Off / 1m / 5m / 15m / 30m` | `Off` | `interval != .off` | 仅打开面板或菜单栏槽位可见时按 `liveInterval` 采样（充电图标仍由零轮询 `IOPSNotification` 实时驱动） | 双速：后台低频、前台实时 |
 | **GPU (`gpu`)** | `Off / 1m / 5m / 15m / 30m` | `Off` | `interval != .off` | 仅打开面板或菜单栏槽位可见时按 `liveInterval` 采样 | 双速：后台低频、前台实时 |
 | **CPU Attribution (`cpuAttribution`)** | `Off / 30s / 1m / 5m` | `30s` | `interval != .off` | 仅面板打开时在内存中累积；关闭后保留已有有界桶并在 `Recent` 空态提示去设置开启 | 双速：后台默认纯 `libproc`（整机 CPU ≥ 35% 时按同周期补充 `/bin/ps` 覆盖系统进程）、前台混合实时；按时间交集分摊写入 `history-v3.plist` 1m/5m 归因桶 |
+| **Disk Activity (`diskActivity`)** | `Off / 30s / 1m / 5m` | `1m` | `interval != .off` | 仅切入 Disk `Activity` 子视角时实时采样；关闭后在 `1h / 5h / 1d` 覆盖未满时提示前往设置开启 | 双速：后台纯 IOKit `IOBlockStorageDriver`（不含 `libproc` 进程归因）、前台 `Activity` 子视角实时；`.scheduled <-> .live` 保留连续基线，休眠断档自动重建，跨 15 秒桶字节守恒分摊 |
 
 ---
 
@@ -108,7 +109,7 @@ flowchart TD
 2. **Network 页面（`NetworkPanelView`）**：
    - 当 `showPublicIP == true` 时支持手动触发公网 IP 刷新，且打开 Network 页面时若 Public IP 设为 `Off`（仅打开时更新）会自动检查并按冷却刷新一次。
 3. **Settings 页面（`SettingsView`）**：
-   - 在 `Monitoring` 分组下集中管理：实时刷新频率、`CPU top apps history` 后台归因（默认 30 秒，纯本地有界聚合）、AI 额度后台定时更新、磁盘容量慢频率采样、公网 IP 定时更新（当 `Privacy` 中 `Show public IP` 关闭时自动禁用并提示）、电池后台定时更新、GPU 后台定时更新。
+   - 在 `Monitoring` 分组下集中管理：实时刷新频率、`CPU top apps history` 后台归因（默认 30 秒，纯本地有界聚合）、AI 额度后台定时更新、磁盘容量慢频率采样、`Disk activity history` 物理盘后台读写历史（默认 1 分钟，仅 IOKit 计数器，不含进程归因）、公网 IP 定时更新（当 `Privacy` 中 `Show public IP` 关闭时自动禁用并提示）、电池后台定时更新、GPU 后台定时更新。
    - 底部新增 `Application` 操作卡，展示版本号并提供 `About LynxBar` 与 `Quit LynxBar` 按钮；同步保持中英文 `Localizable.strings` 100% 键对齐。
 
 ---

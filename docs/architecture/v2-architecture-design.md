@@ -3,7 +3,7 @@
 > **状态**：V2 核心架构、`LynxBar` 品牌重命名（M2）、Change F 技术债收尾（M3）及 Opt-in AI 订阅配额模块（M4）均已实施；当前架构基线与实现规格对齐 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)  
 > **实施边界说明**：按需采样、双外观语义 `Theme`、GPU / 电池 / 热状态、`AccessoryPower`、Trash-safe `DiskCleanup`、`history-v3.plist` 有界历史、`LynxBar` 全局品牌与图标脚手架（`com.swnb.LynxBar`）、`os.Logger` 结构化诊断、`Public IP` 默认关闭、`LynxBar.entitlements`、外观偏好（`System / Dark / Light`）及 AI 订阅配额模块（`AIUsage`）均已在当前代码基线落地。  
 > **适用范围**：LynxBar macOS 菜单栏系统监控面板（`App/`、`Kit/`、`Providers/`、`Modules/`）  
-> **关联规划**：统一后台定时更新方案见 [`background-scheduled-refresh-plan.md`](./background-scheduled-refresh-plan.md)；AI 订阅配额监控、Change F 收尾与开源标准化方案见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)；CPU 进程排行与本地持久化加固方案见 [`cpu-ranking-and-persistence-plan.md`](./cpu-ranking-and-persistence-plan.md)
+> **关联规划**：统一后台定时更新方案见 [`background-scheduled-refresh-plan.md`](./background-scheduled-refresh-plan.md)；磁盘面板演进与 Mole 风格磁盘清理方案见 [`disk-panel-and-cleanup-plan.md`](./disk-panel-and-cleanup-plan.md)；AI 订阅配额监控、Change F 收尾与开源标准化方案见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)；CPU 进程排行与本地持久化加固方案见 [`cpu-ranking-and-persistence-plan.md`](./cpu-ranking-and-persistence-plan.md)
 
 ---
 
@@ -63,13 +63,13 @@
 
 - **CPU**：顶部 `RangePicker(1m / 1h / 5h / 1d)` 同时联动总负载趋势图与「近期大头应用」归因榜；Hero 区合并展示瞬时总 `%CPU`、异构核心拓扑摘要（如 `12 cores · 6P + 6E`）、紧凑 `Load 1m / Uptime` 与异常热状态醒目胶囊；下半区以 `LynxSegmentedPill` 清晰切换 **分布 B（`Recent` 近期大头应用：窗口平均占比、累计 CPU 时间、诚实观测覆盖度、点击打开 `CPUAppAttributionSheet`）** 与 **分布 A（`Live` 此刻瞬时：支持 `Apps / PIDs` 切换并衔接 `ProcessRemediationSheet`）**；底部「核心负载」（`Cores`）卡在 `IODeviceTree:/cpus` 与 `sysctl hw.perflevel*` 交叉验证通过时按 `P-Cores / E-Cores` 分组展示并标注 `P1–Pn / E1–En`（总核数 `≤ 12` 且满足最小头宽时采用单行并排 Plan A 布局压缩高度、消除右侧留白，超过 12 核或拓扑验证失败时自动切为每行最多 12 列的多行折行网格，悬停与 VoiceOver 保留真实系统逻辑核心号）。
 - **Memory**：以 macOS 事件驱动的 memory pressure 作为首要状态，默认选中 `1h` 观察窗；首屏显式呈现 5 段内存构成条（`App / Wired / Compressed / Cached / Free`，直观反映可回收缓存与可用余量）；趋势卡支持 `Usage / Swap` 双视角切换（复用常驻采样的 `.memorySwapUsed` 序列与 `BytesHistoryChart`），下方展示 `Swap used / swapTotal` 与 `Compressed (% of RAM)`；内存大头榜彻底移除越界的 CPU 排序切换，改为纯内存维度的 `Apps / PIDs` 切换（默认按应用聚合合并多进程 Helper，点击应用行打开 `MemoryAppDetailSheet` 展示内存占比、活跃子进程并衔接安全退出）。
-- **Disk**：顶部通过 `LynxSegmentedPill` 拆分为 **Storage（空间与卷）** 与 **Activity（实时读写活动）** 双子视角，避免双时间轴同屏打架——`Storage` 聚焦根挂载点 `/` 的 `used / free / total`、APFS 可清除空间（`volumeAvailableCapacityForImportantUsageKey`，差值 ≥ 1 GiB 时透明提示与 Finder 可用空间差异）、Trash-safe `DiskCleanup`（`Review Files…` + 零 TCC 遍历的 `Open Trash`）、低频容量趋势（`1h / 1d / 1w`，保留 `Sampling schedule`）及全卷列表（支持 `Reveal in Finder` 与外接可弹出非根卷异步 `Eject`）；`Activity` 聚焦物理磁盘读写速率与 IOPS、趋势图 + 区间峰值（`Peak R … · W …`）与累计读/写总量、全量 `All / Read / Write` 可排序进程磁盘 I/O 榜（按 `ProcessIdentity` 维护单调会话累计字节数，点击打开 `DiskProcessWriteTargetsSheet` 展示实时速率、会话累计 I/O、工作目录与可写常规文件句柄）以及物理磁盘明细。
+- **Disk**：顶部通过 `LynxSegmentedPill` 拆分为 **Storage（空间与卷）** 与 **Activity（实时读写活动）** 双子视角，并在 `MonitoringDemandBinding`（`PanelDemandContext`）层实现严格的 Tab 级采样隔离——停留在 `Storage` 时仅保留低频 `.disk` 容量采样，不触发实时 `.diskActivity` 或 `libproc` 进程磁盘归因。`Storage` 聚焦根挂载点 `/` 的 `used / free / total`、APFS 可清除空间提示、Trash-safe `DiskCleanup`（`Review Files…` + 零 TCC 遍历的 `Open Trash`）、低频容量趋势（`1h / 1d / 1w`，结合 `.diskCapacityUsedBytes` 序列展示带符号区间已用空间净变化徽标如 `+2.4 GB` / `−1.8 GB` / `0 B`）以及单卷去重布局（仅单个内置主卷时自动隐藏底部重复的「已挂载卷」卡片，并将「在访达中显示」快捷按钮整合进主卷卡标题行；挂载多卷或外接可弹出卷时自动呈现完整卷列表与安全异步 `Eject`）。`Activity` 聚焦物理磁盘读写速率与 IOPS、由默认 1 分钟后台 IOKit 采样与前台实时共同支撑的趋势图、区间峰值（`Peak R … · W …`）与跨 15 秒桶守恒分摊的累计读/写总量（若用户在设置中关闭后台统计则在长窗口覆盖不足时展示直达设置提示）、全量 `All / Read / Write` 可排序进程磁盘 I/O 榜（点击打开 `DiskProcessWriteTargetsSheet`）以及物理磁盘明细。
 - **Network**：聚焦系统默认路由所对应的主物理接口，经 `SCNetworkInterfaceCopyAll()` 准确区分介质类型与图标（`Wi-Fi` / `Ethernet` / `USB` / `Bridge` / `VPN` / `Interface`），展示下载 / 上传速率、双方向趋势与区间峰值条（`Peak ↓ … · ↑ …`，下载固定青色实线配柔和面积填充 `areaOpacity: 0.15`、上传固定琥珀/黄色实线 `areaOpacity: 0`）、`1m / 1h / 5h / 1d` 范围、区间累计流量卡（绑定真实主接口图标）；进程流量榜支持 `All / Down / Up` 排序并累积本次会话每 PID 字节数（PID 复用自动清零），点击进程行打开应用内 `NetworkProcessDetailSheet`（展示实时速率、会话累计、按需单次读取的可执行路径并衔接 `ProcessRemediationSheet`）；主接口卡在检测到活跃 VPN 隧道时展示 `VPN` 徽章与口径提示，并在主接口存在 IPv6 地址时提供可一键复制的 `IPv6` 行，连同 `Public IP`（默认关闭的 opt-in 查询）、`Private IP`、`MAC` 与折叠 `Interfaces`。
 - **GPU / Battery / Thermal / AccessoryPower（V2 后扩展）**：
   - `GPU`：接入 `.gpuUsage` 有界持久化历史与 `RangePicker(1m / 1h / 5h / 1d)` + 区间峰值标签；优先解析 Apple Silicon `IOAccelerator` 的 `"In use system memory"`、`"Alloc system memory"` 与 `"gpu-core-count"`（保留 `"In use system memory (driver)"` 兼容回退），首屏可视化 GPU 内存进度条与全部检测到的 Metal 设备明细，配合热状态上下文。
   - `Battery`：以公开 `IOPSCopyPowerSourcesInfo` 为权威主链路，附加只读可降级 `AppleSmartBattery` 硬件诊断层（有符号 64 位补码电流计算的实时充放电功率、Apple Silicon 整机功耗、适配器额定瓦数、循环次数、最大容量百分比与可选电池温度）；接入 `.batteryLevel` 有界持久化历史与 `RangePicker(1h / 5h / 1d)` + 窗口净电量变化角标，复用 P0 零轮询 `PowerSourceNotificationMonitor`（`IOPSNotificationCreateRunLoopSource`）在电源状态变更时顺手记录样本而不增加轮询功耗；内置 `LynxProgressBar`、macOS 系统电池设置快捷入口、复用 P0 近期 CPU 归因的 `Top energy consumers` 摘要与一键跳转 CPU，并集成带设置引导的 `AccessoryPower`（macOS 蓝牙/AirPods/HID/手柄及 opt-in BLE 与 iPhone/iPad 电量）。
   - `Thermal`：基于系统公开热状态通知（`ProcessInfo.thermalState`）的订阅驱动状态，纳入 `SystemHealthEvaluator` 评估，不构造虚假数值轮询。
-- **Settings**：集中管理菜单栏模式（内置复用 `MenuBarStatusFormatter` 的实时预览条 `SettingsMenuBarPreview`）、监控周期（实时刷新 `1 / 2 / 5 / 10` 秒、`CPU top apps history` 后台归因 `Off / 30s / 1m / 5m`、AI 额度、磁盘容量、`Public IP refresh`（在关闭 `Show public IP` 时联动禁用并提示）、Battery/GPU 后台更新）、模块开关、本地 `History` 存储治理（展示 `history-v3.plist` 实测体积与有界桶总数、访达定位、脱敏纯净 JSON 导出、带确认弹窗的清空历史并同步刷新各模块曲线状态）、隐私、进程采集行数（`5–20` 步长 `5` Stepper）、外观偏好（`System / Dark / Light`）、登录启动、带确认弹窗的 `Reset Defaults…`（恢复默认偏好而不误删本地历史）以及底部 `Application` 操作卡（版本号、`About LynxBar`、`Quit LynxBar`）。
+- **Settings**：集中管理菜单栏模式（内置复用 `MenuBarStatusFormatter` 的实时预览条 `SettingsMenuBarPreview`）、监控周期（实时刷新 `1 / 2 / 5 / 10` 秒、`CPU top apps history` 后台归因 `Off / 30s / 1m / 5m`、AI 额度、磁盘容量、`Disk activity history` 轻量后台物理盘 IOKit 采样 `Off / 30s / 1m / 5m`（默认 `1m`，不含进程归因）、`Public IP refresh`（在关闭 `Show public IP` 时联动禁用并提示）、Battery/GPU 后台更新）、模块开关、本地 `History` 存储治理（展示 `history-v3.plist` 实测体积与有界桶总数、访达定位、脱敏纯净 JSON 导出、带确认弹窗的清空历史并同步刷新各模块曲线状态）、隐私、进程采集行数（`5–20` 步长 `5` Stepper）、外观偏好（`System / Dark / Light`）、登录启动、带确认弹窗的 `Reset Defaults…`（恢复默认偏好而不误删本地历史）以及底部 `Application` 操作卡（版本号、`About LynxBar`、`Quit LynxBar`）。
 - **AI Quota（Opt-in）**：面向 Claude、OpenAI Codex 与 Antigravity 的多服务商订阅配额监控能力（`AIUsageProvider` / `CodexBarUsageProvider` 适配 [`CodexBarCore`](https://github.com/steipete/CodexBar) MIT，显式关闭浏览器 Cookie 抓取）已落地，支持独立按服务商开关、多卡片同屏展示、纯内存消耗速率与预计耗尽估算（`AIQuotaBurnRate`，仅当真实观测跨度 `≥ 120s` 且增量 `≥ 1%` 时展示，跨重置周期自动重建基线）以及按服务商固定任意多窗口作为 `Overview` 与菜单栏代表窗口，设计参见 [`lynxbar-ai-quota-and-opensource-plan.md`](./lynxbar-ai-quota-and-opensource-plan.md)。
 
 ---
@@ -78,13 +78,13 @@
 
 LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 UI 可见性、菜单栏状态槽、常驻健康评估和临时修复预览解耦为引用计数式的按需采样驱动：
 
-- **模块与页面分离**：`MonitoringModule`（采样单元，如 `.cpu`、`.memory`、`.disk`、`.diskActivity`、`.diskProcessAttribution`、`.network`、`.gpu`、`.battery`、`.process`、`.networkProcessAttribution`、`.thermal`、`.numericTemperature`、`.accessoryPower`、`.aiUsage`）与 `DashboardSection`（导航目的地）独立建模，避免单页切换触发无关的昂贵采样（例如仅在 `.disk` 面板打开时才按需启用 `.diskActivity` / `.diskProcessAttribution`，仅在 `.network` 面板打开时才按需启用 `networkProcessAttribution`，`.aiUsage` 不在 `overviewHealthModules` 中且受 `aiUsageEnabled` 默认关闭门控）。
+- **模块与页面上下文分离**：`MonitoringModule`（采样单元，如 `.cpu`、`.memory`、`.disk`、`.diskActivity`、`.diskProcessAttribution`、`.network`、`.gpu`、`.battery`、`.process`、`.networkProcessAttribution`、`.thermal`、`.numericTemperature`、`.accessoryPower`、`.aiUsage`）与 `PanelDemandContext`（顶层 `DashboardSection` + 磁盘子视角 `DiskPanelMode`）独立建模，`PanelHost` 通过按模块集合的差量 token 对账（先申请新增模块、再释放退出模块）消除共享模块切换时的 `1 → 0 → 1` 假重启，确保停留在 `.disk` 的 `Storage` 子视角时不触发 `.diskActivity` 前台实时或 `.diskProcessAttribution`（`libproc`），仅在 `.disk` + `Activity` 时按需拉起；仅在 `.network` 面板打开时才按需启用 `networkProcessAttribution`；`.aiUsage` 不在 `overviewHealthModules` 中且受 `aiUsageEnabled` 默认关闭门控。
 - **五类需求来源（`DemandReason`）与双速采样档位（`SamplingMode`）**：
   - `.panel(DashboardSection)`：当前面板打开且可见的详情页；面板关闭后自动释放对应 token。
   - `.overviewHealth`：`Overview` 健康评估所需的常驻低开销信号（`[.cpu, .memory, .disk, .network, .thermal]`，不包含 `process` 或其他高成本轮询模块）。
   - `.menuBar`：菜单栏已启用状态槽所持有的长生命周期 lease token。
   - `.remediation(HealthIssueKind)`：修复动作预览与复测期间的临时采样。
-  - `.scheduledRefresh`：由 `ScheduledRefreshCoordinator` 持有的后台定时更新租约；窗口隐藏或切换 Tab 时不中断在途请求与周期更新。当模块仅持有 `.scheduledRefresh` 而无前台/菜单栏需求时，双速模块（`Battery` / `GPU` / `Process` 后台 CPU 归因）自动降档为 `.scheduled` 低频采样，可见时再切回 `.live` 实时采样。
+  - `.scheduledRefresh`：由 `ScheduledRefreshCoordinator` 持有的后台定时更新租约；窗口隐藏或切换 Tab 时不中断在途请求与周期更新。当模块仅持有 `.scheduledRefresh` 而无前台/菜单栏需求时，双速模块（`Battery` / `GPU` / `Process` 后台 CPU 归因 / `DiskActivity` 物理盘 IOKit 统计）自动降档为 `.scheduled` 低频采样，可见时再切回 `.live` 实时采样且保留连续基线。
 - **生命周期约束**：
   - 仅由长生命周期宿主（如 `AppDelegate`、`PanelHost`、协调器对象）作为 `MonitoringDemandOwner` 持有 `DemandToken`，禁止短生命周期的 SwiftUI `View` 结构体直接持有或调用 `acquire`。
   - `startSampling()` 在需求 `0 → 1` 边沿触发并立即采集一次样本；`stopSampling()` 在 `1 → 0` 边沿触发，只停止新采样，不得清空已积累的有界历史或差值基线。
@@ -151,7 +151,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **Archive C** | 5 分钟平均桶 | 1 天 | `1d` |
 | **Archive D** | 30 分钟平均桶 | 1 周 | `1w` |
 
-每个持久化序列（CPU usage、Memory capacity used、Disk capacity used、Network download、Network upload 等）独立维护四层聚合与 retention 清理；秒级 live 样本不落盘，应用重启后 `1m` 视图从当前运行期重新 warm up。每个序列最多保留约 `1,164` 个持久桶，确保持久化文件体积长期有界。
+每个持久化序列（CPU usage、Memory capacity used、Disk capacity used / `.diskCapacityUsedBytes`、Disk read / write、Network download / upload、GPU usage、Battery level）独立维护四层聚合与 retention 清理；秒级 live 样本不落盘，应用重启后 `1m` 视图从当前运行期重新 warm up。每个序列最多保留约 `1,164` 个持久桶，物理磁盘读写传输增量通过跨 15 秒桶字节守恒分摊（24 小时有界，支持时钟回拨排序与对齐裁剪）落入 `diskTransferBuckets`，确保持久化文件体积长期有界。
 
 此外，`MetricHistoryStore` 在同一 `history-v3.plist`（向后兼容 `schemaVersion = 2` 可选字段）中维护两层**有界应用级 CPU 归因桶**，用于支撑 CPU 页 `Recent` 近期大头应用排行：
 - **内存实时缓冲**：保留最近 5 分钟增量样本（服务 `1m` 窗口，不落盘）。

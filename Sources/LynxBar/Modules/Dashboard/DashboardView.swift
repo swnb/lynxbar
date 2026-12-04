@@ -178,7 +178,8 @@ struct DashboardView: View {
                     DiskPanelView(
                         viewModel: disk,
                         openCleanup: openDiskCleanup,
-                        sessionState: sessionState
+                        sessionState: sessionState,
+                        onOpenSettings: { sessionState.select(.settings) }
                     )
                 case .network:
                     NetworkPanelView(

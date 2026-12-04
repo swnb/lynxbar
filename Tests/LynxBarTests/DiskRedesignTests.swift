@@ -362,21 +362,171 @@ final class DiskRedesignTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(peaks.write), 3_200, accuracy: 0.1)
     }
 
-    func testDiskPanelViewHostsCleanlyInBothStorageAndActivityModes() {
+    /// 验证单卷去重展示判定、有符号容量净变化格式化与后台关闭提示显隐规则。
+    func testDiskPanelPresentationSingleVolumeDedupCapacityDeltaAndBackgroundHint() throws {
+        let oneGiB: UInt64 = 1_073_741_824
+        let primaryRoot = DiskVolume(
+            device: "/dev/disk3s1s1",
+            name: "Macintosh HD",
+            mountPoint: "/",
+            fileSystem: "apfs",
+            totalBytes: 500 * oneGiB,
+            freeBytes: 120 * oneGiB,
+            isInternal: true,
+            isEjectable: false
+        )
+        let externalSSD = DiskVolume(
+            device: "/dev/disk4s1",
+            name: "Backup SSD",
+            mountPoint: "/Volumes/Backup SSD",
+            fileSystem: "apfs",
+            totalBytes: 1_000 * oneGiB,
+            freeBytes: 400 * oneGiB,
+            isInternal: false,
+            isEjectable: true
+        )
+
+        // 空列表不展示；单内置主卷隐藏重复的底部「已挂载卷」卡片。
+        XCTAssertFalse(
+            DiskPanelPresentation.shouldShowMountedVolumesCard(visibleVolumes: [], primary: primaryRoot)
+        )
+        XCTAssertFalse(
+            DiskPanelPresentation.shouldShowMountedVolumesCard(visibleVolumes: [primaryRoot], primary: primaryRoot)
+        )
+        // 多卷、唯一可见卷非主卷、或唯一卷为外接可弹出卷时必须展示「已挂载卷」卡片。
+        XCTAssertTrue(
+            DiskPanelPresentation.shouldShowMountedVolumesCard(
+                visibleVolumes: [primaryRoot, externalSSD],
+                primary: primaryRoot
+            )
+        )
+        XCTAssertTrue(
+            DiskPanelPresentation.shouldShowMountedVolumesCard(
+                visibleVolumes: [externalSSD],
+                primary: primaryRoot
+            )
+        )
+        XCTAssertTrue(
+            DiskPanelPresentation.shouldShowMountedVolumesCard(
+                visibleVolumes: [externalSSD],
+                primary: externalSSD
+            )
+        )
+        XCTAssertTrue(
+            DiskPanelPresentation.shouldShowMountedVolumesCard(
+                visibleVolumes: [primaryRoot],
+                primary: nil
+            )
+        )
+
+        // 有符号容量净变化格式化（< 1 MiB 视为 0 B，正数带 +，负数带 Unicode 减号 −，Int64.min 安全无溢出）。
+        XCTAssertNil(DiskPanelPresentation.formattedCapacityDelta(nil))
+        XCTAssertEqual(DiskPanelPresentation.formattedCapacityDelta(0), "0 B")
+        XCTAssertEqual(DiskPanelPresentation.formattedCapacityDelta(1_048_575), "0 B")
+        XCTAssertEqual(DiskPanelPresentation.formattedCapacityDelta(-1_048_575), "0 B")
+        XCTAssertEqual(DiskPanelPresentation.formattedCapacityDelta(2_576_980_378), "+2.4 GB")
+        XCTAssertEqual(DiskPanelPresentation.formattedCapacityDelta(-1_932_735_283), "−1.8 GB")
+        let minFormatted = try XCTUnwrap(DiskPanelPresentation.formattedCapacityDelta(Int64.min))
+        XCTAssertTrue(minFormatted.hasPrefix("−"))
+
+        // 后台读写历史关闭提示仅在 `.off` + 非 `1m` 窗口 + 覆盖未满时显示。
+        XCTAssertFalse(DiskPanelPresentation.shouldShowBackgroundActivityHint(
+            backgroundInterval: .oneMinute,
+            selectedRange: .hour,
+            totalsStatus: .partial
+        ))
+        XCTAssertFalse(DiskPanelPresentation.shouldShowBackgroundActivityHint(
+            backgroundInterval: .off,
+            selectedRange: .minute,
+            totalsStatus: .collecting
+        ))
+        XCTAssertFalse(DiskPanelPresentation.shouldShowBackgroundActivityHint(
+            backgroundInterval: .off,
+            selectedRange: .hour,
+            totalsStatus: .complete
+        ))
+        XCTAssertTrue(DiskPanelPresentation.shouldShowBackgroundActivityHint(
+            backgroundInterval: .off,
+            selectedRange: .hour,
+            totalsStatus: .partial
+        ))
+        XCTAssertTrue(DiskPanelPresentation.shouldShowBackgroundActivityHint(
+            backgroundInterval: .off,
+            selectedRange: .day,
+            totalsStatus: .collecting
+        ))
+    }
+
+    func testDiskPanelViewHostsCleanlyInSingleAndMultiVolumeStorageAndActivityModes() async {
         let suiteName = "LynxBarTests.DiskPanelHost.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let viewModel = DiskViewModel(settings: Settings(defaults: defaults))
-        for mode in DiskPanelMode.allCases {
-            let hosting = NSHostingView(
-                rootView: DiskPanelView(viewModel: viewModel, initialMode: mode)
-                    .frame(width: 420, height: 496)
+        let settings = Settings(defaults: defaults)
+        let oneGiB: UInt64 = 1_073_741_824
+        let primaryRoot = DiskVolume(
+            device: "/dev/disk3s1s1",
+            name: "Macintosh HD",
+            mountPoint: "/",
+            fileSystem: "apfs",
+            totalBytes: 500 * oneGiB,
+            freeBytes: 120 * oneGiB,
+            isInternal: true,
+            isEjectable: false
+        )
+        let externalSSD = DiskVolume(
+            device: "/dev/disk4s1",
+            name: "Backup SSD",
+            mountPoint: "/Volumes/Backup SSD",
+            fileSystem: "apfs",
+            totalBytes: 1_000 * oneGiB,
+            freeBytes: 400 * oneGiB,
+            isInternal: false,
+            isEjectable: true
+        )
+
+        let snapshots = [
+            DiskSnapshot(
+                volumes: [primaryRoot],
+                primaryVolume: primaryRoot,
+                totalUsed: primaryRoot.usedBytes,
+                totalCapacity: primaryRoot.totalBytes
+            ),
+            DiskSnapshot(
+                volumes: [primaryRoot, externalSSD],
+                primaryVolume: primaryRoot,
+                totalUsed: primaryRoot.usedBytes,
+                totalCapacity: primaryRoot.totalBytes
+            ),
+        ]
+
+        for snapshot in snapshots {
+            let viewModel = DiskViewModel(
+                settings: settings,
+                historyStore: MetricHistoryStore(fileURL: nil),
+                sampler: { snapshot },
+                sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
             )
-            hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 496)
-            hosting.layoutSubtreeIfNeeded()
-            XCTAssertEqual(hosting.frame.width, 420)
-            XCTAssertEqual(hosting.frame.height, 496)
+            viewModel.startSampling()
+            for _ in 0..<100 where viewModel.snapshot.primaryVolume == nil {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            viewModel.stopSampling()
+
+            for mode in DiskPanelMode.allCases {
+                let hosting = NSHostingView(
+                    rootView: DiskPanelView(
+                        viewModel: viewModel,
+                        initialMode: mode,
+                        onOpenSettings: {}
+                    )
+                    .frame(width: 420, height: 496)
+                )
+                hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 496)
+                hosting.layoutSubtreeIfNeeded()
+                XCTAssertEqual(hosting.frame.width, 420)
+                XCTAssertEqual(hosting.frame.height, 496)
+            }
         }
     }
 }
