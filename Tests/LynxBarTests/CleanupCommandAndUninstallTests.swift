@@ -471,7 +471,16 @@ final class CleanupCommandAndUninstallTests: XCTestCase {
         XCTAssertTrue(preCancelledModels.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path))
 
-        // 2. Cancelling an in-flight read-only probe aborts promptly instead of waiting 4s timeout.
+        // 2. Cancelling an in-flight read-only probe with an explicit grandchild aborts promptly instead of waiting 10s.
+        _ = try writeExecutableScript(
+            in: binDir,
+            name: "docker",
+            body: """
+            sleep 10 &
+            CHILD_PID=$!
+            wait "$CHILD_PID"
+            """
+        )
         let startedAt = ProcessInfo.processInfo.systemUptime
         let probeTask = Task {
             await runner.probeOllamaModels()
@@ -482,6 +491,22 @@ final class CleanupCommandAndUninstallTests: XCTestCase {
         let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
         XCTAssertTrue(cancelledModels.isEmpty)
         XCTAssertLessThan(elapsed, 2.0, "Task cancellation must terminate read-only probe immediately")
+
+        let grandchildStart = ProcessInfo.processInfo.systemUptime
+        let grandchildProbeTask = Task {
+            await runner.probeDockerDiskUsage()
+        }
+        try? await Task.sleep(for: .milliseconds(150))
+        grandchildProbeTask.cancel()
+        let cancelledDocker = await grandchildProbeTask.value
+        let grandchildElapsed = ProcessInfo.processInfo.systemUptime - grandchildStart
+        XCTAssertEqual(cancelledDocker.builderBytes, 0)
+        XCTAssertEqual(cancelledDocker.imagesBytes, 0)
+        XCTAssertLessThan(
+            grandchildElapsed,
+            2.0,
+            "Task cancellation must terminate probe grandchildren holding stdout open"
+        )
 
         // 3. Repeated rapid pre-launch/mid-launch cancellation of run() never crashes on suspended timer.
         for _ in 0..<5 {
