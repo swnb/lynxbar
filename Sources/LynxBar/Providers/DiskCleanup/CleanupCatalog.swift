@@ -107,7 +107,7 @@ enum ManagedCleanupCommand: Hashable, Sendable {
         case .dockerDanglingImagesPrune:
             return ["image", "prune", "-f"]
         case .ollamaRemoveModel(let model):
-            return ["rm", model]
+            return ["rm", model.trimmingCharacters(in: .whitespacesAndNewlines)]
         }
     }
 
@@ -305,6 +305,25 @@ struct CleanupCatalog: Sendable {
         let relativePaths: [String]
         let risk: CleanupRiskLevel
         let notesKey: String?
+        let runningIdentifiers: Set<String>
+
+        init(
+            ruleID: String,
+            groupKey: CleanupGroupKey,
+            title: String,
+            relativePaths: [String],
+            risk: CleanupRiskLevel,
+            notesKey: String?,
+            runningIdentifiers: Set<String> = []
+        ) {
+            self.ruleID = ruleID
+            self.groupKey = groupKey
+            self.title = title
+            self.relativePaths = relativePaths
+            self.risk = risk
+            self.notesKey = notesKey
+            self.runningIdentifiers = runningIdentifiers
+        }
     }
 
     private static let developerDirectoryRules: [DirectoryRule] = [
@@ -405,7 +424,8 @@ struct CleanupCatalog: Sendable {
             title: "Google Chrome Cache",
             relativePaths: ["Library/Caches/Google/Chrome"],
             risk: .safeRebuildable,
-            notesKey: nil
+            notesKey: nil,
+            runningIdentifiers: ["com.google.chrome", "google chrome", "chrome"]
         ),
         DirectoryRule(
             ruleID: "arc-cache",
@@ -413,7 +433,8 @@ struct CleanupCatalog: Sendable {
             title: "Arc Browser Cache",
             relativePaths: ["Library/Caches/company.thebrowser.Browser"],
             risk: .safeRebuildable,
-            notesKey: nil
+            notesKey: nil,
+            runningIdentifiers: ["company.thebrowser.browser", "arc"]
         ),
         DirectoryRule(
             ruleID: "brave-cache",
@@ -421,7 +442,8 @@ struct CleanupCatalog: Sendable {
             title: "Brave Browser Cache",
             relativePaths: ["Library/Caches/BraveSoftware/Brave-Browser"],
             risk: .safeRebuildable,
-            notesKey: nil
+            notesKey: nil,
+            runningIdentifiers: ["com.brave.browser", "brave browser", "brave"]
         ),
         DirectoryRule(
             ruleID: "edge-cache",
@@ -429,7 +451,8 @@ struct CleanupCatalog: Sendable {
             title: "Microsoft Edge Cache",
             relativePaths: ["Library/Caches/Microsoft Edge"],
             risk: .safeRebuildable,
-            notesKey: nil
+            notesKey: nil,
+            runningIdentifiers: ["com.microsoft.edgemac", "microsoft edge"]
         ),
         DirectoryRule(
             ruleID: "firefox-cache",
@@ -437,7 +460,8 @@ struct CleanupCatalog: Sendable {
             title: "Firefox Cache",
             relativePaths: ["Library/Caches/Firefox/Profiles"],
             risk: .safeRebuildable,
-            notesKey: nil
+            notesKey: nil,
+            runningIdentifiers: ["org.mozilla.firefox", "firefox"]
         ),
         DirectoryRule(
             ruleID: "vscode-cache",
@@ -448,7 +472,8 @@ struct CleanupCatalog: Sendable {
                 "Library/Application Support/Code/Cache",
             ],
             risk: .safeRebuildable,
-            notesKey: nil
+            notesKey: nil,
+            runningIdentifiers: ["com.microsoft.vscode", "visual studio code", "code"]
         ),
         DirectoryRule(
             ruleID: "cursor-cache",
@@ -459,27 +484,29 @@ struct CleanupCatalog: Sendable {
                 "Library/Application Support/Cursor/Cache",
             ],
             risk: .safeRebuildable,
-            notesKey: nil
+            notesKey: nil,
+            runningIdentifiers: ["com.todesktop.230313mzl4w4u92", "cursor"]
         ),
     ]
 
-    /// Cache directory basenames under `~/Library/Caches` already covered by explicit rules or excluded from generic sweeps.
+    /// Lowercased cache directory basenames under `~/Library/Caches` already covered by explicit rules or excluded from generic sweeps.
     private static let excludedGenericCacheNames: Set<String> = [
         "org.swift.swiftpm",
-        "CocoaPods",
+        "cocoapods",
         "go-build",
         "pip",
         "uv",
-        "Google",
-        "company.thebrowser.Browser",
-        "BraveSoftware",
-        "Microsoft Edge",
-        "Firefox",
-        "Homebrew",
-        "CloudKit",
-        "FamilyCircle",
-        "GeoServices",
-        "PassKit",
+        "yarn",
+        "google",
+        "company.thebrowser.browser",
+        "bravesoftware",
+        "microsoft edge",
+        "firefox",
+        "homebrew",
+        "cloudkit",
+        "familycircle",
+        "geoservices",
+        "passkit",
     ]
 
     let homeURL: URL
@@ -503,15 +530,25 @@ struct CleanupCatalog: Sendable {
     func discoverCleanCandidates(
         whitelistPaths: [String] = [],
         runningBundleIDs: Set<String> = [],
+        runningAppNames: Set<String> = [],
         toolProbes: CleanToolProbeSnapshot = .empty
     ) async -> CleanDiscoveryResult {
         var items: [CleanupCandidateItem] = []
         var inaccessibleCount = 0
         var whitelistedSkipped = 0
+        let lowerRunningIdentifiers = Set(
+            runningBundleIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        ).union(
+            runningAppNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        ).filter { !$0.isEmpty }
 
         // 1. Developer + browser/editor directory rules.
         for rule in Self.developerDirectoryRules + Self.browserAndEditorDirectoryRules {
             if Task.isCancelled { break }
+            if !rule.runningIdentifiers.isEmpty,
+               !rule.runningIdentifiers.isDisjoint(with: lowerRunningIdentifiers) {
+                continue
+            }
             let eval = await evaluateDirectoryRule(rule, whitelistPaths: whitelistPaths)
             inaccessibleCount += eval.inaccessibleCount
             whitelistedSkipped += eval.whitelistedCount
@@ -537,7 +574,7 @@ struct CleanupCatalog: Sendable {
         // 4. Safe third-party ~/Library/Caches subentries (excluding Apple & running apps).
         let cachesEval = await evaluateGenericUserCaches(
             whitelistPaths: whitelistPaths,
-            runningBundleIDs: runningBundleIDs
+            lowerRunningIdentifiers: lowerRunningIdentifiers
         )
         inaccessibleCount += cachesEval.inaccessibleCount
         whitelistedSkipped += cachesEval.whitelistedCount
@@ -665,7 +702,7 @@ struct CleanupCatalog: Sendable {
                             let latestSourceMod = latestSourceModificationDate(
                                 in: dirURL,
                                 excluding: Self.allPrunedArtifactNames,
-                                maxDepth: 4
+                                maxDepth: 6
                             )
                             let isActive: Bool
                             if let latestSourceMod {
@@ -1000,7 +1037,7 @@ struct CleanupCatalog: Sendable {
 
     private func evaluateGenericUserCaches(
         whitelistPaths: [String],
-        runningBundleIDs: Set<String>
+        lowerRunningIdentifiers: Set<String>
     ) async -> (items: [CleanupCandidateItem], inaccessibleCount: Int, whitelistedCount: Int) {
         let cachesRoot = homeURL.appendingPathComponent("Library/Caches", isDirectory: true)
         guard isRealNonSymlinkDirectory(cachesRoot) else {
@@ -1017,17 +1054,19 @@ struct CleanupCatalog: Sendable {
         var discovered: [CleanupCandidateItem] = []
         var inaccessible = 0
         var whitelisted = 0
-        let lowerRunning = Set(runningBundleIDs.map { $0.lowercased() })
 
         for name in names {
             if Task.isCancelled { break }
             let lower = name.lowercased()
+            let shipItBase = lower.hasSuffix(".shipit") ? String(lower.dropLast(".shipit".count)) : nil
+            let matchesRunning = lowerRunningIdentifiers.contains(lower)
+                || (shipItBase != nil && lowerRunningIdentifiers.contains(shipItBase!))
             if name.hasPrefix(".")
                 || lower.hasPrefix("com.apple.")
                 || lower.hasPrefix("apple")
                 || lower == "com.swnb.lynxbar"
-                || Self.excludedGenericCacheNames.contains(name)
-                || lowerRunning.contains(lower) {
+                || Self.excludedGenericCacheNames.contains(lower)
+                || matchesRunning {
                 continue
             }
 
@@ -1284,15 +1323,7 @@ struct CleanupCatalog: Sendable {
     }
 
     private func abbreviatedDisplayPath(_ url: URL) -> String {
-        let path = url.standardizedFileURL.path
-        let homePath = homeURL.path
-        if path == homePath {
-            return "~"
-        }
-        if path.hasPrefix(homePath + "/") {
-            return "~" + String(path.dropFirst(homePath.count))
-        }
-        return path
+        ProtectedPathGuard.abbreviatedPath(url.path, homeURL: homeURL)
     }
 
     private func saturatingAdd(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {

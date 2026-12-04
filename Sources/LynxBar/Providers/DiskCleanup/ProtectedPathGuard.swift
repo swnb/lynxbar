@@ -9,7 +9,7 @@ enum TrashValidationScope: Sendable, Equatable {
     case catalogRule(allowedParents: [URL])
     case projectArtifact(workspaceRoot: URL)
     case analyzeSelection(scanRoot: URL)
-    case appUninstall(bundleURL: URL)
+    case appUninstall(bundleURL: URL, bundleID: String, appDisplayName: String? = nil)
 }
 
 /// Non-bypassable safety boundary guarding every Trash target against system, credential, root, and symlink-escape paths.
@@ -24,6 +24,20 @@ enum ProtectedPathGuard {
         "/private/etc",
         "/dev",
         "/cores",
+        "/Library/Keychains",
+        "/Library/Security",
+        "/Library/LaunchDaemons",
+        "/Library/LaunchAgents",
+        "/Library/Extensions",
+        "/Library/Application Support/com.apple.TCC",
+        "/private/var/db",
+        "/var/db",
+        "/private/var/vm",
+        "/var/vm",
+        "/private/var/root",
+        "/var/root",
+        "/private/var/protected",
+        "/var/protected",
     ]
 
     /// System container roots that may never be trashed themselves.
@@ -34,6 +48,7 @@ enum ProtectedPathGuard {
         "/Users",
         "/private",
         "/private/var",
+        "/var",
         "/private/tmp",
         "/tmp",
         "/Volumes",
@@ -50,12 +65,18 @@ enum ProtectedPathGuard {
         ".codex",
         ".gemini",
         "Library/Keychains",
+        "Library/Accounts",
+        "Library/Cookies",
+        "Library/Passwords",
         "Library/Mail",
         "Library/Messages",
         "Library/Photos",
         "Library/Safari",
         "Library/Mobile Documents",
         "Library/CloudStorage",
+        "Library/Application Support/AddressBook",
+        "Library/Application Support/MobileSync",
+        "Library/Application Support/CloudDocs",
     ]
 
     /// Home-relative root folders that may never be trashed as a whole (individual non-protected children may be allowed by scope).
@@ -65,6 +86,7 @@ enum ProtectedPathGuard {
         "Library/Application Support",
         "Library/Caches",
         "Library/Containers",
+        "Library/Group Containers",
         "Library/Developer",
         "Library/Developer/Xcode",
         "Library/HTTPStorages",
@@ -109,19 +131,45 @@ enum ProtectedPathGuard {
         return URL(fileURLWithPath: expanded).standardizedFileURL.path
     }
 
+    /// Abbreviates paths under `homeURL` with a leading `~`, returning `"~"` for `homeURL` itself.
+    static func abbreviatedPath(
+        _ rawPath: String,
+        homeURL: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> String {
+        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let homePath = homeURL.standardizedFileURL.path
+        if caseInsensitiveEqual(path, homePath) {
+            return "~"
+        }
+        if let range = path.range(of: homePath + "/", options: [.anchored, .caseInsensitive]) {
+            return "~/" + String(path[range.upperBound...])
+        }
+        return path
+    }
+
     /// Returns `true` if `url` itself or any protected ancestor forbids trashing `url`.
     static func isProtectedPath(
         _ url: URL,
         homeURL: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> Bool {
+        let rawPath = url.path
         let standardized = url.standardizedFileURL
         let canonical = standardized.resolvingSymlinksInPath()
+        let real = realPath(of: url)
         let homeStandard = homeURL.standardizedFileURL
         let homeCanonical = homeStandard.resolvingSymlinksInPath()
 
-        return isProtectedSinglePath(standardized.path, homePath: homeStandard.path)
+        if isProtectedSinglePath(rawPath, homePath: homeStandard.path)
+            || isProtectedSinglePath(standardized.path, homePath: homeStandard.path)
             || isProtectedSinglePath(canonical.path, homePath: homeCanonical.path)
-            || isProtectedSinglePath(canonical.path, homePath: homeStandard.path)
+            || isProtectedSinglePath(canonical.path, homePath: homeStandard.path) {
+            return true
+        }
+        if let real {
+            return isProtectedSinglePath(real, homePath: homeCanonical.path)
+                || isProtectedSinglePath(real, homePath: homeStandard.path)
+        }
+        return false
     }
 
     /// Validates that `url` is a real (non-symlink), non-protected path strictly within `scope` and not escaping via symlinks.
@@ -152,32 +200,100 @@ enum ProtectedPathGuard {
         case .catalogRule(let allowedParents):
             guard !allowedParents.isEmpty else { return false }
             return allowedParents.contains { parent in
-                guard let parentReal = canonicalBasePath(for: parent) else { return false }
-                return isPath(resolvedPath, sameOrDescendantOf: parentReal)
+                isVerifiedInsideScope(
+                    url: standardized,
+                    resolvedPath: resolvedPath,
+                    scopeBase: parent,
+                    allowEqual: true
+                )
             }
 
         case .projectArtifact(let workspaceRoot):
-            guard let rootReal = canonicalBasePath(for: workspaceRoot) else { return false }
-            return isPath(resolvedPath, strictDescendantOf: rootReal)
+            return isVerifiedInsideScope(
+                url: standardized,
+                resolvedPath: resolvedPath,
+                scopeBase: workspaceRoot,
+                allowEqual: false
+            )
 
         case .analyzeSelection(let scanRoot):
-            guard let rootReal = canonicalBasePath(for: scanRoot) else { return false }
-            return isPath(resolvedPath, strictDescendantOf: rootReal)
+            return isVerifiedInsideScope(
+                url: standardized,
+                resolvedPath: resolvedPath,
+                scopeBase: scanRoot,
+                allowEqual: false
+            )
 
-        case .appUninstall(let bundleURL):
-            let homeReal = canonicalBasePath(for: homeURL) ?? homeURL.standardizedFileURL.resolvingSymlinksInPath().path
-            if let bundleReal = canonicalBasePath(for: bundleURL),
-               caseInsensitiveEqual(resolvedPath, bundleReal) {
-                let systemApps = "/Applications"
-                let userApps = join(homeReal, "Applications")
-                let inAllowedAppsDir = isPath(resolvedPath, strictDescendantOf: systemApps)
-                    || isPath(resolvedPath, strictDescendantOf: userApps)
-                return inAllowedAppsDir && resolvedURL.pathExtension.lowercased() == "app"
+        case .appUninstall(let bundleURL, let bundleID, let appDisplayName):
+            guard let validBundleID = AppUninstallInspector.validatedBundleIdentifier(bundleID),
+                  let bundleReal = verifiedNonSymlinkDirectoryRealPath(for: bundleURL) else {
+                return false
             }
-            return uninstallLibrarySubdirectories.contains { rel in
-                let parent = join(homeReal, rel)
-                return isPath(resolvedPath, strictDescendantOf: parent)
+            guard bundleURL.standardizedFileURL.pathExtension.lowercased() == "app",
+                  URL(fileURLWithPath: bundleReal).pathExtension.lowercased() == "app" else {
+                return false
             }
+            let systemApps = URL(fileURLWithPath: "/Applications", isDirectory: true)
+            let userApps = homeURL.standardizedFileURL.appendingPathComponent("Applications", isDirectory: true)
+            let bundleInAllowedApps = isVerifiedInsideScope(
+                url: bundleURL,
+                resolvedPath: bundleReal,
+                scopeBase: systemApps,
+                allowEqual: false
+            ) || isVerifiedInsideScope(
+                url: bundleURL,
+                resolvedPath: bundleReal,
+                scopeBase: userApps,
+                allowEqual: false
+            )
+            guard bundleInAllowedApps else { return false }
+
+            if caseInsensitiveEqual(resolvedPath, bundleReal) {
+                return isVerifiedInsideScope(
+                    url: standardized,
+                    resolvedPath: resolvedPath,
+                    scopeBase: systemApps,
+                    allowEqual: false
+                ) || isVerifiedInsideScope(
+                    url: standardized,
+                    resolvedPath: resolvedPath,
+                    scopeBase: userApps,
+                    allowEqual: false
+                )
+            }
+
+            let lowerBundle = validBundleID.lowercased()
+            let lowerDisplay = appDisplayName
+                .flatMap { AppUninstallInspector.validatedSafeDisplayName($0) }?
+                .lowercased()
+
+            for rel in uninstallLibrarySubdirectories {
+                let libSubdir = homeURL.standardizedFileURL.appendingPathComponent(rel, isDirectory: true)
+                guard let libSubdirReal = verifiedNonSymlinkDirectoryRealPath(for: libSubdir),
+                      isVerifiedInsideScope(
+                          url: standardized,
+                          resolvedPath: resolvedPath,
+                          scopeBase: libSubdir,
+                          allowEqual: false
+                      ),
+                      let relComponents = relativePathComponents(of: resolvedPath, under: libSubdirReal),
+                      let topComponent = relComponents.first else {
+                    continue
+                }
+                let lowerTop = topComponent.lowercased()
+                if lowerTop.hasPrefix("com.apple.") || lowerTop == AppUninstallInspector.selfBundleID {
+                    return false
+                }
+                if matchesUninstallTopComponent(
+                    lowerTop,
+                    inLibraryRelativeDir: rel,
+                    lowerBundleID: lowerBundle,
+                    lowerSafeDisplayName: lowerDisplay
+                ) {
+                    return true
+                }
+            }
+            return false
         }
     }
 
@@ -225,8 +341,123 @@ enum ProtectedPathGuard {
                 return true
             }
         }
+        if isPath(path, strictDescendantOf: "/Users")
+            && !isPath(path, sameOrDescendantOf: homePath) {
+            return true
+        }
         let appleGroupPrefix = join(homePath, "Library/Group Containers/group.com.apple.")
         return path.lowercased().hasPrefix(appleGroupPrefix.lowercased())
+    }
+
+    /// Confirms that `baseURL` exists as a real non-symlink directory (`lstat`) and returns its canonical `realpath`.
+    private static func verifiedNonSymlinkDirectoryRealPath(for baseURL: URL) -> String? {
+        let standardizedBase = baseURL.standardizedFileURL
+        var st = stat()
+        let rc = standardizedBase.withUnsafeFileSystemRepresentation { cPath -> Int32 in
+            guard let cPath else { return -1 }
+            return Darwin.lstat(cPath, &st)
+        }
+        guard rc == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            return nil
+        }
+        return realPath(of: standardizedBase)
+    }
+
+    /// Verifies that `scopeBase` is an existing non-symlink directory and that `url` lies within it with no symlink ancestors.
+    private static func isVerifiedInsideScope(
+        url: URL,
+        resolvedPath: String,
+        scopeBase: URL,
+        allowEqual: Bool
+    ) -> Bool {
+        guard let baseReal = verifiedNonSymlinkDirectoryRealPath(for: scopeBase) else {
+            return false
+        }
+        let withinReal = allowEqual
+            ? isPath(resolvedPath, sameOrDescendantOf: baseReal)
+            : isPath(resolvedPath, strictDescendantOf: baseReal)
+        guard withinReal else {
+            return false
+        }
+        if caseInsensitiveEqual(resolvedPath, baseReal) {
+            return allowEqual
+        }
+        guard let relComponents = relativePathComponents(of: resolvedPath, under: baseReal) else {
+            return false
+        }
+
+        let standardized = url.standardizedFileURL
+        let rawComponents = standardized.pathComponents.filter { $0 != "/" }
+        guard rawComponents.count >= relComponents.count else {
+            return false
+        }
+        let trailingComponents = Array(rawComponents.suffix(relComponents.count))
+        for (lhs, rhs) in zip(trailingComponents, relComponents) {
+            if !caseInsensitiveEqual(lhs, rhs) {
+                return false
+            }
+        }
+
+        var basePrefixURL = standardized
+        for _ in 0..<relComponents.count {
+            basePrefixURL.deleteLastPathComponent()
+        }
+        guard let prefixReal = verifiedNonSymlinkDirectoryRealPath(for: basePrefixURL),
+              caseInsensitiveEqual(prefixReal, baseReal) else {
+            return false
+        }
+
+        var cursorURL = basePrefixURL
+        for component in trailingComponents {
+            cursorURL.appendPathComponent(component)
+            var compStat = stat()
+            let rc = cursorURL.withUnsafeFileSystemRepresentation { cPath -> Int32 in
+                guard let cPath else { return -1 }
+                return Darwin.lstat(cPath, &compStat)
+            }
+            guard rc == 0, (compStat.st_mode & S_IFMT) != S_IFLNK else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func relativePathComponents(of candidate: String, under parent: String) -> [String]? {
+        let prefix = parent == "/" ? "/" : (parent.hasSuffix("/") ? parent : parent + "/")
+        guard let range = candidate.range(of: prefix, options: [.anchored, .caseInsensitive]) else {
+            return nil
+        }
+        let remainder = candidate[range.upperBound...]
+        let components = remainder.split(separator: "/").map(String.init)
+        return components.isEmpty ? nil : components
+    }
+
+    private static func matchesUninstallTopComponent(
+        _ lowerTop: String,
+        inLibraryRelativeDir rel: String,
+        lowerBundleID: String,
+        lowerSafeDisplayName: String?
+    ) -> Bool {
+        switch rel {
+        case "Library/Application Support", "Library/Caches", "Library/Logs":
+            if lowerTop == lowerBundleID {
+                return true
+            }
+            if let lowerSafeDisplayName, lowerTop == lowerSafeDisplayName {
+                return true
+            }
+            return false
+        case "Library/Containers", "Library/WebKit":
+            return lowerTop == lowerBundleID
+        case "Library/HTTPStorages":
+            return lowerTop == lowerBundleID || lowerTop == "\(lowerBundleID).binarycookies"
+        case "Library/Preferences":
+            return lowerTop == "\(lowerBundleID).plist"
+        case "Library/Saved Application State":
+            return lowerTop == "\(lowerBundleID).savedstate"
+        default:
+            return false
+        }
     }
 
     private static func realPath(of url: URL) -> String? {

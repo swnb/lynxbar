@@ -11,16 +11,25 @@ struct TrustedExecutableResolver: Sendable {
     ]
 
     let searchDirectories: [String]
+    let allowStickyTempAncestors: Bool
 
-    /// Initializes the resolver with static trusted macOS/Homebrew/toolchain directories plus current `PATH`.
+    /// Initializes the resolver with static trusted macOS/Homebrew/toolchain directories plus sanitized `PATH` directories.
     init(
         searchDirectories: [String]? = nil,
         homeURL: URL = FileManager.default.homeDirectoryForCurrentUser,
         pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"]
     ) {
         if let searchDirectories {
-            self.searchDirectories = searchDirectories
+            self.allowStickyTempAncestors = true
+            var seen = Set<String>()
+            self.searchDirectories = searchDirectories.filter { dir in
+                let trimmed = dir.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.hasPrefix("/")
+                    && Self.isTrustedSearchDirectory(trimmed, allowStickyTempAncestors: true)
+                    && seen.insert(trimmed).inserted
+            }
         } else {
+            self.allowStickyTempAncestors = false
             let home = homeURL.standardizedFileURL.path
             var dirs: [String] = [
                 "/usr/bin",
@@ -37,13 +46,95 @@ struct TrustedExecutableResolver: Sendable {
             if let pathEnvironment, !pathEnvironment.isEmpty {
                 for segment in pathEnvironment.split(separator: ":") {
                     let trimmed = String(segment).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.hasPrefix("/") {
+                    if trimmed.hasPrefix("/"),
+                       Self.isTrustedSearchDirectory(trimmed, allowStickyTempAncestors: false) {
                         dirs.append(trimmed)
                     }
                 }
             }
             var seen = Set<String>()
             self.searchDirectories = dirs.filter { seen.insert($0).inserted }
+        }
+    }
+
+    /// Verifies that a directory path is absolute, exists as a directory, is owned by root or current user,
+    /// is not world-writable, and has trusted ancestors up to `/` (preserving Apple Silicon Homebrew `0775` permissions).
+    static func isTrustedSearchDirectory(
+        _ directoryPath: String,
+        allowStickyTempAncestors: Bool = false
+    ) -> Bool {
+        guard directoryPath.hasPrefix("/") else { return false }
+        let currentUID = Darwin.getuid()
+        let standardized = URL(fileURLWithPath: directoryPath, isDirectory: true).standardizedFileURL
+
+        var rawStat = stat()
+        let rawRC = standardized.withUnsafeFileSystemRepresentation { cPath -> Int32 in
+            guard let cPath else { return -1 }
+            return Darwin.lstat(cPath, &rawStat)
+        }
+        guard rawRC == 0 else { return false }
+        guard rawStat.st_uid == 0 || rawStat.st_uid == currentUID else { return false }
+        if (rawStat.st_mode & S_IFMT) != S_IFLNK {
+            guard (rawStat.st_mode & S_IFMT) == S_IFDIR,
+                  (rawStat.st_mode & S_IWOTH) == 0 else {
+                return false
+            }
+        }
+
+        guard let resolvedPath = standardized.withUnsafeFileSystemRepresentation({ cPath -> String? in
+            guard let cPath, let resolved = Darwin.realpath(cPath, nil) else { return nil }
+            defer { Darwin.free(resolved) }
+            return String(cString: resolved)
+        }) else {
+            return false
+        }
+
+        return areDirectoryAndAncestorsTrusted(
+            resolvedDirectoryPath: resolvedPath,
+            currentUID: currentUID,
+            allowStickyTempAncestors: allowStickyTempAncestors
+        )
+    }
+
+    /// Walks `resolvedDirectoryPath` (from `Darwin.realpath`) and every parent up to `/`,
+    /// requiring root/current-user ownership and no world-writable bit. Uses raw path strings so
+    /// Foundation's `URL.standardizedFileURL` does not rewrite `/private/var` back to the `/var` symlink.
+    private static func areDirectoryAndAncestorsTrusted(
+        resolvedDirectoryPath: String,
+        currentUID: uid_t,
+        allowStickyTempAncestors: Bool
+    ) -> Bool {
+        var cursor = resolvedDirectoryPath
+        while cursor.count > 1 && cursor.hasSuffix("/") {
+            cursor.removeLast()
+        }
+        var isLeaf = true
+        while true {
+            var st = stat()
+            let rc = cursor.withCString { Darwin.lstat($0, &st) }
+            guard rc == 0,
+                  (st.st_mode & S_IFMT) == S_IFDIR,
+                  st.st_uid == 0 || st.st_uid == currentUID else {
+                return false
+            }
+            if (st.st_mode & S_IWOTH) != 0 {
+                // Only permit sticky root-owned temp ancestors (e.g. /private/tmp) when explicitly injected in tests.
+                let allowedStickyAncestor = !isLeaf
+                    && allowStickyTempAncestors
+                    && st.st_uid == 0
+                    && (st.st_mode & S_ISVTX) != 0
+                guard allowedStickyAncestor else {
+                    return false
+                }
+            }
+            if cursor == "/" {
+                return true
+            }
+            guard let lastSlash = cursor.lastIndex(of: "/") else {
+                return false
+            }
+            cursor = lastSlash == cursor.startIndex ? "/" : String(cursor[..<lastSlash])
+            isLeaf = false
         }
     }
 
@@ -73,9 +164,36 @@ struct TrustedExecutableResolver: Sendable {
         return nil
     }
 
-    /// Verifies that the target file (and its resolved symlink destination, if any) is a regular non-world-writable executable.
+    /// Verifies that the candidate, its resolved regular-file target, and their ancestor directories are trusted and non-world-writable.
     private func isSafeBinary(at url: URL) -> Bool {
-        let resolvedURL = url.resolvingSymlinksInPath()
+        let currentUID = Darwin.getuid()
+        var candidateStat = stat()
+        let candRC = url.withUnsafeFileSystemRepresentation { cPath -> Int32 in
+            guard let cPath else { return -1 }
+            return Darwin.lstat(cPath, &candidateStat)
+        }
+        guard candRC == 0,
+              candidateStat.st_uid == 0 || candidateStat.st_uid == currentUID else {
+            return false
+        }
+        if (candidateStat.st_mode & S_IFMT) != S_IFLNK {
+            guard (candidateStat.st_mode & S_IWOTH) == 0 else { return false }
+        }
+        guard Self.isTrustedSearchDirectory(
+            url.deletingLastPathComponent().path,
+            allowStickyTempAncestors: allowStickyTempAncestors
+        ) else {
+            return false
+        }
+
+        guard let resolvedPath = url.withUnsafeFileSystemRepresentation({ cPath -> String? in
+            guard let cPath, let resolved = Darwin.realpath(cPath, nil) else { return nil }
+            defer { Darwin.free(resolved) }
+            return String(cString: resolved)
+        }) else {
+            return false
+        }
+        let resolvedURL = URL(fileURLWithPath: resolvedPath)
         var resolvedStat = stat()
         let statRC = resolvedURL.withUnsafeFileSystemRepresentation { cPath -> Int32 in
             guard let cPath else { return -1 }
@@ -83,10 +201,14 @@ struct TrustedExecutableResolver: Sendable {
         }
         guard statRC == 0,
               (resolvedStat.st_mode & S_IFMT) == S_IFREG,
+              resolvedStat.st_uid == 0 || resolvedStat.st_uid == currentUID,
               (resolvedStat.st_mode & S_IWOTH) == 0 else {
             return false
         }
-        return true
+        return Self.isTrustedSearchDirectory(
+            resolvedURL.deletingLastPathComponent().path,
+            allowStickyTempAncestors: allowStickyTempAncestors
+        )
     }
 }
 
@@ -139,7 +261,22 @@ struct CleanupCommandRunner: CleanupCommandRunning {
         } else {
             var env = ProcessInfo.processInfo.environment
             let existingPath = env["PATH"] ?? ""
-            let mergedDirs = resolver.searchDirectories + existingPath.split(separator: ":").map(String.init)
+            let trustedExisting = existingPath
+                .split(separator: ":")
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter {
+                    TrustedExecutableResolver.isTrustedSearchDirectory(
+                        $0,
+                        allowStickyTempAncestors: false
+                    )
+                }
+            let trustedResolverDirs = resolver.searchDirectories.filter {
+                TrustedExecutableResolver.isTrustedSearchDirectory(
+                    $0,
+                    allowStickyTempAncestors: resolver.allowStickyTempAncestors
+                )
+            }
+            let mergedDirs = trustedResolverDirs + trustedExisting
             var seen = Set<String>()
             env["PATH"] = mergedDirs.filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: ":")
             env["NO_COLOR"] = "1"
@@ -347,11 +484,18 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                 continue
             }
             let columns = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-            guard columns.count >= 4,
+            guard columns.count >= 3,
                   let validName = ManagedCleanupCommand.validatedOllamaModelName(columns[0]) else {
                 continue
             }
-            let sizeString = columns[2] + columns[3]
+            let sizeString: String
+            if columns[2].last?.isLetter == true {
+                sizeString = columns[2]
+            } else if columns.count >= 4 {
+                sizeString = columns[2] + columns[3]
+            } else {
+                sizeString = columns[2]
+            }
             let bytes = parseHumanSizeBytes(sizeString)
             entries.append(OllamaModelProbeEntry(name: validName, bytes: bytes))
         }
@@ -447,6 +591,10 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                         i += 1
                     }
                     continue
+                } else if i + 1 < scalars.count && (scalars[i + 1] == "(" || scalars[i + 1] == ")") {
+                    // 3-byte charset designation sequence: ESC ( X or ESC ) X
+                    i += min(3, scalars.count - i)
+                    continue
                 }
                 i += 1
                 continue
@@ -461,12 +609,25 @@ struct CleanupCommandRunner: CleanupCommandRunning {
 
     // MARK: - Internal Subprocess Lifecycle
 
+    private final class SendableTimerRef: @unchecked Sendable {
+        let timer: DispatchSourceTimer
+        init(_ timer: DispatchSourceTimer) { self.timer = timer }
+    }
+
+    private final class SendableProcessRef: @unchecked Sendable {
+        let process: Process
+        init(_ process: Process) { self.process = process }
+    }
+
     private struct ProcessControlState: Sendable {
         var pid: pid_t?
         var exited = false
         var timedOut = false
         var cancelled = false
+        var activeTimer: SendableTimerRef?
     }
+
+    private static let maxPendingLineBytes = 65_536
 
     /// Launches a fixed-argument process and streams line-buffered stdout/stderr with bounded retention and timeout/cancel termination.
     private func streamProcess(
@@ -480,31 +641,39 @@ struct CleanupCommandRunner: CleanupCommandRunning {
             let state = OSAllocatedUnfairLock(initialState: ProcessControlState())
             let startedAt = ProcessInfo.processInfo.systemUptime
 
-            let process = Process()
-            process.executableURL = executableURL
-            process.arguments = arguments
-            process.environment = env
-            process.standardInput = FileHandle.nullDevice
+            let processRef = SendableProcessRef(Process())
+            processRef.process.executableURL = executableURL
+            processRef.process.arguments = arguments
+            processRef.process.environment = env
+            processRef.process.standardInput = FileHandle.nullDevice
 
             let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
+            processRef.process.standardOutput = pipe
+            processRef.process.standardError = pipe
 
             let terminateIfAlive: @Sendable (Bool) -> Void = { isTimeout in
-                let targetPID: pid_t? = state.withLock { st in
-                    guard !st.exited, let pid = st.pid else { return nil }
+                let action: (pid: pid_t?, timer: SendableTimerRef?) = state.withLock { st in
+                    guard !st.exited else { return (nil, nil) }
                     if isTimeout {
                         st.timedOut = true
                     } else {
                         st.cancelled = true
                     }
-                    return pid
+                    let timer = st.activeTimer
+                    st.activeTimer = nil
+                    guard let pid = st.pid, pid > 0, processRef.process.isRunning else {
+                        return (nil, timer)
+                    }
+                    return (pid, timer)
                 }
-                guard let pid = targetPID, pid > 0 else { return }
+                action.timer?.timer.cancel()
+                guard let pid = action.pid else { return }
                 _ = Darwin.kill(pid, SIGTERM)
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
                     let stillAlive: pid_t? = state.withLock { st in
-                        guard !st.exited, let current = st.pid, current == pid else { return nil }
+                        guard !st.exited, let current = st.pid, current == pid, processRef.process.isRunning else {
+                            return nil
+                        }
                         return current
                     }
                     if let stillAlive {
@@ -513,22 +682,32 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                 }
             }
 
-            let timeoutTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-            timeoutTimer.schedule(deadline: .now() + timeout)
-            timeoutTimer.setEventHandler {
-                terminateIfAlive(true)
+            processRef.process.terminationHandler = { _ in
+                let timer = state.withLock { st -> SendableTimerRef? in
+                    st.exited = true
+                    let active = st.activeTimer
+                    st.activeTimer = nil
+                    return active
+                }
+                timer?.timer.cancel()
             }
 
             continuation.onTermination = { @Sendable _ in
-                timeoutTimer.cancel()
                 terminateIfAlive(false)
             }
 
             DispatchQueue.global(qos: .userInitiated).async {
+                if state.withLock({ $0.cancelled }) {
+                    try? pipe.fileHandleForWriting.close()
+                    try? pipe.fileHandleForReading.close()
+                    continuation.yield(.cancelled)
+                    continuation.finish()
+                    return
+                }
+
                 do {
-                    try process.run()
+                    try processRef.process.run()
                 } catch {
-                    timeoutTimer.cancel()
                     try? pipe.fileHandleForWriting.close()
                     try? pipe.fileHandleForReading.close()
                     continuation.yield(.unavailable(error.localizedDescription))
@@ -536,16 +715,27 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                     return
                 }
 
-                let pid = process.processIdentifier
-                let alreadyCancelled = state.withLock { st -> Bool in
+                let pid = processRef.process.processIdentifier
+                let shouldKillNow = state.withLock { st -> Bool in
                     st.pid = pid
-                    return st.cancelled
+                    if st.cancelled {
+                        return true
+                    }
+                    if !st.exited {
+                        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                        timer.schedule(deadline: .now() + timeout)
+                        timer.setEventHandler {
+                            terminateIfAlive(true)
+                        }
+                        timer.resume()
+                        st.activeTimer = SendableTimerRef(timer)
+                    }
+                    return false
                 }
-                if alreadyCancelled {
+                if shouldKillNow {
                     terminateIfAlive(false)
                 }
 
-                timeoutTimer.resume()
                 continuation.yield(.started(commandPreview: preview))
 
                 // Close parent's write end immediately so reading EOF tracks child exit accurately.
@@ -555,27 +745,32 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                 var pendingData = Data()
                 var emittedLines = 0
 
+                func yieldCleanedLine(from data: Data) {
+                    guard emittedLines < Self.maxRetainedOutputLines else { return }
+                    let text = String(decoding: data, as: UTF8.self)
+                    let cleaned = Self.stripANSI(text).trimmingCharacters(in: .whitespaces)
+                    if !cleaned.isEmpty {
+                        emittedLines += 1
+                        continuation.yield(.outputLine(cleaned))
+                    }
+                }
+
                 func emitLines(from chunk: Data, flushRemainder: Bool) {
-                    pendingData.append(chunk)
+                    if emittedLines < Self.maxRetainedOutputLines {
+                        pendingData.append(chunk)
+                    }
                     while let newlineIdx = pendingData.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
-                        let lineData = pendingData.prefix(upTo: newlineIdx)
-                        pendingData.removeSubrange(...newlineIdx)
-                        if let text = String(data: lineData, encoding: .utf8) {
-                            let cleaned = Self.stripANSI(text).trimmingCharacters(in: .whitespaces)
-                            if !cleaned.isEmpty, emittedLines < Self.maxRetainedOutputLines {
-                                emittedLines += 1
-                                continuation.yield(.outputLine(cleaned))
-                            }
-                        }
+                        let lineData = Data(pendingData[pendingData.startIndex..<newlineIdx])
+                        pendingData.removeSubrange(pendingData.startIndex...newlineIdx)
+                        yieldCleanedLine(from: lineData)
+                    }
+                    if pendingData.count > Self.maxPendingLineBytes {
+                        let truncated = Data(pendingData.prefix(Self.maxPendingLineBytes))
+                        pendingData.removeAll(keepingCapacity: false)
+                        yieldCleanedLine(from: truncated)
                     }
                     if flushRemainder, !pendingData.isEmpty {
-                        if let text = String(data: pendingData, encoding: .utf8) {
-                            let cleaned = Self.stripANSI(text).trimmingCharacters(in: .whitespaces)
-                            if !cleaned.isEmpty, emittedLines < Self.maxRetainedOutputLines {
-                                emittedLines += 1
-                                continuation.yield(.outputLine(cleaned))
-                            }
-                        }
+                        yieldCleanedLine(from: pendingData)
                         pendingData.removeAll()
                     }
                 }
@@ -590,13 +785,19 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                 emitLines(from: Data(), flushRemainder: true)
                 try? readHandle.close()
 
-                process.waitUntilExit()
-                timeoutTimer.cancel()
+                processRef.process.waitUntilExit()
+
+                let activeTimer = state.withLock { st -> SendableTimerRef? in
+                    st.exited = true
+                    let active = st.activeTimer
+                    st.activeTimer = nil
+                    return active
+                }
+                activeTimer?.timer.cancel()
 
                 let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startedAt)
                 let finalFlags = state.withLock { st -> (timedOut: Bool, cancelled: Bool) in
-                    st.exited = true
-                    return (st.timedOut, st.cancelled)
+                    (st.timedOut, st.cancelled)
                 }
 
                 if finalFlags.cancelled {
@@ -604,94 +805,151 @@ struct CleanupCommandRunner: CleanupCommandRunning {
                 } else if finalFlags.timedOut {
                     continuation.yield(.timedOut(duration: elapsed))
                 } else {
-                    continuation.yield(.completed(exitCode: process.terminationStatus, duration: elapsed))
+                    continuation.yield(.completed(exitCode: processRef.process.terminationStatus, duration: elapsed))
                 }
                 continuation.finish()
             }
         }
     }
 
-    /// Executes a short read-only command and returns combined stdout and exit code within `timeout`.
+    /// Executes a short read-only command and returns stdout and exit code within `timeout`, honoring Task cancellation.
     private func runReadOnlyCapture(
         executableURL: URL,
         arguments: [String],
         timeout: TimeInterval
     ) async -> (stdout: String, exitCode: Int32)? {
+        guard !Task.isCancelled else { return nil }
         let env = self.processEnvironment
-        return await withCheckedContinuation { continuation in
-            let state = OSAllocatedUnfairLock(initialState: ProcessControlState())
-            let process = Process()
-            process.executableURL = executableURL
-            process.arguments = arguments
-            process.environment = env
-            process.standardInput = FileHandle.nullDevice
+        let state = OSAllocatedUnfairLock(initialState: ProcessControlState())
+        let processRef = SendableProcessRef(Process())
+        processRef.process.executableURL = executableURL
+        processRef.process.arguments = arguments
+        processRef.process.environment = env
+        processRef.process.standardInput = FileHandle.nullDevice
 
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            process.standardOutput = outPipe
-            process.standardError = errPipe
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        processRef.process.standardOutput = outPipe
+        processRef.process.standardError = errPipe
 
-            let timeoutTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-            timeoutTimer.schedule(deadline: .now() + max(0.5, timeout))
-            timeoutTimer.setEventHandler {
-                let pid: pid_t? = state.withLock { st in
-                    guard !st.exited, let pid = st.pid else { return nil }
+        let terminateIfAlive: @Sendable (Bool) -> Void = { isTimeout in
+            let action: (pid: pid_t?, timer: SendableTimerRef?) = state.withLock { st in
+                guard !st.exited else { return (nil, nil) }
+                if isTimeout {
                     st.timedOut = true
-                    return pid
+                } else {
+                    st.cancelled = true
                 }
-                if let pid, pid > 0 {
-                    _ = Darwin.kill(pid, SIGTERM)
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
-                        let still: pid_t? = state.withLock { st in
-                            st.exited ? nil : st.pid
+                let active = st.activeTimer
+                st.activeTimer = nil
+                guard let pid = st.pid, pid > 0, processRef.process.isRunning else {
+                    return (nil, active)
+                }
+                return (pid, active)
+            }
+            action.timer?.timer.cancel()
+            guard let pid = action.pid else { return }
+            _ = Darwin.kill(pid, SIGTERM)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+                let still: pid_t? = state.withLock { st in
+                    guard !st.exited, let current = st.pid, current == pid, processRef.process.isRunning else {
+                        return nil
+                    }
+                    return current
+                }
+                if let still {
+                    _ = Darwin.kill(still, SIGKILL)
+                }
+            }
+        }
+
+        processRef.process.terminationHandler = { _ in
+            let active = state.withLock { st -> SendableTimerRef? in
+                st.exited = true
+                let timer = st.activeTimer
+                st.activeTimer = nil
+                return timer
+            }
+            active?.timer.cancel()
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    if state.withLock({ $0.cancelled }) {
+                        try? outPipe.fileHandleForWriting.close()
+                        try? outPipe.fileHandleForReading.close()
+                        try? errPipe.fileHandleForWriting.close()
+                        try? errPipe.fileHandleForReading.close()
+                        continuation.resume(returning: nil)
+                        return
+                    }
+
+                    do {
+                        try processRef.process.run()
+                    } catch {
+                        try? outPipe.fileHandleForWriting.close()
+                        try? outPipe.fileHandleForReading.close()
+                        try? errPipe.fileHandleForWriting.close()
+                        try? errPipe.fileHandleForReading.close()
+                        continuation.resume(returning: nil)
+                        return
+                    }
+
+                    let pid = processRef.process.processIdentifier
+                    let shouldKillNow = state.withLock { st -> Bool in
+                        st.pid = pid
+                        if st.cancelled {
+                            return true
                         }
-                        if let still { _ = Darwin.kill(still, SIGKILL) }
+                        if !st.exited {
+                            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                            timer.schedule(deadline: .now() + max(0.5, timeout))
+                            timer.setEventHandler {
+                                terminateIfAlive(true)
+                            }
+                            timer.resume()
+                            st.activeTimer = SendableTimerRef(timer)
+                        }
+                        return false
+                    }
+                    if shouldKillNow {
+                        terminateIfAlive(false)
+                    }
+
+                    try? outPipe.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForWriting.close()
+
+                    // Drain stderr concurrently so large stderr never deadlocks stdout reads.
+                    DispatchQueue.global(qos: .utility).async {
+                        _ = errPipe.fileHandleForReading.readDataToEndOfFile()
+                        try? errPipe.fileHandleForReading.close()
+                    }
+
+                    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    try? outPipe.fileHandleForReading.close()
+
+                    processRef.process.waitUntilExit()
+
+                    let activeTimer = state.withLock { st -> SendableTimerRef? in
+                        st.exited = true
+                        let timer = st.activeTimer
+                        st.activeTimer = nil
+                        return timer
+                    }
+                    activeTimer?.timer.cancel()
+
+                    let aborted = state.withLock { $0.timedOut || $0.cancelled }
+                    if aborted {
+                        continuation.resume(returning: nil)
+                    } else {
+                        let stdout = String(decoding: data, as: UTF8.self)
+                        continuation.resume(returning: (stdout, processRef.process.terminationStatus))
                     }
                 }
             }
-
-            DispatchQueue.global(qos: .utility).async {
-                do {
-                    try process.run()
-                } catch {
-                    timeoutTimer.cancel()
-                    try? outPipe.fileHandleForWriting.close()
-                    try? outPipe.fileHandleForReading.close()
-                    try? errPipe.fileHandleForWriting.close()
-                    try? errPipe.fileHandleForReading.close()
-                    continuation.resume(returning: nil)
-                    return
-                }
-
-                state.withLock { $0.pid = process.processIdentifier }
-                timeoutTimer.resume()
-
-                try? outPipe.fileHandleForWriting.close()
-                try? errPipe.fileHandleForWriting.close()
-
-                // Drain stderr concurrently so large stderr never deadlocks stdout reads.
-                DispatchQueue.global(qos: .utility).async {
-                    _ = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    try? errPipe.fileHandleForReading.close()
-                }
-
-                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-                try? outPipe.fileHandleForReading.close()
-
-                process.waitUntilExit()
-                timeoutTimer.cancel()
-
-                let timedOut = state.withLock { st -> Bool in
-                    st.exited = true
-                    return st.timedOut
-                }
-                if timedOut {
-                    continuation.resume(returning: nil)
-                } else {
-                    let stdout = String(data: data, encoding: .utf8) ?? ""
-                    continuation.resume(returning: (stdout, process.terminationStatus))
-                }
-            }
+        } onCancel: {
+            terminateIfAlive(false)
         }
     }
 }

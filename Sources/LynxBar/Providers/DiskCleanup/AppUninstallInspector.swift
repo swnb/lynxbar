@@ -33,14 +33,61 @@ struct InstalledAppCandidate: Identifiable, Sendable, Equatable {
 
 /// Scans `/Applications` and `~/Applications` for non-Apple third-party `.app` bundles and maps exact `~/Library` leftovers.
 struct AppUninstallInspector: Sendable {
-    /// Generic words excluded from app-name matching in `Application Support` / `Caches` / `Logs` to prevent false positives.
-    private static let genericExcludedNames: Set<String> = [
+    /// Generic or sensitive system folder names excluded from app-name matching in `~/Library` to prevent false positives.
+    static let genericExcludedNames: Set<String> = [
         "apple", "app", "application", "applications", "mac", "macos", "system",
         "default", "shared", "helper", "tools", "utilities", "library", "data",
         "cache", "caches", "logs", "preferences", "support", "common", "core",
+        "mobilesync", "addressbook", "clouddocs", "crashreporter", "callhistorydb",
+        "knowledge", "dock", "syncedpreferences", "google", "box", "sync", "backup",
+        "notes", "mail", "code", "finder", "safari", "messages", "photos", "icloud",
+        "keychains", "accounts", "cookies", "passwords",
     ]
 
-    private static let selfBundleID = "com.swnb.lynxbar"
+    static let selfBundleID = "com.swnb.lynxbar"
+
+    /// Validates a `CFBundleIdentifier` against `[A-Za-z0-9._-]+`, rejecting traversal, leading dots, Apple bundles, and LynxBar itself.
+    static func validatedBundleIdentifier(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= 255,
+              !trimmed.hasPrefix("."),
+              !trimmed.contains("/"),
+              !trimmed.contains("..") else {
+            return nil
+        }
+        let allowed = CharacterSet(
+            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+        )
+        let alphanumerics = CharacterSet(
+            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        )
+        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }),
+              trimmed.unicodeScalars.contains(where: { alphanumerics.contains($0) }) else {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        guard !lower.hasPrefix("com.apple."), lower != selfBundleID else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Validates an app display name for exact `~/Library` folder matching, excluding short, path-unsafe, Apple, or generic names.
+    static func validatedSafeDisplayName(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard trimmed.count >= 3,
+              !trimmed.hasPrefix("."),
+              !trimmed.contains("/"),
+              !trimmed.contains(".."),
+              !lower.hasPrefix("com.apple."),
+              lower != selfBundleID,
+              !genericExcludedNames.contains(lower) else {
+            return nil
+        }
+        return trimmed
+    }
 
     let applicationDirectories: [URL]
     let homeURL: URL
@@ -143,8 +190,9 @@ struct AppUninstallInspector: Sendable {
               let rawBundleID = plist["CFBundleIdentifier"] as? String else {
             return nil
         }
-        let bundleID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !bundleID.isEmpty else { return nil }
+        guard let bundleID = Self.validatedBundleIdentifier(rawBundleID) else {
+            return nil
+        }
 
         let fallbackName = bundleURL.deletingPathExtension().lastPathComponent
         let rawDisplay = (plist["CFBundleDisplayName"] as? String)
@@ -168,16 +216,7 @@ struct AppUninstallInspector: Sendable {
         displayName: String,
         whitelistPaths: [String]
     ) async -> [AppRelatedItem] {
-        let safeDisplayName: String? = {
-            let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.count >= 3,
-                  !trimmed.contains("/"),
-                  !trimmed.contains(".."),
-                  !Self.genericExcludedNames.contains(trimmed.lowercased()) else {
-                return nil
-            }
-            return trimmed
-        }()
+        let safeDisplayName = Self.validatedSafeDisplayName(displayName)
 
         let specs: [(category: String, relativeDir: String, exactNames: [String])] = [
             (
@@ -228,6 +267,10 @@ struct AppUninstallInspector: Sendable {
         for spec in specs {
             let parentDir = homeURL.appendingPathComponent(spec.relativeDir, isDirectory: true)
             for exactName in spec.exactNames {
+                let lowerName = exactName.lowercased()
+                if lowerName.hasPrefix("com.apple.") || lowerName == Self.selfBundleID {
+                    continue
+                }
                 let candidateURL = parentDir.appendingPathComponent(exactName).standardizedFileURL
                 guard existsAsNonSymlink(candidateURL) else { continue }
                 let canonical = candidateURL.resolvingSymlinksInPath().path
@@ -237,7 +280,11 @@ struct AppUninstallInspector: Sendable {
                 }
                 guard ProtectedPathGuard.validateForTrash(
                     url: candidateURL,
-                    scope: .appUninstall(bundleURL: bundleURL),
+                    scope: .appUninstall(
+                        bundleURL: bundleURL,
+                        bundleID: bundleID,
+                        appDisplayName: safeDisplayName
+                    ),
                     homeURL: homeURL
                 ) else {
                     continue

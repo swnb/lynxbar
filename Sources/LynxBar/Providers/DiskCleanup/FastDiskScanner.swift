@@ -165,7 +165,7 @@ struct FastDiskScanner: Sendable {
     private static let vtypeDirectory: UInt32 = 2 // VDIR
     private static let vtypeSymlink: UInt32 = 5 // VLNK
     private static let flagDataless: UInt32 = UInt32(SF_DATALESS)
-    private static let mountStatusMountPoint: UInt32 = UInt32(DIR_MNTSTATUS_MNTPOINT)
+    private static let mountStatusBoundaryMask: UInt32 = UInt32(DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER)
     private static let bulkBufferSize = 65_536
 
     /// Synthetic/mount container paths skipped when scanning `/` so APFS Data volumes and external mounts are never double-counted.
@@ -178,8 +178,14 @@ struct FastDiskScanner: Sendable {
     ]
 
     private enum BulkReadResult {
-        case entries([BulkEntry])
+        case entries([BulkEntry], inaccessibleEntryCount: Int)
         case failed(Int32)
+    }
+
+    private enum DecodedBulkEntry {
+        case entry(BulkEntry)
+        case inaccessible
+        case skip
     }
 
     private struct BulkEntry: Sendable {
@@ -205,13 +211,20 @@ struct FastDiskScanner: Sendable {
     ) async -> FastDirectorySize {
         let standardized = url.standardizedFileURL
         var rootStat = stat()
+        var statErrno: Int32 = 0
         let statResult = standardized.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else { return -1 }
-            return Darwin.lstat(path, &rootStat)
+            guard let path else {
+                statErrno = EINVAL
+                return -1
+            }
+            let rc = Darwin.lstat(path, &rootStat)
+            if rc != 0 {
+                statErrno = errno
+            }
+            return rc
         }
         guard statResult == 0 else {
-            let err = errno
-            if err == EACCES || err == EPERM {
+            if statErrno == EACCES || statErrno == EPERM {
                 return FastDirectorySize(
                     allocatedBytes: 0,
                     logicalBytes: 0,
@@ -324,13 +337,20 @@ struct FastDiskScanner: Sendable {
                 let startedAt = ProcessInfo.processInfo.systemUptime
                 let standardized = url.standardizedFileURL
                 var rootStat = stat()
+                var statErrno: Int32 = 0
                 let statCode = standardized.withUnsafeFileSystemRepresentation { path -> Int32 in
-                    guard let path else { return -1 }
-                    return Darwin.lstat(path, &rootStat)
+                    guard let path else {
+                        statErrno = EINVAL
+                        return -1
+                    }
+                    let rc = Darwin.lstat(path, &rootStat)
+                    if rc != 0 {
+                        statErrno = errno
+                    }
+                    return rc
                 }
                 guard statCode == 0 else {
-                    let err = errno
-                    if err == EACCES || err == EPERM {
+                    if statErrno == EACCES || statErrno == EPERM {
                         continuation.finish(throwing: FastDiskScannerError.permissionDenied)
                     } else {
                         continuation.finish(throwing: FastDiskScannerError.unavailable)
@@ -463,7 +483,7 @@ struct FastDiskScanner: Sendable {
                 state.withLock { $0.inaccessibleDirectoryCount += 1 }
             }
             return []
-        case .entries(let entries):
+        case .entries(let entries, let inaccessibleEntryCount):
             var localAllocated: UInt64 = 0
             var localLogical: UInt64 = 0
             var localItems = 0
@@ -526,6 +546,7 @@ struct FastDiskScanner: Sendable {
                 acc.logicalBytes = saturatingAdd(acc.logicalBytes, cLogical)
                 acc.itemCount += cItems
                 acc.fileCount += cFiles
+                acc.inaccessibleDirectoryCount += inaccessibleEntryCount
                 acc.skippedDatalessCount += cDataless
                 if let cLatestMod {
                     acc.latestModifiedAt = acc.latestModifiedAt.map { max($0, cLatestMod) } ?? cLatestMod
@@ -555,7 +576,7 @@ struct FastDiskScanner: Sendable {
                 }
             }
             return ([], nil)
-        case .entries(let entries):
+        case .entries(let entries, let inaccessibleEntryCount):
             var directAllocated: UInt64 = 0
             var directLogical: UInt64 = 0
             var directItemCount = 0
@@ -571,8 +592,8 @@ struct FastDiskScanner: Sendable {
 
                 switch entry.objType {
                 case vtypeRegular:
-                    directItemCount += 1
                     if entry.isDataless {
+                        directItemCount += 1
                         localDataless += 1
                         continue
                     }
@@ -580,6 +601,7 @@ struct FastDiskScanner: Sendable {
                         let fileID = DiskFileIdentity(deviceID: entry.deviceID, inode: entry.inode)
                         guard treeState.withLock({ $0.seenHardLinks.insert(fileID).inserted }) else { continue }
                     }
+                    directItemCount += 1
                     directAllocated = saturatingAdd(directAllocated, entry.allocatedBytes)
                     directLogical = saturatingAdd(directLogical, entry.logicalBytes)
                     if entry.allocatedBytes > 0 || directFiles.count < maxDirectFiles {
@@ -652,9 +674,11 @@ struct FastDiskScanner: Sendable {
                 st.nodes[item.nodeID].directAllocatedBytes = saturatingAdd(st.nodes[item.nodeID].directAllocatedBytes, cAllocated)
                 st.nodes[item.nodeID].directLogicalBytes = saturatingAdd(st.nodes[item.nodeID].directLogicalBytes, cLogical)
                 st.nodes[item.nodeID].directItemCount += cItems
+                st.nodes[item.nodeID].inaccessibleDirectoryCount += inaccessibleEntryCount
                 st.nodes[item.nodeID].directFiles = cFiles
                 st.totalItems += cItems
                 st.totalAllocatedBytes = saturatingAdd(st.totalAllocatedBytes, cAllocated)
+                st.totalInaccessible += inaccessibleEntryCount
                 st.totalSkippedDataless += cDataless
                 if !cLargeFiles.isEmpty { st.largeFiles.append(contentsOf: cLargeFiles) }
 
@@ -697,11 +721,16 @@ struct FastDiskScanner: Sendable {
         at path: String,
         expectedDeviceID: dev_t
     ) -> BulkReadResult {
-        let fd = path.withCString { cPath in
-            Darwin.open(cPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        var openErrno: Int32 = 0
+        let fd = path.withCString { cPath -> Int32 in
+            let descriptor = Darwin.open(cPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if descriptor < 0 {
+                openErrno = errno
+            }
+            return descriptor
         }
         guard fd >= 0 else {
-            return .failed(errno)
+            return .failed(openErrno)
         }
         defer { Darwin.close(fd) }
 
@@ -711,7 +740,7 @@ struct FastDiskScanner: Sendable {
         }
         guard dirStat.st_dev == expectedDeviceID else {
             // Crossed onto a mounted volume (e.g., external drive or DMG); stop without recursing.
-            return .entries([])
+            return .entries([], inaccessibleEntryCount: 0)
         }
 
         var attrList = attrlist()
@@ -744,6 +773,7 @@ struct FastDiskScanner: Sendable {
         }
 
         var results: [BulkEntry] = []
+        var inaccessibleEntryCount = 0
         while true {
             let count = Darwin.getattrlistbulk(fd, &attrList, baseAddress, bulkBufferSize, 0)
             if count == 0 {
@@ -769,18 +799,23 @@ struct FastDiskScanner: Sendable {
                       entryOffset + entryLength <= bulkBufferSize else {
                     break
                 }
-                if let parsed = decodeBulkEntry(
+                switch decodeBulkEntry(
                     baseAddress: baseAddress,
                     entryOffset: entryOffset,
                     entryLength: entryLength,
                     fallbackDeviceID: expectedDeviceID
                 ) {
+                case .entry(let parsed):
                     results.append(parsed)
+                case .inaccessible:
+                    inaccessibleEntryCount += 1
+                case .skip:
+                    break
                 }
                 entryOffset += entryLength
             }
         }
-        return .entries(results)
+        return .entries(results, inaccessibleEntryCount: inaccessibleEntryCount)
     }
 
     /// Decodes a single 4-byte-aligned attribute entry from a `getattrlistbulk(2)` return buffer.
@@ -789,7 +824,7 @@ struct FastDiskScanner: Sendable {
         entryOffset: Int,
         entryLength: Int,
         fallbackDeviceID: dev_t
-    ) -> BulkEntry? {
+    ) -> DecodedBulkEntry {
         let entryEnd = entryOffset + entryLength
         var cursor = entryOffset + MemoryLayout<UInt32>.size
 
@@ -802,12 +837,18 @@ struct FastDiskScanner: Sendable {
         }
 
         // 1. ATTR_CMN_RETURNED_ATTRS is always first after the leading uint32 length.
-        guard let returned = read(attribute_set_t.self) else { return nil }
+        guard let returned = read(attribute_set_t.self) else { return .skip }
 
         // 2. ATTR_CMN_ERROR immediately follows ATTR_CMN_RETURNED_ATTRS when returned.
         if (returned.commonattr & UInt32(ATTR_CMN_ERROR)) != 0 {
-            guard let entryError = read(UInt32.self), entryError == 0 else {
-                return nil
+            guard let entryError = read(UInt32.self) else {
+                return .skip
+            }
+            if entryError != 0 {
+                if entryError == UInt32(EACCES) || entryError == UInt32(EPERM) {
+                    return .inaccessible
+                }
+                return .skip
             }
         }
 
@@ -815,13 +856,13 @@ struct FastDiskScanner: Sendable {
         var name = ""
         if (returned.commonattr & UInt32(ATTR_CMN_NAME)) != 0 {
             let refOffset = cursor
-            guard let nameRef = read(attrreference_t.self) else { return nil }
+            guard let nameRef = read(attrreference_t.self) else { return .skip }
             let stringStart = refOffset + Int(nameRef.attr_dataoffset)
             let stringLength = Int(nameRef.attr_length)
             guard stringStart >= entryOffset,
                   stringLength > 0,
                   stringStart + stringLength <= entryEnd else {
-                return nil
+                return .skip
             }
             let rawBytes = UnsafeRawBufferPointer(
                 start: baseAddress.advanced(by: stringStart),
@@ -835,68 +876,68 @@ struct FastDiskScanner: Sendable {
             name = String(decoding: rawBytes.prefix(trimmedLength), as: UTF8.self)
         }
         guard !name.isEmpty, name != ".", name != ".." else {
-            return nil
+            return .skip
         }
 
         var rawDev = fallbackDeviceID
         if (returned.commonattr & UInt32(ATTR_CMN_DEVID)) != 0 {
-            guard let value = read(dev_t.self) else { return nil }
+            guard let value = read(dev_t.self) else { return .skip }
             rawDev = value
         }
 
         var objType: UInt32 = 0
         if (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE)) != 0 {
-            guard let value = read(fsobj_type_t.self) else { return nil }
+            guard let value = read(fsobj_type_t.self) else { return .skip }
             objType = value
         }
 
         var fallbackObjInode: UInt64 = 0
         if (returned.commonattr & UInt32(ATTR_CMN_OBJID)) != 0 {
-            guard let objID = read(fsobj_id_t.self) else { return nil }
+            guard let objID = read(fsobj_id_t.self) else { return .skip }
             fallbackObjInode = UInt64(objID.fid_objno)
         }
 
         var modifiedAt: Date?
         if (returned.commonattr & UInt32(ATTR_CMN_MODTIME)) != 0 {
-            guard let ts = read(timespec.self) else { return nil }
+            guard let ts = read(timespec.self) else { return .skip }
             modifiedAt = date(from: ts)
         }
 
         var flags: UInt32 = 0
         if (returned.commonattr & UInt32(ATTR_CMN_FLAGS)) != 0 {
-            guard let value = read(UInt32.self) else { return nil }
+            guard let value = read(UInt32.self) else { return .skip }
             flags = value
         }
 
         var inode = fallbackObjInode
         if (returned.commonattr & UInt32(ATTR_CMN_FILEID)) != 0 {
-            guard let fileID = read(UInt64.self) else { return nil }
+            guard let fileID = read(UInt64.self) else { return .skip }
             inode = fileID
         }
 
         // 4. Directory attributes in ascending bit order.
         var isMountPoint = false
         if (returned.dirattr & UInt32(ATTR_DIR_MOUNTSTATUS)) != 0 {
-            guard let status = read(UInt32.self) else { return nil }
-            isMountPoint = (status & mountStatusMountPoint) != 0
+            guard let status = read(UInt32.self) else { return .skip }
+            isMountPoint = (status & mountStatusBoundaryMask) != 0
         }
 
         // 5. File attributes in ascending bit order.
         var linkCount: UInt32 = 1
         if (returned.fileattr & UInt32(ATTR_FILE_LINKCOUNT)) != 0 {
-            guard let value = read(UInt32.self) else { return nil }
+            guard let value = read(UInt32.self) else { return .skip }
             linkCount = value
         }
 
         var allocatedBytes: UInt64 = 0
         if (returned.fileattr & UInt32(ATTR_FILE_ALLOCSIZE)) != 0 {
-            guard let value = read(off_t.self) else { return nil }
+            guard let value = read(off_t.self) else { return .skip }
             allocatedBytes = value > 0 ? UInt64(value) : 0
         }
 
         var logicalBytes: UInt64 = 0
         if (returned.fileattr & UInt32(ATTR_FILE_DATALENGTH)) != 0 {
-            guard let value = read(off_t.self) else { return nil }
+            guard let value = read(off_t.self) else { return .skip }
             logicalBytes = value > 0 ? UInt64(value) : 0
         }
 
@@ -906,7 +947,7 @@ struct FastDiskScanner: Sendable {
             logicalBytes = 0
         }
 
-        return BulkEntry(
+        return .entry(BulkEntry(
             name: name,
             deviceID: UInt64(truncatingIfNeeded: rawDev),
             rawDeviceID: rawDev,
@@ -918,7 +959,7 @@ struct FastDiskScanner: Sendable {
             linkCount: linkCount,
             allocatedBytes: allocatedBytes,
             logicalBytes: logicalBytes
-        )
+        ))
     }
 
     // MARK: - Bottom-Up Tree Materialization & Helpers

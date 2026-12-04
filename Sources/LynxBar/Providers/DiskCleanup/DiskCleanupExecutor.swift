@@ -383,28 +383,97 @@ actor DiskCleanupExecutor {
                     staleCount += 1
                     continue
                 }
-                let childNames: [String]
-                do {
-                    childNames = try FileManager.default.contentsOfDirectory(atPath: target.url.path)
-                } catch {
-                    failedCount += 1
-                    lastError = error.localizedDescription
+                var openErrno: Int32 = 0
+                let fd = target.url.withUnsafeFileSystemRepresentation { cPath -> Int32 in
+                    guard let cPath else {
+                        openErrno = EINVAL
+                        return -1
+                    }
+                    let descriptor = Darwin.open(cPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    if descriptor < 0 {
+                        openErrno = errno
+                    }
+                    return descriptor
+                }
+                guard fd >= 0 else {
+                    if openErrno == ENOENT || openErrno == ELOOP || openErrno == ENOTDIR {
+                        staleCount += 1
+                    } else {
+                        failedCount += 1
+                        lastError = POSIXError(POSIXErrorCode(rawValue: openErrno) ?? .EIO).localizedDescription
+                    }
                     continue
                 }
+
+                var openedStat = stat()
+                guard Darwin.fstat(fd, &openedStat) == 0 else {
+                    let err = errno
+                    Darwin.close(fd)
+                    failedCount += 1
+                    lastError = POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO).localizedDescription
+                    continue
+                }
+                guard openedStat.st_dev == currentStat.st_dev,
+                      openedStat.st_ino == currentStat.st_ino else {
+                    Darwin.close(fd)
+                    staleCount += 1
+                    continue
+                }
+
+                guard let resolvedTargetPath = target.url.withUnsafeFileSystemRepresentation({ cPath -> String? in
+                    guard let cPath, let resolved = Darwin.realpath(cPath, nil) else { return nil }
+                    defer { Darwin.free(resolved) }
+                    return String(cString: resolved)
+                }) else {
+                    Darwin.close(fd)
+                    staleCount += 1
+                    continue
+                }
+                let resolvedTargetURL = URL(fileURLWithPath: resolvedTargetPath, isDirectory: true)
+                guard isUnchangedNonSymlinkDirectory(at: target.url, matching: openedStat) else {
+                    Darwin.close(fd)
+                    staleCount += 1
+                    continue
+                }
+
+                guard let dirStream = Darwin.fdopendir(fd) else {
+                    let err = errno
+                    Darwin.close(fd)
+                    failedCount += 1
+                    lastError = POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO).localizedDescription
+                    continue
+                }
+                let childNames = enumerateDirectoryNames(from: dirStream)
                 if childNames.isEmpty {
                     staleCount += 1
                     continue
                 }
+
+                var cancelledInLoop = false
+                var swappedInLoop = false
                 for name in childNames {
-                    if Task.isCancelled { break }
+                    if Task.isCancelled {
+                        cancelledInLoop = true
+                        break
+                    }
+                    guard isUnchangedNonSymlinkDirectory(at: target.url, matching: openedStat) else {
+                        staleCount += 1
+                        swappedInLoop = true
+                        break
+                    }
                     let childURL = target.url.appendingPathComponent(name)
                     guard ProtectedPathGuard.validateForTrash(
                         url: childURL,
-                        scope: .catalogRule(allowedParents: [target.url]),
+                        scope: .catalogRule(allowedParents: [resolvedTargetURL]),
                         homeURL: homeURL
                     ) else {
                         staleCount += 1
                         continue
+                    }
+                    guard isUnchangedNonSymlinkDirectory(at: target.url, matching: openedStat) else {
+                        staleCount += 1
+                        swappedInLoop = true
+                        break
                     }
                     do {
                         _ = try await trash.moveToTrash(childURL)
@@ -418,6 +487,32 @@ actor DiskCleanupExecutor {
                             lastError = error.localizedDescription
                         }
                     }
+                }
+                if cancelledInLoop || Task.isCancelled {
+                    return StudioCleanupItemResult(
+                        id: task.id,
+                        title: task.title,
+                        outcome: trashedCount > 0 ? .partial : .cancelled,
+                        reclaimedBytesEstimate: trashedCount > 0 ? task.estimatedBytes : 0,
+                        trashedCount: trashedCount,
+                        exitCode: nil,
+                        duration: max(0, ProcessInfo.processInfo.systemUptime - startedAt),
+                        logLines: [],
+                        errorMessage: lastError
+                    )
+                }
+                if swappedInLoop {
+                    return StudioCleanupItemResult(
+                        id: task.id,
+                        title: task.title,
+                        outcome: trashedCount > 0 ? .partial : .stale,
+                        reclaimedBytesEstimate: trashedCount > 0 ? task.estimatedBytes : 0,
+                        trashedCount: trashedCount,
+                        exitCode: nil,
+                        duration: max(0, ProcessInfo.processInfo.systemUptime - startedAt),
+                        logLines: [],
+                        errorMessage: lastError
+                    )
                 }
             } else {
                 do {
@@ -504,6 +599,10 @@ actor DiskCleanupExecutor {
             }
         }
 
+        if Task.isCancelled && outcome == .failed && exitCode == nil {
+            outcome = .cancelled
+        }
+
         let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startedAt)
         return StudioCleanupItemResult(
             id: task.id,
@@ -516,6 +615,36 @@ actor DiskCleanupExecutor {
             logLines: logs,
             errorMessage: errorMessage
         )
+    }
+
+    /// Re-`lstat`s `url` and verifies it is still a real non-symlink directory with the exact same `(st_dev, st_ino)`.
+    private func isUnchangedNonSymlinkDirectory(at url: URL, matching expected: stat) -> Bool {
+        guard let latest = try? LocalDiskReadAdapter.readStat(at: url),
+              LocalDiskReadAdapter.kind(from: latest) == .directory,
+              latest.st_dev == expected.st_dev,
+              latest.st_ino == expected.st_ino else {
+            return false
+        }
+        return true
+    }
+
+    /// Reads direct entry names from an already-opened `DIR*` stream (closing it via `closedir`), skipping `.` and `..`.
+    private func enumerateDirectoryNames(from dirStream: UnsafeMutablePointer<DIR>) -> [String] {
+        defer { Darwin.closedir(dirStream) }
+        var names: [String] = []
+        while let entryPtr = Darwin.readdir(dirStream) {
+            let nameLen = Int(entryPtr.pointee.d_namlen)
+            let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { tuplePtr in
+                tuplePtr.withMemoryRebound(to: CChar.self, capacity: nameLen + 1) { cStr in
+                    String(cString: cStr)
+                }
+            }
+            if name == "." || name == ".." || name.isEmpty {
+                continue
+            }
+            names.append(name)
+        }
+        return names
     }
 
     private func recordStudioLedger(_ result: StudioCleanupItemResult, planID: UUID) async {

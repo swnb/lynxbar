@@ -109,6 +109,8 @@ final class FastDiskScannerTests: XCTestCase {
         let treeResult = try XCTUnwrap(completed)
         XCTAssertEqual(treeResult.rootNode.allocatedBytes, singleFileAllocated)
         XCTAssertEqual(treeResult.largeFiles.count, 1)
+        // Two child directories ("a", "b") + one deduplicated regular file = 3 items (not 4).
+        XCTAssertEqual(treeResult.rootNode.itemCount, 3)
     }
 
     func testSymlinksAreNotFollowedAndDoNotCycle() async throws {

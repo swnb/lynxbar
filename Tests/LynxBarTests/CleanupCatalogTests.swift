@@ -320,4 +320,222 @@ final class CleanupCatalogTests: XCTestCase {
         XCTAssertEqual(reloaded.diskCleanupWhitelistPaths, settings.diskCleanupWhitelistPaths)
         XCTAssertEqual(reloaded.diskCleanupWorkspaceRoots, ["/tmp/projects", "/tmp/code"])
     }
+
+    func testProtectedPathGuardRejectsSymlinkedScopeBasesNewProtectedPathsAndStrictUninstallScope() throws {
+        let mockHome = try makeTempDir("hardened-guard")
+        let extraProtected: [URL] = [
+            mockHome.appendingPathComponent("Library/Group Containers"),
+            mockHome.appendingPathComponent("Library/Accounts/Accounts4.sqlite"),
+            mockHome.appendingPathComponent("Library/Cookies/Cookies.binarycookies"),
+            mockHome.appendingPathComponent("Library/Passwords/db"),
+            mockHome.appendingPathComponent("Library/Application Support/AddressBook/Sources"),
+            mockHome.appendingPathComponent("Library/Application Support/MobileSync/Backup"),
+            mockHome.appendingPathComponent("Library/Application Support/CloudDocs/session"),
+            URL(fileURLWithPath: "/Library/Keychains/System.keychain"),
+            URL(fileURLWithPath: "/Library/Security/PolicyBanner.rtf"),
+            URL(fileURLWithPath: "/Library/LaunchDaemons/com.example.plist"),
+            URL(fileURLWithPath: "/Library/LaunchAgents/com.example.plist"),
+            URL(fileURLWithPath: "/Library/Extensions/Driver.kext"),
+            URL(fileURLWithPath: "/Library/Application Support/com.apple.TCC/TCC.db"),
+            URL(fileURLWithPath: "/private/var/db/dslocal"),
+            URL(fileURLWithPath: "/private/var/vm/swapfile0"),
+            URL(fileURLWithPath: "/private/var/root/.profile"),
+            URL(fileURLWithPath: "/private/var/protected/data"),
+            URL(fileURLWithPath: "/Users/otheruser/Documents/private.txt"),
+        ]
+        for url in extraProtected {
+            XCTAssertTrue(
+                ProtectedPathGuard.isProtectedPath(url, homeURL: mockHome),
+                "Expected protected guard to reject \(url.path)"
+            )
+        }
+
+        // Other-user home guard still allows current user's own non-protected paths.
+        let aliceHome = URL(fileURLWithPath: "/Users/alice", isDirectory: true)
+        XCTAssertFalse(
+            ProtectedPathGuard.isProtectedPath(
+                URL(fileURLWithPath: "/Users/alice/Downloads/archive.zip"),
+                homeURL: aliceHome
+            )
+        )
+        XCTAssertTrue(
+            ProtectedPathGuard.isProtectedPath(
+                URL(fileURLWithPath: "/Users/alice2/Downloads/archive.zip"),
+                homeURL: aliceHome
+            )
+        )
+
+        // Abbreviated path helper handles home root itself and descendants.
+        XCTAssertEqual(ProtectedPathGuard.abbreviatedPath(mockHome.path, homeURL: mockHome), "~")
+        XCTAssertEqual(
+            ProtectedPathGuard.abbreviatedPath(
+                mockHome.appendingPathComponent("Library/Caches").path,
+                homeURL: mockHome
+            ),
+            "~/Library/Caches"
+        )
+
+        // Symlinked scope bases must be rejected (never silently followed via realpath).
+        let realWorkspace = mockHome.appendingPathComponent("RealWorkspace", isDirectory: true)
+        let artifact = realWorkspace.appendingPathComponent("proj/node_modules", isDirectory: true)
+        try writeFile(at: artifact.appendingPathComponent("pkg.js"))
+
+        let symlinkedWorkspace = mockHome.appendingPathComponent("LinkedWorkspace")
+        try FileManager.default.createSymbolicLink(at: symlinkedWorkspace, withDestinationURL: realWorkspace)
+
+        XCTAssertFalse(
+            ProtectedPathGuard.validateForTrash(
+                url: artifact,
+                scope: .projectArtifact(workspaceRoot: symlinkedWorkspace),
+                homeURL: mockHome
+            ),
+            "Symlinked workspaceRoot must be rejected"
+        )
+        XCTAssertFalse(
+            ProtectedPathGuard.validateForTrash(
+                url: artifact,
+                scope: .analyzeSelection(scanRoot: symlinkedWorkspace),
+                homeURL: mockHome
+            ),
+            "Symlinked analyze scanRoot must be rejected"
+        )
+        XCTAssertFalse(
+            ProtectedPathGuard.validateForTrash(
+                url: artifact,
+                scope: .catalogRule(allowedParents: [symlinkedWorkspace]),
+                homeURL: mockHome
+            ),
+            "Symlinked catalog allowedParent must be rejected"
+        )
+
+        // Internal symlink ancestor pointing elsewhere inside the same scope must also be rejected.
+        let internalLink = realWorkspace.appendingPathComponent("proj-alias")
+        try FileManager.default.createSymbolicLink(
+            at: internalLink,
+            withDestinationURL: realWorkspace.appendingPathComponent("proj", isDirectory: true)
+        )
+        XCTAssertFalse(
+            ProtectedPathGuard.validateForTrash(
+                url: internalLink.appendingPathComponent("node_modules"),
+                scope: .projectArtifact(workspaceRoot: realWorkspace),
+                homeURL: mockHome
+            ),
+            "Target traversed via an internal symlink ancestor must be rejected"
+        )
+
+        // Strict .appUninstall scope binding: rejects unrelated ~/Library items, generic names, and traversal bundleIDs.
+        let appsDir = mockHome.appendingPathComponent("Applications", isDirectory: true)
+        let appBundle = appsDir.appendingPathComponent("WidgetTool.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appBundle, withIntermediateDirectories: true)
+
+        let ownPrefs = mockHome.appendingPathComponent("Library/Preferences/com.acme.widgettool.plist")
+        let otherPrefs = mockHome.appendingPathComponent("Library/Preferences/com.other.secret.plist")
+        let ownSupport = mockHome.appendingPathComponent("Library/Application Support/WidgetTool", isDirectory: true)
+        let googleSupport = mockHome.appendingPathComponent("Library/Application Support/Google", isDirectory: true)
+        try writeFile(at: ownPrefs)
+        try writeFile(at: otherPrefs)
+        try writeFile(at: ownSupport.appendingPathComponent("data.db"))
+        try writeFile(at: googleSupport.appendingPathComponent("chrome.db"))
+
+        let validScope = TrashValidationScope.appUninstall(
+            bundleURL: appBundle,
+            bundleID: "com.acme.widgettool",
+            appDisplayName: "WidgetTool"
+        )
+        XCTAssertTrue(ProtectedPathGuard.validateForTrash(url: appBundle, scope: validScope, homeURL: mockHome))
+        XCTAssertTrue(ProtectedPathGuard.validateForTrash(url: ownPrefs, scope: validScope, homeURL: mockHome))
+        XCTAssertTrue(ProtectedPathGuard.validateForTrash(url: ownSupport, scope: validScope, homeURL: mockHome))
+        XCTAssertFalse(
+            ProtectedPathGuard.validateForTrash(url: otherPrefs, scope: validScope, homeURL: mockHome),
+            "Unrelated ~/Library/Preferences plist must never validate under another app's uninstall scope"
+        )
+        XCTAssertFalse(
+            ProtectedPathGuard.validateForTrash(
+                url: googleSupport,
+                scope: .appUninstall(bundleURL: appBundle, bundleID: "com.acme.widgettool", appDisplayName: "Google"),
+                homeURL: mockHome
+            ),
+            "Generic display names like Google must never match ~/Library/Application Support"
+        )
+        XCTAssertFalse(
+            ProtectedPathGuard.validateForTrash(
+                url: ownPrefs,
+                scope: .appUninstall(bundleURL: appBundle, bundleID: "../../.ssh", appDisplayName: "WidgetTool"),
+                homeURL: mockHome
+            ),
+            "Traversal CFBundleIdentifier must be rejected"
+        )
+        XCTAssertFalse(
+            ProtectedPathGuard.validateForTrash(
+                url: appBundle,
+                scope: .appUninstall(bundleURL: appBundle, bundleID: "com.apple.Safari", appDisplayName: "Safari"),
+                homeURL: mockHome
+            ),
+            "Apple bundle identifier must be rejected"
+        )
+    }
+
+    func testCleanDiscoveryDeduplicatesYarnMatchesRunningAppNamesAndPurgeDetectsDeepActiveSources() async throws {
+        let mockHome = try makeTempDir("catalog-hardening")
+        try writeFile(
+            at: mockHome.appendingPathComponent("Library/Caches/Yarn/v6/pkg.tgz"),
+            byteCount: 16_384
+        )
+        try writeFile(
+            at: mockHome.appendingPathComponent("Library/Caches/Slack/cache.dat"),
+            byteCount: 16_384
+        )
+        try writeFile(
+            at: mockHome.appendingPathComponent("Library/Application Support/Cursor/Cache/entry.dat"),
+            byteCount: 16_384
+        )
+        try writeFile(
+            at: mockHome.appendingPathComponent("Library/Caches/IdleHelper/cache.dat"),
+            byteCount: 16_384
+        )
+
+        let catalog = CleanupCatalog(
+            homeURL: mockHome,
+            scanner: FastDiskScanner(maxConcurrency: 2),
+            minimumCandidateBytes: 1
+        )
+        let probes = CleanToolProbeSnapshot(yarnAvailable: true)
+        let cleanResult = await catalog.discoverCleanCandidates(
+            runningBundleIDs: [],
+            runningAppNames: ["Slack", "Cursor"],
+            toolProbes: probes
+        )
+        let cleanIDs = cleanResult.items.map(\.id)
+        XCTAssertTrue(cleanIDs.contains("clean:yarn-cache"))
+        XCTAssertFalse(cleanIDs.contains("clean:cache:Yarn"), "Yarn must not be duplicated in generic caches")
+        XCTAssertFalse(cleanIDs.contains("clean:cache:Slack"), "Running app name must filter generic cache")
+        XCTAssertFalse(cleanIDs.contains("clean:cursor-cache"), "Running app name must filter browser/editor rule")
+        XCTAssertTrue(cleanIDs.contains("clean:cache:IdleHelper"))
+
+        // Deep Java/Gradle source tree (depth 6) modified 1 day ago must still be flagged as active (<7d).
+        let workspace = mockHome.appendingPathComponent("JavaProjects", isDirectory: true)
+        let now = Date()
+        let dormantDate = now.addingTimeInterval(-30 * 86_400)
+        let recentDate = now.addingTimeInterval(-1 * 86_400)
+        let gradleProj = workspace.appendingPathComponent("enterprise-service", isDirectory: true)
+        try writeFile(at: gradleProj.appendingPathComponent("build.gradle"), byteCount: 128, modifiedAt: dormantDate)
+        try writeFile(at: gradleProj.appendingPathComponent("build/classes/Main.class"), byteCount: 8_192, modifiedAt: dormantDate)
+        try writeFile(
+            at: gradleProj.appendingPathComponent("src/main/java/com/acme/service/Main.java"),
+            byteCount: 256,
+            modifiedAt: recentDate
+        )
+
+        let purgeResult = await catalog.discoverProjectArtifacts(
+            workspaceRoots: [workspace],
+            activeThresholdDays: 7,
+            now: now
+        )
+        let serviceItem = try XCTUnwrap(purgeResult.items.first { $0.title == "enterprise-service" })
+        XCTAssertTrue(
+            serviceItem.isProtectedActive,
+            "Source modification at depth 6 must protect active project from bulk dormant selection"
+        )
+        XCTAssertFalse(serviceItem.isEligibleForBulkSafeSelect)
+    }
 }

@@ -204,12 +204,20 @@ struct LocalDiskReadAdapter: DiskDirectoryReading {
 
     static func readStat(at url: URL) throws -> stat {
         var info = stat()
-        let result = url.withUnsafeFileSystemRepresentation { path in
-            guard let path else { return Int32(-1) }
-            return Darwin.lstat(path, &info)
+        var statErrno: Int32 = 0
+        let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                statErrno = EINVAL
+                return -1
+            }
+            let rc = Darwin.lstat(path, &info)
+            if rc != 0 {
+                statErrno = errno
+            }
+            return rc
         }
         guard result == 0 else {
-            if let code = POSIXErrorCode(rawValue: errno) {
+            if let code = POSIXErrorCode(rawValue: statErrno) {
                 throw POSIXError(code)
             }
             throw DiskCleanupError.sourceUnavailable

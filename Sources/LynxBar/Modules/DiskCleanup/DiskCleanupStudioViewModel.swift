@@ -1152,7 +1152,11 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             if selectedUninstallURLs.contains(app.bundleURL) {
                 targets.append(StudioTrashTarget(
                     url: app.bundleURL,
-                    scope: .appUninstall(bundleURL: app.bundleURL),
+                    scope: .appUninstall(
+                        bundleURL: app.bundleURL,
+                        bundleID: app.bundleID,
+                        appDisplayName: app.displayName
+                    ),
                     kind: .appBundleAndLeftovers,
                     expectedIdentity: currentIdentity(at: app.bundleURL)
                 ))
@@ -1161,7 +1165,11 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             for item in app.relatedItems where selectedUninstallURLs.contains(item.url) {
                 targets.append(StudioTrashTarget(
                     url: item.url,
-                    scope: .appUninstall(bundleURL: app.bundleURL),
+                    scope: .appUninstall(
+                        bundleURL: app.bundleURL,
+                        bundleID: app.bundleID,
+                        appDisplayName: app.displayName
+                    ),
                     kind: .appBundleAndLeftovers,
                     expectedIdentity: currentIdentity(at: item.url)
                 ))
