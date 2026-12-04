@@ -322,6 +322,27 @@ struct SettingsView: View {
                     Divider().overlay(Theme.divider)
 
                     SettingsValueRow(
+                        systemName: "waveform.path.ecg",
+                        color: Theme.disk,
+                        title: "Disk activity history",
+                        detail: "Physical disk I/O totals while closed"
+                    ) {
+                        Picker(
+                            "Disk activity history interval",
+                            selection: $settings.diskActivityBackgroundInterval
+                        ) {
+                            ForEach(Settings.diskActivityBackgroundIntervals) { interval in
+                                Text(LocalizedStringKey(interval.shortLabelKey))
+                                    .tag(interval)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 116)
+                    }
+
+                    Divider().overlay(Theme.divider)
+
+                    SettingsValueRow(
                         systemName: "network",
                         color: Theme.networkInput,
                         title: "Public IP refresh",

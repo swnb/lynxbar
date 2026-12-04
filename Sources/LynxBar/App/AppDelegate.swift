@@ -127,7 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
     }
 
     /// 把「谁还需要这个模块」的 0↔1 边沿路由到对应 ViewModel 的
-    /// start/stop。双速模块（GPU / Battery）由 `handleSamplingModeChange` 驱动；
+    /// start/stop。双速模块（GPU / Battery / Process / Disk Activity）由 `handleSamplingModeChange` 驱动；
     /// `networkProcessAttribution` 路由到 `NetworkViewModel` 的独立归因控制。
     private func handleDemandChange(module: MonitoringModule, isDemanded: Bool) {
         switch module {
@@ -137,13 +137,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             isDemanded ? memory.startSampling() : memory.stopSampling()
         case .disk:
             isDemanded ? disk.startSampling() : disk.stopSampling()
-        case .diskActivity:
-            isDemanded ? disk.startActivitySampling() : disk.stopActivitySampling()
         case .diskProcessAttribution:
             isDemanded ? disk.startProcessAttribution() : disk.stopProcessAttribution()
         case .network:
             isDemanded ? network.startSampling() : network.stopSampling()
-        case .gpu, .battery, .process:
+        case .gpu, .battery, .process, .diskActivity:
             break
         case .networkProcessAttribution:
             isDemanded ? network.startAttribution() : network.stopAttribution()
@@ -158,7 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         }
     }
 
-    /// 将双速模块（Battery / GPU / Process）在 `.stopped` / `.scheduled` / `.live` 间的档位切换路由至对应 ViewModel。
+    /// 将双速模块（Battery / GPU / Process / Disk Activity）在 `.stopped` / `.scheduled` / `.live` 间的档位切换路由至对应 ViewModel。
     private func handleSamplingModeChange(module: MonitoringModule, mode: SamplingMode) {
         switch module {
         case .gpu:
@@ -167,6 +165,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
             battery.setSamplingMode(mode)
         case .process:
             process.setSamplingMode(mode)
+        case .diskActivity:
+            disk.setActivitySamplingMode(mode)
         default:
             break
         }
@@ -603,6 +603,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
         cpu.stopSampling()
         memory.stopSampling()
         disk.stopSampling()
+        disk.stopActivitySampling()
+        disk.stopProcessAttribution()
         network.stopSampling()
         gpu.stopSampling()
         battery.stopPowerSourceNotifications()

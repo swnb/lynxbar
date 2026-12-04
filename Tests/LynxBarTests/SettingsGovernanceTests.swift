@@ -125,6 +125,7 @@ final class SettingsGovernanceTests: XCTestCase {
         settings.batteryBackgroundRefreshInterval = .fifteenMinutes
         settings.gpuBackgroundRefreshInterval = .fifteenMinutes
         settings.cpuAttributionInterval = .off
+        settings.diskActivityBackgroundInterval = .off
         settings.processTopN = 20
         settings.appearanceMode = .dark
         settings.launchAtLogin = true
@@ -157,6 +158,7 @@ final class SettingsGovernanceTests: XCTestCase {
         XCTAssertEqual(reloaded.batteryBackgroundRefreshInterval, ScheduledRefreshModule.battery.defaultInterval)
         XCTAssertEqual(reloaded.gpuBackgroundRefreshInterval, ScheduledRefreshModule.gpu.defaultInterval)
         XCTAssertEqual(reloaded.cpuAttributionInterval, ScheduledRefreshModule.cpuAttribution.defaultInterval)
+        XCTAssertEqual(reloaded.diskActivityBackgroundInterval, ScheduledRefreshModule.diskActivity.defaultInterval)
         XCTAssertEqual(reloaded.processTopN, 10)
         XCTAssertEqual(reloaded.appearanceMode, .system)
         XCTAssertFalse(reloaded.launchAtLogin)
@@ -399,6 +401,7 @@ final class SettingsGovernanceTests: XCTestCase {
         XCTAssertTrue(network.downRecentHistory.points.isEmpty)
         XCTAssertTrue(network.upRecentHistory.points.isEmpty)
         XCTAssertTrue(disk.historyResult.points.isEmpty)
+        XCTAssertNil(disk.capacityDeltaBytes)
         XCTAssertTrue(disk.readHistoryResult.points.isEmpty)
         XCTAssertTrue(disk.writeHistoryResult.points.isEmpty)
         XCTAssertTrue(gpu.historyResult.points.isEmpty)
