@@ -254,10 +254,11 @@ struct NetworkSeriesLegend: View {
 /// 磁盘读写双线图例，与 `DualRateChartStyle.disk` 共享同一组色彩与辅助功能语义。
 struct DiskActivitySeriesLegend: View {
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             NetworkSeriesLegendItem(label: "Read", color: Theme.diskRead)
             NetworkSeriesLegendItem(label: "Write", color: Theme.diskWrite)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Disk activity direction styles")
         .accessibilityValue("Read uses teal solid; write uses amber solid")
@@ -277,6 +278,8 @@ private struct NetworkSeriesLegendItem: View {
             Text(LocalizedStringKey(label))
                 .font(Theme.Font.micro)
                 .foregroundStyle(Theme.secondaryInk)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 }

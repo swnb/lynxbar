@@ -83,6 +83,7 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
     private var cadenceCancellable: AnyCancellable?
     private var isRunning = false
     private var samplingGeneration: UInt64 = 0
+    private var capacityClearGeneration: UInt64 = 0
     private var capacityRangeGeneration: UInt64 = 0
     private var capacityQuerySequence: UInt64 = 0
     private var lastCommittedCapacityQuerySequence: UInt64 = 0
@@ -215,6 +216,7 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
             }
         }
 
+        let clearGenBeforeSample = capacityClearGeneration
         let next = await sampler()
         guard !Task.isCancelled, generation == samplingGeneration else {
             return
@@ -228,16 +230,23 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         }
 
         let timestamp = now()
-        await historyStore.record(
-            .diskCapacityUsage,
-            value: next.usage,
-            at: timestamp
-        )
-        await historyStore.record(
-            .diskCapacityUsedBytes,
-            value: Double(next.totalUsed),
-            at: timestamp
-        )
+        if capacityClearGeneration == clearGenBeforeSample {
+            await historyStore.record(
+                .diskCapacityUsage,
+                value: next.usage,
+                at: timestamp
+            )
+        }
+        guard !Task.isCancelled, generation == samplingGeneration else {
+            return
+        }
+        if capacityClearGeneration == clearGenBeforeSample {
+            await historyStore.record(
+                .diskCapacityUsedBytes,
+                value: Double(next.totalUsed),
+                at: timestamp
+            )
+        }
         guard !Task.isCancelled, generation == samplingGeneration else {
             return
         }
@@ -369,8 +378,9 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         updateRefreshingState()
     }
 
-    /// 响应 Settings 清空本地历史，立即重置磁盘容量、净变化、读写活动趋势与窗口累计读写汇总，并阻止清空前在途查询/采样回写。
+    /// 响应 Settings 清空本地历史，立即重置磁盘容量、净变化、读写活动趋势、计数器基线与窗口累计读写汇总，并阻止清空前在途查询/采样回写。
     func clearHistoryState() {
+        capacityClearGeneration &+= 1
         capacityRangeGeneration &+= 1
         capacityQuerySequence &+= 1
         lastCommittedCapacityQuerySequence = capacityQuerySequence
@@ -378,6 +388,9 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
         activityRangeGeneration &+= 1
         activityQuerySequence &+= 1
         lastCommittedActivityQuerySequence = activityQuerySequence
+        previousDiskCounters = [:]
+        previousDiskCounterAt = nil
+        lastActivityStepInterval = nil
         historyResult = .empty(selectedRange)
         capacityDeltaBytes = nil
         readHistoryResult = .empty(selectedActivityRange)
@@ -638,16 +651,24 @@ final class DiskViewModel: ObservableObject, DemandDrivenModule, ScheduledWakeRe
                 if let delta = evaluation.transferDelta {
                     await historyStore.recordDiskTransfer(delta)
                 }
-                await historyStore.record(
-                    .diskRead,
-                    value: evaluation.snapshot.readBytesPerSecond,
-                    at: timestamp
-                )
-                await historyStore.record(
-                    .diskWrite,
-                    value: evaluation.snapshot.writeBytesPerSecond,
-                    at: timestamp
-                )
+                if !Task.isCancelled,
+                   generation == activityGeneration,
+                   activityClearGeneration == clearGenBeforeSample {
+                    await historyStore.record(
+                        .diskRead,
+                        value: evaluation.snapshot.readBytesPerSecond,
+                        at: timestamp
+                    )
+                }
+                if !Task.isCancelled,
+                   generation == activityGeneration,
+                   activityClearGeneration == clearGenBeforeSample {
+                    await historyStore.record(
+                        .diskWrite,
+                        value: evaluation.snapshot.writeBytesPerSecond,
+                        at: timestamp
+                    )
+                }
             }
         case .unavailable:
             previousDiskCounters = [:]

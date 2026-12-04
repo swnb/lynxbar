@@ -11,15 +11,24 @@ enum DiskPanelPresentation {
     /// 忽略小于 1 MiB 的微小文件系统抖动，避免容量净变化标签在正常静息状态下频繁闪烁。
     static let minimumSignificantDeltaBytes: Int64 = 1_048_576
 
-    /// 仅当存在多个可浏览卷、唯一可见卷并非主卷，或唯一卷为外接可弹出卷时，才展示底部「已挂载卷」卡片。
+    /// 返回除主卷之外的其余可浏览卷；主卷已由顶部 `primaryCapacityCard` 展示，底部卷列表不再重复渲染主卷。
+    static func secondaryVolumes(
+        from visibleVolumes: [DiskVolume],
+        primary: DiskVolume?
+    ) -> [DiskVolume] {
+        guard let primary else { return visibleVolumes }
+        return visibleVolumes.filter { $0.id != primary.id }
+    }
+
+    /// 仅当存在主卷之外的其他挂载卷（或唯一卷本身与主卷不同/可弹出）时，才展示底部「已挂载卷」卡片。
     static func shouldShowMountedVolumesCard(
         visibleVolumes: [DiskVolume],
         primary: DiskVolume?
     ) -> Bool {
-        guard !visibleVolumes.isEmpty else { return false }
-        if visibleVolumes.count > 1 { return true }
-        guard let only = visibleVolumes.first, let primary else { return true }
-        return only.id != primary.id || only.isEjectable
+        if !secondaryVolumes(from: visibleVolumes, primary: primary).isEmpty {
+            return true
+        }
+        return visibleVolumes.count == 1 && visibleVolumes[0].isEjectable
     }
 
     /// 将选定容量趋势窗口内已用空间的净变化格式化为带符号紧凑字节文案（`+2.4 GB` / `−1.8 GB` / `0 B`）。
@@ -80,6 +89,16 @@ struct DiskPanelView: View {
     private var visibleVolumes: [DiskVolume] {
         let browsable = viewModel.snapshot.volumes.filter(\.isBrowsable)
         return browsable.isEmpty ? viewModel.snapshot.volumes : browsable
+    }
+    private var secondaryVolumes: [DiskVolume] {
+        let others = DiskPanelPresentation.secondaryVolumes(
+            from: visibleVolumes,
+            primary: primary
+        )
+        if !others.isEmpty {
+            return others
+        }
+        return visibleVolumes.count == 1 && visibleVolumes[0].isEjectable ? visibleVolumes : []
     }
     private var showsMountedVolumesCard: Bool {
         DiskPanelPresentation.shouldShowMountedVolumesCard(
@@ -209,10 +228,8 @@ struct DiskPanelView: View {
                                 Text(primary.name)
                                     .font(Theme.Font.body.weight(.semibold))
                                     .lineLimit(1)
-                                if !showsMountedVolumesCard {
-                                    PrimaryVolumeRevealButton(volumeName: primary.name) {
-                                        DiskVolumeActions.revealInFinder(mountPoint: primary.mountPoint)
-                                    }
+                                PrimaryVolumeRevealButton(volumeName: primary.name) {
+                                    DiskVolumeActions.revealInFinder(mountPoint: primary.mountPoint)
                                 }
                             }
                             HStack(spacing: 5) {
@@ -415,7 +432,7 @@ struct DiskPanelView: View {
     // MARK: - 已挂载卷列表（自动隐藏内核 `MNT_DONTBROWSE` 系统分区，支持 Finder 显示与外接卷安全弹出）
 
     private var mountedVolumesCard: some View {
-        let volumes = visibleVolumes
+        let volumes = secondaryVolumes
         return V2Card {
             VStack(alignment: .leading, spacing: 0) {
                 IconSectionHeader(

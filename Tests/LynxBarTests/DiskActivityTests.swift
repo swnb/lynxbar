@@ -751,6 +751,124 @@ final class DiskActivityTests: XCTestCase {
         XCTAssertEqual(dayTotals.writeBytes, 20_000)
         XCTAssertEqual(dayTotals.readCoveredDuration, 60, accuracy: 0.001)
     }
+
+    @MainActor
+    func testClearHistoryStateResetsScheduledBaselineSoPreClearBytesCannotResurrect() async {
+        let suiteName = "LynxBarTests.DiskActivityClearBaseline.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        settings.diskActivityBackgroundInterval = .oneMinute
+
+        let store = MetricHistoryStore(fileURL: nil)
+        let clockBox = LockedBox(anchor)
+        let tickBox = LockedBox(0)
+        let gateBox = LockedBox<CheckedContinuation<Void, Error>?>(nil)
+
+        let counters: [DiskActivityProvider.RawDiskCounter] = [
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 1_000,
+                writeBytes: 2_000,
+                readOperations: 10,
+                writeOperations: 20
+            ),
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 501_000,
+                writeBytes: 602_000,
+                readOperations: 510,
+                writeOperations: 620
+            ),
+            DiskActivityProvider.RawDiskCounter(
+                bsdName: "disk0",
+                name: "APPLE SSD",
+                isInternal: true,
+                readBytes: 511_000,
+                writeBytes: 622_000,
+                readOperations: 560,
+                writeOperations: 680
+            ),
+        ]
+
+        let viewModel = DiskViewModel(
+            settings: settings,
+            historyStore: store,
+            activitySampler: {
+                let idx = tickBox.withLock { value -> Int in
+                    let cur = value
+                    value += 1
+                    return min(cur, counters.count - 1)
+                }
+                return .success([counters[idx]])
+            },
+            processSampler: { .success([]) },
+            sleeper: { _ in
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        gateBox.withLock { $0 = continuation }
+                    }
+                } onCancel: {
+                    let pending = gateBox.withLock { current -> CheckedContinuation<Void, Error>? in
+                        let next = current
+                        current = nil
+                        return next
+                    }
+                    pending?.resume(throwing: CancellationError())
+                }
+            },
+            now: { clockBox.withLock { $0 } },
+            nameCache: ProcessDisplayNameCache(resolve: { _ in nil })
+        )
+        defer { viewModel.stopActivitySampling() }
+
+        func resumeNextTick(advanceBy seconds: TimeInterval) {
+            clockBox.withLock { $0 = $0.addingTimeInterval(seconds) }
+            let pending = gateBox.withLock { current -> CheckedContinuation<Void, Error>? in
+                let next = current
+                current = nil
+                return next
+            }
+            pending?.resume()
+        }
+
+        viewModel.setActivitySamplingMode(.scheduled)
+        for _ in 0..<200 where gateBox.withLock({ $0 }) == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(tickBox.withLock { $0 }, 1)
+
+        // 清空本地历史后，下一次后台采样必须重建基线而非把清空前 500 KB / 600 KB 写回历史桶。
+        try? await store.clearAll()
+        viewModel.clearHistoryState()
+
+        resumeNextTick(advanceBy: 60)
+        for _ in 0..<200 where tickBox.withLock({ $0 }) < 2 || gateBox.withLock({ $0 }) == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        XCTAssertEqual(viewModel.activitySnapshot.availability, .collecting)
+        let afterRebuild = await store.queryDiskTransfers(range: .hour, now: clockBox.withLock { $0 })
+        XCTAssertNil(afterRebuild.readBytes)
+        XCTAssertNil(afterRebuild.writeBytes)
+
+        // 再过 60s 的合法新增量应正常记入，仅包含 10 KB / 20 KB。
+        resumeNextTick(advanceBy: 60)
+        for _ in 0..<200 where tickBox.withLock({ $0 }) < 3 || gateBox.withLock({ $0 }) == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        try? await Task.sleep(for: .milliseconds(25))
+
+        let postClearTotals = await store.queryDiskTransfers(range: .hour, now: clockBox.withLock { $0 })
+        XCTAssertEqual(postClearTotals.readBytes, 10_000)
+        XCTAssertEqual(postClearTotals.writeBytes, 20_000)
+        XCTAssertEqual(postClearTotals.readCoveredDuration, 60, accuracy: 0.001)
+    }
 }
 
 private final class LockedBox<Value>: @unchecked Sendable {

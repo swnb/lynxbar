@@ -400,6 +400,19 @@ final class DiskRedesignTests: XCTestCase {
                 primary: primaryRoot
             )
         )
+        XCTAssertEqual(
+            DiskPanelPresentation.secondaryVolumes(
+                from: [primaryRoot, externalSSD],
+                primary: primaryRoot
+            ).map(\.mountPoint),
+            ["/Volumes/Backup SSD"]
+        )
+        XCTAssertTrue(
+            DiskPanelPresentation.secondaryVolumes(
+                from: [primaryRoot],
+                primary: primaryRoot
+            ).isEmpty
+        )
         XCTAssertTrue(
             DiskPanelPresentation.shouldShowMountedVolumesCard(
                 visibleVolumes: [externalSSD],
