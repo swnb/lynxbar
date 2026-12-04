@@ -908,7 +908,6 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         capacityVerification = nil
         isExecuting = true
         showExecutionOverlay = true
-        executionMode = plan.mode
 
         liveTaskStates = plan.tasks.map { task in
             let isCmd: Bool
@@ -1005,8 +1004,6 @@ final class DiskCleanupStudioViewModel: ObservableObject {
     }
 
     // MARK: - Private Helpers
-
-    private var executionMode: DiskCleanupMode?
 
     private func applyExecutionEvent(_ event: StudioTaskExecutionEvent) {
         switch event {

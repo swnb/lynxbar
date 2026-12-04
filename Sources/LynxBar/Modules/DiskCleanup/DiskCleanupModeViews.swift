@@ -84,7 +84,7 @@ struct CleanModeView: View {
                     }
 
                     if !safeEligible.isEmpty {
-                        Button(allSafeSelected ? "Clear safe" : "Select safe") {
+                        Button(LocalizedStringKey(allSafeSelected ? "Clear safe" : "Select safe")) {
                             viewModel.toggleSelectSafeItems(inGroup: group)
                         }
                         .buttonStyle(.plain)
@@ -531,21 +531,20 @@ struct AnalyzeModeView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
 
-            if viewModel.analyzeSubView == .tree && !viewModel.analyzeBreadcrumbs.isEmpty {
+            if viewModel.analyzeSubView == .tree && viewModel.analyzeBreadcrumbs.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 3) {
-                        ForEach(Array(viewModel.analyzeBreadcrumbs.enumerated()), id: \.element.id) { idx, crumb in
-                            if idx > 0 {
-                                Image(systemName: "chevron.right")
-                                    .font(Theme.Font.micro)
-                                    .foregroundStyle(Theme.mutedInk)
-                            }
+                        let subCrumbs = Array(viewModel.analyzeBreadcrumbs.dropFirst())
+                        ForEach(Array(subCrumbs.enumerated()), id: \.element.id) { idx, crumb in
+                            Image(systemName: "chevron.right")
+                                .font(Theme.Font.micro)
+                                .foregroundStyle(Theme.mutedInk)
                             Button(crumb.name) {
                                 viewModel.selectAnalyzeBreadcrumb(crumb)
                             }
                             .buttonStyle(.plain)
-                            .font(Theme.Font.micro.weight(idx == viewModel.analyzeBreadcrumbs.count - 1 ? .semibold : .regular))
-                            .foregroundStyle(idx == viewModel.analyzeBreadcrumbs.count - 1 ? Theme.ink : Theme.secondaryInk)
+                            .font(Theme.Font.micro.weight(idx == subCrumbs.count - 1 ? .semibold : .regular))
+                            .foregroundStyle(idx == subCrumbs.count - 1 ? Theme.ink : Theme.secondaryInk)
                         }
                     }
                 }
@@ -1073,7 +1072,7 @@ private struct UninstallItemRow: View {
                     Text(title)
                         .font(Theme.Font.subheadline.weight(.medium))
                         .lineLimit(1)
-                    Text(category)
+                    Text(LocalizedStringKey(category))
                         .font(Theme.Font.micro)
                         .foregroundStyle(Theme.secondaryInk)
                         .padding(.horizontal, 5)

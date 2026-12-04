@@ -402,7 +402,13 @@ private struct StudioConfirmationSheet: View {
                     .font(Theme.Font.title2)
                     .foregroundStyle(plan.hasManagedCommands ? Theme.warning : Theme.disk)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(plan.hasManagedCommands ? "Confirm cleanup & tool commands" : "Confirm move to Trash")
+                    Text(
+                        LocalizedStringKey(
+                            plan.hasManagedCommands
+                                ? "Confirm cleanup & tool commands"
+                                : "Confirm move to Trash"
+                        )
+                    )
                         .font(Theme.Font.title3.weight(.semibold))
                     Text(
                         String(
@@ -579,7 +585,7 @@ private struct StudioExecutionOverlay: View {
                                             }
                                         } label: {
                                             Label(
-                                                expandedLogTaskIDs.contains(task.id) ? "Hide Log" : "Log",
+                                                LocalizedStringKey(expandedLogTaskIDs.contains(task.id) ? "Hide Log" : "Log"),
                                                 systemImage: expandedLogTaskIDs.contains(task.id) ? "chevron.up" : "terminal"
                                             )
                                             .font(Theme.Font.micro.weight(.medium))

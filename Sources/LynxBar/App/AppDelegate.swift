@@ -241,7 +241,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MonitoringDemandOwner 
                         applyVisualQAAppearance(to: window)
                         if let capturePath = visualQACapturePath() {
                             Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(900))
+                                for _ in 0..<80 {
+                                    try? await Task.sleep(for: .milliseconds(100))
+                                    if !self.diskCleanup.viewModel.isCurrentModeScanning {
+                                        break
+                                    }
+                                }
+                                try? await Task.sleep(for: .milliseconds(150))
                                 Self.captureVisualQASnapshot(window: window, to: capturePath)
                             }
                         }

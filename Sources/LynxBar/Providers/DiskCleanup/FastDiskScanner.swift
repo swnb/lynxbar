@@ -279,107 +279,12 @@ struct FastDiskScanner: Sendable {
                             guard let dirPath = await coordinator.nextItem() else {
                                 return
                             }
-                            let readResult = Self.readDirectoryEntries(
+                            let childDirs = Self.processMeasureDirectory(
                                 at: dirPath,
-                                expectedDeviceID: rootDev
+                                rootDev: rootDev,
+                                excludingSubpathPredicate: excludingSubpathPredicate,
+                                state: state
                             )
-                            var childDirs: [String] = []
-                            switch readResult {
-                            case .failed(let code):
-                                if code == EACCES || code == EPERM {
-                                    state.withLock { $0.inaccessibleDirectoryCount += 1 }
-                                }
-                            case .entries(let entries):
-                                var localAllocated: UInt64 = 0
-                                var localLogical: UInt64 = 0
-                                var localItems = 0
-                                var localFiles = 0
-                                var localDataless = 0
-                                var localLatestMod: Date?
-
-                                for entry in entries {
-                                    if Task.isCancelled { break }
-                                    let childPath = Self.joinPath(dirPath, entry.name)
-                                    if let predicate = excludingSubpathPredicate,
-                                       predicate(URL(fileURLWithPath: childPath), entry.name) {
-                                        continue
-                                    }
-                                    if let mod = entry.modifiedAt {
-                                        if let current = localLatestMod {
-                                            if mod > current { localLatestMod = mod }
-                                        } else {
-                                            localLatestMod = mod
-                                        }
-                                    }
-
-                                    switch entry.objType {
-                                    case Self.vtypeRegular:
-                                        localItems += 1
-                                        localFiles += 1
-                                        if entry.isDataless {
-                                            localDataless += 1
-                                            continue
-                                        }
-                                        if entry.linkCount > 1 {
-                                            let fileID = DiskFileIdentity(
-                                                deviceID: entry.deviceID,
-                                                inode: entry.inode
-                                            )
-                                            let firstSeen = state.withLock {
-                                                $0.seenHardLinks.insert(fileID).inserted
-                                            }
-                                            guard firstSeen else { continue }
-                                        }
-                                        localAllocated = Self.saturatingAdd(localAllocated, entry.allocatedBytes)
-                                        localLogical = Self.saturatingAdd(localLogical, entry.logicalBytes)
-
-                                    case Self.vtypeDirectory:
-                                        localItems += 1
-                                        if entry.isMountPoint
-                                            || entry.rawDeviceID != rootDev
-                                            || Self.skippedAbsolutePaths.contains(childPath) {
-                                            continue
-                                        }
-                                        let dirID = DiskFileIdentity(
-                                            deviceID: entry.deviceID,
-                                            inode: entry.inode
-                                        )
-                                        let firstSeen = state.withLock {
-                                            $0.seenDirectories.insert(dirID).inserted
-                                        }
-                                        if firstSeen {
-                                            childDirs.append(childPath)
-                                        }
-
-                                    case Self.vtypeSymlink:
-                                        localItems += 1
-
-                                    default:
-                                        localItems += 1
-                                    }
-                                }
-
-                                let commitAllocated = localAllocated
-                                let commitLogical = localLogical
-                                let commitItems = localItems
-                                let commitFiles = localFiles
-                                let commitDataless = localDataless
-                                let commitLatestMod = localLatestMod
-                                state.withLock { acc in
-                                    acc.allocatedBytes = Self.saturatingAdd(acc.allocatedBytes, commitAllocated)
-                                    acc.logicalBytes = Self.saturatingAdd(acc.logicalBytes, commitLogical)
-                                    acc.itemCount += commitItems
-                                    acc.fileCount += commitFiles
-                                    acc.skippedDatalessCount += commitDataless
-                                    if let commitLatestMod {
-                                        if let existing = acc.latestModifiedAt {
-                                            if commitLatestMod > existing { acc.latestModifiedAt = commitLatestMod }
-                                        } else {
-                                            acc.latestModifiedAt = commitLatestMod
-                                        }
-                                    }
-                                }
-                            }
                             await coordinator.completeItem(discovered: childDirs)
                         }
                     }
@@ -483,192 +388,20 @@ struct FastDiskScanner: Sendable {
                                     guard let item = await coordinator.nextItem() else {
                                         return
                                     }
-                                    let readResult = Self.readDirectoryEntries(
-                                        at: item.path,
-                                        expectedDeviceID: rootDev
+                                    let outcome = Self.processTreeDirectory(
+                                        item: item,
+                                        rootDev: rootDev,
+                                        maxDirectFiles: maxDirectFiles,
+                                        largeFileThreshold: largeFileThreshold,
+                                        oldFileThreshold: oldFileThreshold,
+                                        oldFileAge: oldFileAge,
+                                        now: now,
+                                        treeState: treeState
                                     )
-                                    var childWork: [TreeWorkItem] = []
-
-                                    switch readResult {
-                                    case .failed(let code):
-                                        if code == EACCES || code == EPERM {
-                                            treeState.withLock { st in
-                                                st.nodes[item.nodeID].inaccessibleDirectoryCount += 1
-                                                st.totalInaccessible += 1
-                                            }
-                                        }
-                                    case .entries(let entries):
-                                        var directAllocated: UInt64 = 0
-                                        var directLogical: UInt64 = 0
-                                        var directItemCount = 0
-                                        var localDataless = 0
-                                        var directFiles: [SpaceTreeNode] = []
-                                        var localLargeFiles: [FastLargeFileEntry] = []
-                                        var discoveredDirs: [(path: String, name: String, modDate: Date?, dirID: DiskFileIdentity)] = []
-
-                                        for entry in entries {
-                                            if Task.isCancelled { break }
-                                            let childPath = Self.joinPath(item.path, entry.name)
-                                            let childURL = URL(fileURLWithPath: childPath, isDirectory: entry.objType == Self.vtypeDirectory)
-
-                                            switch entry.objType {
-                                            case Self.vtypeRegular:
-                                                directItemCount += 1
-                                                if entry.isDataless {
-                                                    localDataless += 1
-                                                    continue
-                                                }
-                                                if entry.linkCount > 1 {
-                                                    let fileID = DiskFileIdentity(
-                                                        deviceID: entry.deviceID,
-                                                        inode: entry.inode
-                                                    )
-                                                    let inserted = treeState.withLock {
-                                                        $0.seenHardLinks.insert(fileID).inserted
-                                                    }
-                                                    guard inserted else { continue }
-                                                }
-
-                                                directAllocated = Self.saturatingAdd(directAllocated, entry.allocatedBytes)
-                                                directLogical = Self.saturatingAdd(directLogical, entry.logicalBytes)
-
-                                                if entry.allocatedBytes > 0 || directFiles.count < maxDirectFiles {
-                                                    directFiles.append(SpaceTreeNode(
-                                                        id: childPath,
-                                                        url: childURL,
-                                                        name: entry.name,
-                                                        isDirectory: false,
-                                                        allocatedBytes: entry.allocatedBytes,
-                                                        logicalBytes: entry.logicalBytes,
-                                                        itemCount: 1,
-                                                        modifiedAt: entry.modifiedAt,
-                                                        children: [],
-                                                        inaccessibleDirectoryCount: 0
-                                                    ))
-                                                }
-
-                                                let modDate = entry.modifiedAt ?? now
-                                                let age = max(0, now.timeIntervalSince(modDate))
-                                                let isLarge = entry.allocatedBytes >= largeFileThreshold
-                                                let isOldLarge = !isLarge
-                                                    && entry.allocatedBytes >= oldFileThreshold
-                                                    && age >= oldFileAge
-                                                if isLarge || isOldLarge {
-                                                    localLargeFiles.append(FastLargeFileEntry(
-                                                        id: childPath,
-                                                        url: childURL,
-                                                        name: entry.name,
-                                                        parentPath: item.path,
-                                                        allocatedBytes: entry.allocatedBytes,
-                                                        logicalBytes: entry.logicalBytes,
-                                                        modifiedAt: modDate,
-                                                        isOldAndLarge: isOldLarge
-                                                    ))
-                                                }
-
-                                            case Self.vtypeDirectory:
-                                                directItemCount += 1
-                                                if entry.isMountPoint
-                                                    || entry.rawDeviceID != rootDev
-                                                    || Self.skippedAbsolutePaths.contains(childPath) {
-                                                    continue
-                                                }
-                                                let dirID = DiskFileIdentity(
-                                                    deviceID: entry.deviceID,
-                                                    inode: entry.inode
-                                                )
-                                                discoveredDirs.append((
-                                                    path: childPath,
-                                                    name: entry.name,
-                                                    modDate: entry.modifiedAt,
-                                                    dirID: dirID
-                                                ))
-
-                                            default:
-                                                directItemCount += 1
-                                            }
-                                        }
-
-                                        if directFiles.count > maxDirectFiles {
-                                            directFiles.sort {
-                                                if $0.allocatedBytes != $1.allocatedBytes {
-                                                    return $0.allocatedBytes > $1.allocatedBytes
-                                                }
-                                                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-                                            }
-                                            directFiles = Array(directFiles.prefix(maxDirectFiles))
-                                        }
-
-                                        let commitAllocated = directAllocated
-                                        let commitLogical = directLogical
-                                        let commitItemCount = directItemCount
-                                        let commitFiles = directFiles
-                                        let commitDataless = localDataless
-                                        let commitLargeFiles = localLargeFiles
-                                        let commitDirs = discoveredDirs
-
-                                        let commitOutcome: (children: [TreeWorkItem], progress: FastTreeScanProgress?) = treeState.withLock { st in
-                                            st.nodes[item.nodeID].directAllocatedBytes = Self.saturatingAdd(
-                                                st.nodes[item.nodeID].directAllocatedBytes,
-                                                commitAllocated
-                                            )
-                                            st.nodes[item.nodeID].directLogicalBytes = Self.saturatingAdd(
-                                                st.nodes[item.nodeID].directLogicalBytes,
-                                                commitLogical
-                                            )
-                                            st.nodes[item.nodeID].directItemCount += commitItemCount
-                                            st.nodes[item.nodeID].directFiles = commitFiles
-                                            st.totalItems += commitItemCount
-                                            st.totalAllocatedBytes = Self.saturatingAdd(st.totalAllocatedBytes, commitAllocated)
-                                            st.totalSkippedDataless += commitDataless
-                                            if !commitLargeFiles.isEmpty {
-                                                st.largeFiles.append(contentsOf: commitLargeFiles)
-                                            }
-
-                                            var nextWork: [TreeWorkItem] = []
-                                            for dir in commitDirs {
-                                                guard st.seenDirectories.insert(dir.dirID).inserted else {
-                                                    continue
-                                                }
-                                                let nextID = st.nodes.count
-                                                st.nodes.append(MutableTreeNode(
-                                                    id: nextID,
-                                                    path: dir.path,
-                                                    name: dir.name,
-                                                    depth: item.depth + 1,
-                                                    modifiedAt: dir.modDate
-                                                ))
-                                                st.nodes[item.nodeID].childDirectoryIDs.append(nextID)
-                                                nextWork.append(TreeWorkItem(
-                                                    nodeID: nextID,
-                                                    path: dir.path,
-                                                    depth: item.depth + 1
-                                                ))
-                                            }
-
-                                            let uptime = ProcessInfo.processInfo.systemUptime
-                                            if uptime - st.lastProgressReportUptime >= 0.12 {
-                                                st.lastProgressReportUptime = uptime
-                                                return (
-                                                    nextWork,
-                                                    FastTreeScanProgress(
-                                                        scannedItems: st.totalItems,
-                                                        scannedBytes: st.totalAllocatedBytes,
-                                                        inaccessibleDirectoryCount: st.totalInaccessible,
-                                                        currentPath: item.path
-                                                    )
-                                                )
-                                            }
-                                            return (nextWork, nil)
-                                        }
-
-                                        childWork = commitOutcome.children
-                                        if let progressEvent = commitOutcome.progress {
-                                            continuation.yield(.progress(progressEvent))
-                                        }
+                                    if let progressEvent = outcome.progress {
+                                        continuation.yield(.progress(progressEvent))
                                     }
-
-                                    await coordinator.completeItem(discovered: childWork)
+                                    await coordinator.completeItem(discovered: outcome.children)
                                 }
                             }
                         }
@@ -711,6 +444,248 @@ struct FastDiskScanner: Sendable {
 
             continuation.onTermination = { @Sendable _ in
                 worker.cancel()
+            }
+        }
+    }
+
+    // MARK: - Per-Directory Worker Steps
+
+    /// Processes a single directory during `measureDirectoryBytes`, returning undiscovered child subdirectories.
+    private static func processMeasureDirectory(
+        at dirPath: String,
+        rootDev: dev_t,
+        excludingSubpathPredicate: (@Sendable (URL, String) -> Bool)?,
+        state: OSAllocatedUnfairLock<MeasureAccumulator>
+    ) -> [String] {
+        switch readDirectoryEntries(at: dirPath, expectedDeviceID: rootDev) {
+        case .failed(let code):
+            if code == EACCES || code == EPERM {
+                state.withLock { $0.inaccessibleDirectoryCount += 1 }
+            }
+            return []
+        case .entries(let entries):
+            var localAllocated: UInt64 = 0
+            var localLogical: UInt64 = 0
+            var localItems = 0
+            var localFiles = 0
+            var localDataless = 0
+            var localLatestMod: Date?
+            var childDirs: [String] = []
+
+            for entry in entries {
+                if Task.isCancelled { break }
+                let childPath = joinPath(dirPath, entry.name)
+                if let predicate = excludingSubpathPredicate,
+                   predicate(URL(fileURLWithPath: childPath), entry.name) {
+                    continue
+                }
+                if let mod = entry.modifiedAt {
+                    localLatestMod = localLatestMod.map { max($0, mod) } ?? mod
+                }
+
+                switch entry.objType {
+                case vtypeRegular:
+                    localItems += 1
+                    localFiles += 1
+                    if entry.isDataless {
+                        localDataless += 1
+                        continue
+                    }
+                    if entry.linkCount > 1 {
+                        let fileID = DiskFileIdentity(deviceID: entry.deviceID, inode: entry.inode)
+                        guard state.withLock({ $0.seenHardLinks.insert(fileID).inserted }) else { continue }
+                    }
+                    localAllocated = saturatingAdd(localAllocated, entry.allocatedBytes)
+                    localLogical = saturatingAdd(localLogical, entry.logicalBytes)
+
+                case vtypeDirectory:
+                    localItems += 1
+                    guard !entry.isMountPoint,
+                          entry.rawDeviceID == rootDev,
+                          !skippedAbsolutePaths.contains(childPath) else {
+                        continue
+                    }
+                    let dirID = DiskFileIdentity(deviceID: entry.deviceID, inode: entry.inode)
+                    if state.withLock({ $0.seenDirectories.insert(dirID).inserted }) {
+                        childDirs.append(childPath)
+                    }
+
+                default:
+                    localItems += 1
+                }
+            }
+
+            let cAllocated = localAllocated
+            let cLogical = localLogical
+            let cItems = localItems
+            let cFiles = localFiles
+            let cDataless = localDataless
+            let cLatestMod = localLatestMod
+            state.withLock { acc in
+                acc.allocatedBytes = saturatingAdd(acc.allocatedBytes, cAllocated)
+                acc.logicalBytes = saturatingAdd(acc.logicalBytes, cLogical)
+                acc.itemCount += cItems
+                acc.fileCount += cFiles
+                acc.skippedDatalessCount += cDataless
+                if let cLatestMod {
+                    acc.latestModifiedAt = acc.latestModifiedAt.map { max($0, cLatestMod) } ?? cLatestMod
+                }
+            }
+            return childDirs
+        }
+    }
+
+    /// Processes a single directory during `scanTree`, returning discovered child work and an optional throttled progress snapshot.
+    private static func processTreeDirectory(
+        item: TreeWorkItem,
+        rootDev: dev_t,
+        maxDirectFiles: Int,
+        largeFileThreshold: UInt64,
+        oldFileThreshold: UInt64,
+        oldFileAge: TimeInterval,
+        now: Date,
+        treeState: OSAllocatedUnfairLock<TreeScanState>
+    ) -> (children: [TreeWorkItem], progress: FastTreeScanProgress?) {
+        switch readDirectoryEntries(at: item.path, expectedDeviceID: rootDev) {
+        case .failed(let code):
+            if code == EACCES || code == EPERM {
+                treeState.withLock { st in
+                    st.nodes[item.nodeID].inaccessibleDirectoryCount += 1
+                    st.totalInaccessible += 1
+                }
+            }
+            return ([], nil)
+        case .entries(let entries):
+            var directAllocated: UInt64 = 0
+            var directLogical: UInt64 = 0
+            var directItemCount = 0
+            var localDataless = 0
+            var directFiles: [SpaceTreeNode] = []
+            var localLargeFiles: [FastLargeFileEntry] = []
+            var discoveredDirs: [(path: String, name: String, modDate: Date?, dirID: DiskFileIdentity)] = []
+
+            for entry in entries {
+                if Task.isCancelled { break }
+                let childPath = joinPath(item.path, entry.name)
+                let childURL = URL(fileURLWithPath: childPath, isDirectory: entry.objType == vtypeDirectory)
+
+                switch entry.objType {
+                case vtypeRegular:
+                    directItemCount += 1
+                    if entry.isDataless {
+                        localDataless += 1
+                        continue
+                    }
+                    if entry.linkCount > 1 {
+                        let fileID = DiskFileIdentity(deviceID: entry.deviceID, inode: entry.inode)
+                        guard treeState.withLock({ $0.seenHardLinks.insert(fileID).inserted }) else { continue }
+                    }
+                    directAllocated = saturatingAdd(directAllocated, entry.allocatedBytes)
+                    directLogical = saturatingAdd(directLogical, entry.logicalBytes)
+                    if entry.allocatedBytes > 0 || directFiles.count < maxDirectFiles {
+                        directFiles.append(SpaceTreeNode(
+                            id: childPath,
+                            url: childURL,
+                            name: entry.name,
+                            isDirectory: false,
+                            allocatedBytes: entry.allocatedBytes,
+                            logicalBytes: entry.logicalBytes,
+                            itemCount: 1,
+                            modifiedAt: entry.modifiedAt,
+                            children: [],
+                            inaccessibleDirectoryCount: 0
+                        ))
+                    }
+                    let modDate = entry.modifiedAt ?? now
+                    let age = max(0, now.timeIntervalSince(modDate))
+                    let isLarge = entry.allocatedBytes >= largeFileThreshold
+                    let isOldLarge = !isLarge && entry.allocatedBytes >= oldFileThreshold && age >= oldFileAge
+                    if isLarge || isOldLarge {
+                        localLargeFiles.append(FastLargeFileEntry(
+                            id: childPath,
+                            url: childURL,
+                            name: entry.name,
+                            parentPath: item.path,
+                            allocatedBytes: entry.allocatedBytes,
+                            logicalBytes: entry.logicalBytes,
+                            modifiedAt: modDate,
+                            isOldAndLarge: isOldLarge
+                        ))
+                    }
+
+                case vtypeDirectory:
+                    directItemCount += 1
+                    guard !entry.isMountPoint,
+                          entry.rawDeviceID == rootDev,
+                          !skippedAbsolutePaths.contains(childPath) else {
+                        continue
+                    }
+                    discoveredDirs.append((
+                        path: childPath,
+                        name: entry.name,
+                        modDate: entry.modifiedAt,
+                        dirID: DiskFileIdentity(deviceID: entry.deviceID, inode: entry.inode)
+                    ))
+
+                default:
+                    directItemCount += 1
+                }
+            }
+
+            if directFiles.count > maxDirectFiles {
+                directFiles.sort {
+                    if $0.allocatedBytes != $1.allocatedBytes { return $0.allocatedBytes > $1.allocatedBytes }
+                    return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                }
+                directFiles = Array(directFiles.prefix(maxDirectFiles))
+            }
+
+            let cAllocated = directAllocated
+            let cLogical = directLogical
+            let cItems = directItemCount
+            let cFiles = directFiles
+            let cDataless = localDataless
+            let cLargeFiles = localLargeFiles
+            let cDirs = discoveredDirs
+
+            return treeState.withLock { st in
+                st.nodes[item.nodeID].directAllocatedBytes = saturatingAdd(st.nodes[item.nodeID].directAllocatedBytes, cAllocated)
+                st.nodes[item.nodeID].directLogicalBytes = saturatingAdd(st.nodes[item.nodeID].directLogicalBytes, cLogical)
+                st.nodes[item.nodeID].directItemCount += cItems
+                st.nodes[item.nodeID].directFiles = cFiles
+                st.totalItems += cItems
+                st.totalAllocatedBytes = saturatingAdd(st.totalAllocatedBytes, cAllocated)
+                st.totalSkippedDataless += cDataless
+                if !cLargeFiles.isEmpty { st.largeFiles.append(contentsOf: cLargeFiles) }
+
+                var nextWork: [TreeWorkItem] = []
+                for dir in cDirs where st.seenDirectories.insert(dir.dirID).inserted {
+                    let nextID = st.nodes.count
+                    st.nodes.append(MutableTreeNode(
+                        id: nextID,
+                        path: dir.path,
+                        name: dir.name,
+                        depth: item.depth + 1,
+                        modifiedAt: dir.modDate
+                    ))
+                    st.nodes[item.nodeID].childDirectoryIDs.append(nextID)
+                    nextWork.append(TreeWorkItem(nodeID: nextID, path: dir.path, depth: item.depth + 1))
+                }
+
+                let uptime = ProcessInfo.processInfo.systemUptime
+                guard uptime - st.lastProgressReportUptime >= 0.12 else {
+                    return (nextWork, nil)
+                }
+                st.lastProgressReportUptime = uptime
+                return (
+                    nextWork,
+                    FastTreeScanProgress(
+                        scannedItems: st.totalItems,
+                        scannedBytes: st.totalAllocatedBytes,
+                        inaccessibleDirectoryCount: st.totalInaccessible,
+                        currentPath: item.path
+                    )
+                )
             }
         }
     }
