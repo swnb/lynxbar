@@ -17,6 +17,12 @@ permissions:
 jobs:
   release:
     runs-on: macos-26
+    outputs:
+      version: ${{ steps.config.outputs.version }}
+      tag: ${{ steps.config.outputs.tag }}
+      signed: ${{ steps.config.outputs.signed }}
+      prerelease: ${{ steps.config.outputs.prerelease }}
+      dmg_sha256: ${{ steps.cask_meta.outputs.dmg_sha256 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -332,6 +338,31 @@ jobs:
 
           (cd dist && shasum -a 256 "LynxBar-${VERSION}-universal-unsigned.dmg" "LynxBar-${VERSION}-universal-unsigned.zip" > SHA256SUMS.txt)
 
+      - name: Render and validate Homebrew Cask
+        id: cask_meta
+        if: steps.config.outputs.prerelease != 'true'
+        env:
+          VERSION: ${{ steps.config.outputs.version }}
+          SIGNED: ${{ steps.config.outputs.signed }}
+        run: |
+          set -euo pipefail
+          SIGNING_FLAG="--unsigned"
+          if [[ "$SIGNED" == "true" ]]; then
+            SIGNING_FLAG="--signed"
+          fi
+
+          DMG_SHA256="$(python3 scripts/render-cask.py \
+            --version "$VERSION" \
+            --sha256-from-sums dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            "$SIGNING_FLAG" \
+            --output build/lynxbar.rb \
+            --verify-ruby \
+            --print-sha256)"
+
+          echo "dmg_sha256=$DMG_SHA256" >> "$GITHUB_OUTPUT"
+          echo "Validated Homebrew Cask for v${VERSION} (${SIGNING_FLAG}), DMG SHA-256: ${DMG_SHA256}"
+
       - name: Generate release notes
         env:
           VERSION: ${{ steps.config.outputs.version }}
@@ -407,3 +438,155 @@ jobs:
           prerelease: ${{ steps.config.outputs.prerelease == 'true' }}
           make_latest: ${{ steps.config.outputs.prerelease != 'true' }}
           files: dist/*
+
+  sync-homebrew-cask:
+    needs: release
+    if: ${{ needs.release.outputs.prerelease != 'true' && needs.release.outputs.dmg_sha256 != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout lynxbar (main)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          path: lynxbar
+
+      - name: Update Casks/lynxbar.rb in lynxbar repository
+        id: self_sync
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          SIGNED: ${{ needs.release.outputs.signed }}
+          DMG_SHA256: ${{ needs.release.outputs.dmg_sha256 }}
+        run: |
+          set -euo pipefail
+          SIGNING_FLAG="--unsigned"
+          if [[ "$SIGNED" == "true" ]]; then
+            SIGNING_FLAG="--signed"
+          fi
+
+          python3 lynxbar/scripts/render-cask.py \
+            --version "$VERSION" \
+            --sha256 "$DMG_SHA256" \
+            --repo "$GITHUB_REPOSITORY" \
+            "$SIGNING_FLAG" \
+            --output lynxbar/Casks/lynxbar.rb \
+            --skip-if-older \
+            --verify-ruby
+
+          if [[ -z "$(git -C lynxbar status --porcelain -- Casks/lynxbar.rb)" ]]; then
+            echo "status=unchanged" >> "$GITHUB_OUTPUT"
+            echo "lynxbar/Casks/lynxbar.rb is already up to date or newer than v${VERSION}."
+          else
+            git -C lynxbar config user.name "github-actions[bot]"
+            git -C lynxbar config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C lynxbar add Casks/lynxbar.rb
+            git -C lynxbar commit -m "chore(cask): update lynxbar to v${VERSION}"
+            if git -C lynxbar push origin main; then
+              echo "status=updated" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::Could not push Casks/lynxbar.rb update for v${VERSION} (SHA-256: ${DMG_SHA256}) to origin main. Update Casks/lynxbar.rb manually or via pull request."
+              echo "status=skipped (push blocked)" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Check Homebrew tap sync configuration
+        id: tap_config
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'swnb/homebrew-tap' }}
+        run: |
+          echo "repo=$TAP_REPO" >> "$GITHUB_OUTPUT"
+          if [[ -n "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not configured; skipping Homebrew tap sync for ${TAP_REPO}."
+          fi
+
+      - name: Checkout Homebrew tap
+        id: tap_checkout
+        if: steps.tap_config.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.tap_config.outputs.repo }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          fetch-depth: 1
+          path: homebrew-tap
+
+      - name: Update Casks/lynxbar.rb in Homebrew tap
+        id: tap_sync
+        if: steps.tap_config.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          SIGNED: ${{ needs.release.outputs.signed }}
+          DMG_SHA256: ${{ needs.release.outputs.dmg_sha256 }}
+          TAP_REPO: ${{ steps.tap_config.outputs.repo }}
+        run: |
+          set -euo pipefail
+          SIGNING_FLAG="--unsigned"
+          if [[ "$SIGNED" == "true" ]]; then
+            SIGNING_FLAG="--signed"
+          fi
+
+          python3 lynxbar/scripts/render-cask.py \
+            --version "$VERSION" \
+            --sha256 "$DMG_SHA256" \
+            --repo "$GITHUB_REPOSITORY" \
+            "$SIGNING_FLAG" \
+            --output homebrew-tap/Casks/lynxbar.rb \
+            --skip-if-older \
+            --verify-ruby
+
+          if [[ -z "$(git -C homebrew-tap status --porcelain -- Casks/lynxbar.rb)" ]]; then
+            echo "status=unchanged" >> "$GITHUB_OUTPUT"
+            echo "${TAP_REPO}: Casks/lynxbar.rb is already up to date or newer than v${VERSION}."
+          else
+            git -C homebrew-tap config user.name "github-actions[bot]"
+            git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C homebrew-tap add Casks/lynxbar.rb
+            git -C homebrew-tap commit -m "chore(cask): update lynxbar to v${VERSION}"
+            git -C homebrew-tap push origin HEAD
+            echo "status=updated" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write Homebrew Cask sync summary
+        if: always()
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          SIGNED: ${{ needs.release.outputs.signed }}
+          DMG_SHA256: ${{ needs.release.outputs.dmg_sha256 }}
+          SELF_STATUS: ${{ steps.self_sync.outputs.status || steps.self_sync.outcome }}
+          TAP_CONFIG_OUTCOME: ${{ steps.tap_config.outcome }}
+          TAP_ENABLED: ${{ steps.tap_config.outputs.enabled }}
+          TAP_CHECKOUT_OUTCOME: ${{ steps.tap_checkout.outcome }}
+          TAP_REPO: ${{ steps.tap_config.outputs.repo || vars.HOMEBREW_TAP_REPO || 'swnb/homebrew-tap' }}
+          TAP_STATUS: ${{ steps.tap_sync.outputs.status || steps.tap_sync.outcome }}
+        run: |
+          SIGNING_MODE="Unsigned (ad-hoc)"
+          if [[ "$SIGNED" == "true" ]]; then
+            SIGNING_MODE="Developer ID signed & notarized"
+          fi
+
+          if [[ "$TAP_CONFIG_OUTCOME" != "success" ]]; then
+            RESOLVED_TAP_STATUS="$TAP_CONFIG_OUTCOME"
+          elif [[ "$TAP_ENABLED" != "true" ]]; then
+            RESOLVED_TAP_STATUS="skipped (HOMEBREW_TAP_TOKEN not set)"
+          elif [[ "$TAP_CHECKOUT_OUTCOME" != "success" ]]; then
+            RESOLVED_TAP_STATUS="failed (checkout ${TAP_CHECKOUT_OUTCOME})"
+          else
+            RESOLVED_TAP_STATUS="$TAP_STATUS"
+          fi
+
+          {
+            echo "### Homebrew Cask Sync"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | \`v${VERSION}\` |"
+            echo "| Signing mode | ${SIGNING_MODE} |"
+            echo "| DMG SHA-256 | \`${DMG_SHA256}\` |"
+            echo "| \`${GITHUB_REPOSITORY}\` | ${SELF_STATUS} |"
+            echo "| \`${TAP_REPO}\` | ${RESOLVED_TAP_STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"
