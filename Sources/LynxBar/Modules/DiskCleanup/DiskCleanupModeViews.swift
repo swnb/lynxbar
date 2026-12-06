@@ -563,13 +563,13 @@ struct AnalyzeModeView: View {
         HStack(spacing: 8) {
             Menu {
                 Button("Home (~)") {
-                    viewModel.scanAnalyze(at: viewModel.homeURL)
+                    viewModel.selectAnalyzeRoot(viewModel.homeURL)
                 }
                 Button("Library (~/Library)") {
-                    viewModel.scanAnalyze(at: viewModel.homeURL.appendingPathComponent("Library", isDirectory: true))
+                    viewModel.selectAnalyzeRoot(viewModel.homeURL.appendingPathComponent("Library", isDirectory: true))
                 }
                 Button("Macintosh HD (/)") {
-                    viewModel.scanAnalyze(at: URL(fileURLWithPath: "/", isDirectory: true))
+                    viewModel.selectAnalyzeRoot(URL(fileURLWithPath: "/", isDirectory: true))
                 }
                 Divider()
                 Button("Choose Folder…") {
@@ -770,14 +770,18 @@ struct AnalyzeModeView: View {
         }
     }
 
+    /// Bottom hint bar displaying keyboard shortcuts, optional snapshot freshness status, and current folder totals.
     private var keyboardHintsBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Text("↑↓ Select · → Open · ← Back · Space Quick Look · ⌘R Finder")
                 .font(Theme.Font.micro)
                 .foregroundStyle(Theme.mutedInk)
                 .lineLimit(1)
                 .truncationMode(.tail)
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
+            if !viewModel.isScanningAnalyze, let meta = viewModel.analyzeSnapshotMetadata {
+                analyzeFreshnessBadge(meta)
+            }
             if let current = viewModel.analyzeCurrentNode {
                 Text(
                     String(
@@ -795,6 +799,46 @@ struct AnalyzeModeView: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 24)
+    }
+
+    /// Renders either an amber refresh pill when disk contents changed or a muted snapshot age indicator on disk-cache hits.
+    @ViewBuilder
+    private func analyzeFreshnessBadge(_ meta: AnalyzeSnapshotMetadata) -> some View {
+        if meta.isPossiblyStale {
+            Button {
+                viewModel.refreshCurrentMode()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(Theme.Font.micro.weight(.semibold))
+                    Text("Disk changed · Refresh")
+                        .font(Theme.Font.micro.weight(.semibold))
+                }
+                .foregroundStyle(Theme.warning)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Theme.warning.opacity(0.14))
+                .clipShape(Capsule(style: .circular))
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.isExecuting || viewModel.showExecutionOverlay)
+            .help(NSLocalizedString("Disk contents changed since this snapshot was captured. Click to scan live.", comment: ""))
+        } else if meta.isFromDiskCache {
+            let ageText = viewModel.formattedAnalyzeSnapshotAge(for: meta)
+            Text(
+                String(
+                    format: NSLocalizedString("Snapshot · %@", comment: ""),
+                    ageText
+                )
+            )
+            .font(Theme.Font.micro)
+            .foregroundStyle(Theme.mutedInk)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .help(NSLocalizedString("Loaded from local disk snapshot. Press Rescan to scan live.", comment: ""))
+        }
     }
 }
 

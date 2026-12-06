@@ -110,6 +110,198 @@ struct SpaceTreeNode: Identifiable, Sendable, Equatable {
     }
 }
 
+/// Path and pre-removal accounting for a file or folder deleted from an `Analyze` scan result.
+struct AnalyzeRemovedTarget: Sendable, Equatable {
+    let path: String
+    let allocatedBytes: UInt64
+    let logicalBytes: UInt64
+    let itemCount: Int
+}
+
+extension SpaceTreeNode {
+    /// Returns a copy of this tree with `removedTargets` pruned and ancestor totals adjusted by exact removed deltas.
+    ///
+    /// Nested targets (e.g. `/a/b` and `/a/b/c`) are collapsed before traversal so bytes are never double-subtracted.
+    /// Rolled-up bytes inside `hasUnloadedChildren` or truncated direct-file directories are preserved by subtracting
+    /// exact removed deltas rather than re-summing remaining materialized children.
+    func pruning(removedTargets: [AnalyzeRemovedTarget]) -> SpaceTreeNode {
+        let collapsed = Self.collapseNestedTargets(removedTargets)
+        guard !collapsed.isEmpty else { return self }
+        let relevant = collapsed.filter { Self.isStrictDescendant($0.path, of: id) }
+        guard !relevant.isEmpty else { return self }
+        return pruneSubtree(targets: relevant).node
+    }
+
+    /// Filters `files` to drop any entry matching a path in `removedPaths` or nested beneath a removed directory path.
+    static func filterLargeFiles(
+        _ files: [FastLargeFileEntry],
+        removingPaths removedPaths: Set<String>
+    ) -> [FastLargeFileEntry] {
+        guard !removedPaths.isEmpty else { return files }
+        let normalizedRemoved = Set(
+            removedPaths
+                .filter { !$0.isEmpty }
+                .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        )
+        guard !normalizedRemoved.isEmpty else { return files }
+        return files.filter { entry in
+            let entryPath = URL(fileURLWithPath: entry.id).standardizedFileURL.path
+            for removedPath in normalizedRemoved {
+                if entryPath == removedPath || isStrictDescendant(entryPath, of: removedPath) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    /// Aggregated removed byte, item, and inaccessible counts propagated up the tree during pruning.
+    private struct PruneDelta {
+        var allocatedBytes: UInt64 = 0
+        var logicalBytes: UInt64 = 0
+        var itemCount: Int = 0
+        var inaccessibleDirectoryCount: Int = 0
+        var didMutate: Bool = false
+
+        /// Merges a child subtree's removal delta into this accumulator using saturating arithmetic.
+        mutating func accumulate(_ other: PruneDelta) {
+            allocatedBytes = Self.saturatingAdd(allocatedBytes, other.allocatedBytes)
+            logicalBytes = Self.saturatingAdd(logicalBytes, other.logicalBytes)
+            itemCount += other.itemCount
+            inaccessibleDirectoryCount += other.inaccessibleDirectoryCount
+            didMutate = didMutate || other.didMutate
+        }
+
+        /// Adds two `UInt64` byte counts while clamping overflow to `UInt64.max`.
+        private static func saturatingAdd(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+            let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+            return overflow ? UInt64.max : sum
+        }
+    }
+
+    /// Recursively removes matching descendants, propagates exact removed deltas upward, and re-sorts affected children.
+    private func pruneSubtree(targets: [AnalyzeRemovedTarget]) -> (node: SpaceTreeNode, delta: PruneDelta) {
+        guard isDirectory else {
+            return (self, PruneDelta())
+        }
+
+        var directTargetPaths = Set<String>()
+        for target in targets {
+            directTargetPaths.insert(target.path)
+        }
+
+        var delta = PruneDelta()
+        var keptChildren: [SpaceTreeNode] = []
+        keptChildren.reserveCapacity(children.count)
+        var consumedTargetPaths = Set<String>()
+
+        for child in children {
+            if directTargetPaths.contains(child.id) {
+                consumedTargetPaths.insert(child.id)
+                delta.accumulate(PruneDelta(
+                    allocatedBytes: child.allocatedBytes,
+                    logicalBytes: child.logicalBytes,
+                    itemCount: child.itemCount,
+                    inaccessibleDirectoryCount: child.inaccessibleDirectoryCount,
+                    didMutate: true
+                ))
+                continue
+            }
+
+            if child.isDirectory {
+                let childTargets = targets.filter { Self.isStrictDescendant($0.path, of: child.id) }
+                if !childTargets.isEmpty {
+                    for target in childTargets {
+                        consumedTargetPaths.insert(target.path)
+                    }
+                    let pruned = child.pruneSubtree(targets: childTargets)
+                    keptChildren.append(pruned.node)
+                    delta.accumulate(pruned.delta)
+                    continue
+                }
+            }
+
+            keptChildren.append(child)
+        }
+
+        // Any remaining target is nested beneath `self` with no deeper materialized directory ancestor (e.g. a depth-6 large file).
+        for target in targets where !consumedTargetPaths.contains(target.path) {
+            delta.accumulate(PruneDelta(
+                allocatedBytes: target.allocatedBytes,
+                logicalBytes: target.logicalBytes,
+                itemCount: max(0, target.itemCount),
+                inaccessibleDirectoryCount: 0,
+                didMutate: true
+            ))
+        }
+
+        guard delta.didMutate else {
+            return (self, delta)
+        }
+
+        keptChildren.sort {
+            if $0.allocatedBytes != $1.allocatedBytes {
+                return $0.allocatedBytes > $1.allocatedBytes
+            }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+
+        let updatedNode = SpaceTreeNode(
+            id: id,
+            name: name,
+            isDirectory: isDirectory,
+            allocatedBytes: allocatedBytes > delta.allocatedBytes ? allocatedBytes - delta.allocatedBytes : 0,
+            logicalBytes: logicalBytes > delta.logicalBytes ? logicalBytes - delta.logicalBytes : 0,
+            itemCount: max(0, itemCount - delta.itemCount),
+            modifiedAt: modifiedAt,
+            children: keptChildren,
+            inaccessibleDirectoryCount: max(0, inaccessibleDirectoryCount - delta.inaccessibleDirectoryCount),
+            hasUnloadedChildren: hasUnloadedChildren
+        )
+        return (updatedNode, delta)
+    }
+
+    /// Deduplicates `targets` by standardized path and drops any path strictly nested beneath another removed ancestor.
+    private static func collapseNestedTargets(_ targets: [AnalyzeRemovedTarget]) -> [AnalyzeRemovedTarget] {
+        var uniqueByPath: [String: AnalyzeRemovedTarget] = [:]
+        for target in targets where !target.path.isEmpty {
+            let normalized = URL(fileURLWithPath: target.path).standardizedFileURL.path
+            if uniqueByPath[normalized] == nil {
+                uniqueByPath[normalized] = AnalyzeRemovedTarget(
+                    path: normalized,
+                    allocatedBytes: target.allocatedBytes,
+                    logicalBytes: target.logicalBytes,
+                    itemCount: max(0, target.itemCount)
+                )
+            }
+        }
+        let sorted = uniqueByPath.values.sorted { lhs, rhs in
+            if lhs.path.count != rhs.path.count {
+                return lhs.path.count < rhs.path.count
+            }
+            return lhs.path < rhs.path
+        }
+        var collapsed: [AnalyzeRemovedTarget] = []
+        for candidate in sorted {
+            let coveredByAncestor = collapsed.contains { ancestor in
+                isStrictDescendant(candidate.path, of: ancestor.path)
+            }
+            if !coveredByAncestor {
+                collapsed.append(candidate)
+            }
+        }
+        return collapsed
+    }
+
+    /// Returns `true` when `path` is strictly inside `ancestorPath` at a path component boundary.
+    private static func isStrictDescendant(_ path: String, of ancestorPath: String) -> Bool {
+        if ancestorPath == "/" {
+            return path.count > 1 && path.hasPrefix("/")
+        }
+        return path.hasPrefix(ancestorPath + "/")
+    }
+}
+
 /// Large or old regular file discovered during a `FastDiskScanner.scanTree` pass.
 struct FastLargeFileEntry: Identifiable, Sendable, Equatable {
     let id: String

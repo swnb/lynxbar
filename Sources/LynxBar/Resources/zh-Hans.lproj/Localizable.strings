@@ -1441,3 +1441,10 @@
 "Repeated contribution under active system pressure · quitting is recommended." = "系统处于持续压力下且该进程反复高占用 · 建议退出。";
 "Quit asks the application to close cleanly. Force Quit terminates it immediately." = "退出会请求应用正常关闭；强制终止会立即结束进程。";
 "Quit sends SIGTERM to this process. Force Quit sends SIGKILL immediately." = "退出将发送 SIGTERM；强制终止将立即发送 SIGKILL。";
+
+/* 分析模式磁盘快照缓存 */
+"just now" = "刚刚";
+"Snapshot · %@" = "快照 · %@";
+"Disk changed · Refresh" = "磁盘有变动 · 刷新";
+"Loaded from local disk snapshot. Press Rescan to scan live." = "已从本地磁盘快照秒开，点击重新扫描可实时刷新。";
+"Disk contents changed since this snapshot was captured. Click to scan live." = "自上次快照以来磁盘内容已变化，点击立即实时扫描。";
