@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import os
 import SwiftUI
 import XCTest
@@ -82,6 +83,348 @@ final class DiskCleanupWindowTests: XCTestCase {
         XCTAssertTrue(fixture.viewModel.uninstallApps.isEmpty)
         XCTAssertFalse(fixture.viewModel.hasScannedAnalyze)
         XCTAssertFalse(fixture.viewModel.hasCachedScanData)
+        XCTAssertNil(fixture.viewModel.analyzeSnapshotMetadata)
+    }
+
+    func testAnalyzeReopenHitsDiskSnapshotWithoutRescanAndManualRefreshRescansLive() async throws {
+        let mockHome = try makeTempDir("reopen-cache")
+        let initialFile = mockHome.appendingPathComponent("alpha/initial.bin")
+        try FileManager.default.createDirectory(at: initialFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x21, count: 16_384).write(to: initialFile)
+
+        let fixture = makeStudioFixture(homeURL: mockHome)
+        let controller = DiskCleanupWindowController(viewModel: fixture.viewModel)
+        let vm = fixture.viewModel
+
+        // 1. Initial live scan populates tree and persists compressed snapshot to temp cache directory.
+        vm.switchMode(to: .analyze, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedAnalyze || vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(vm.hasScannedAnalyze)
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isFromDiskCache, false)
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isPossiblyStale, false)
+
+        // Mutate directory on disk outside LynxBar after snapshot capture.
+        let addedAfterSnapshot = mockHome.appendingPathComponent("late-arrival.bin")
+        try Data(repeating: 0x22, count: 16_384).write(to: addedAfterSnapshot)
+
+        // 2. Closing the window releases 100% of in-memory scan data.
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertFalse(vm.hasCachedScanData)
+        XCTAssertNil(vm.analyzeTreeRoot)
+        XCTAssertNil(vm.analyzeSnapshotMetadata)
+
+        // 3. Reopening Analyze loads directly from disk snapshot (does not rescan late-arrival.bin).
+        vm.switchMode(to: .analyze, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(vm.isScanningAnalyze)
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isFromDiskCache, true)
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isPossiblyStale, false)
+        XCTAssertFalse(vm.analyzeVisibleTreeChildren.contains { $0.name == "late-arrival.bin" })
+
+        // Verify snapshot age badge lays out cleanly at both 760x520 and minimum 680x460.
+        for size in [NSSize(width: 760, height: 520), NSSize(width: 680, height: 460)] {
+            let hosting = NSHostingView(
+                rootView: DiskCleanupView(viewModel: vm).frame(width: size.width, height: size.height)
+            )
+            hosting.frame = NSRect(origin: .zero, size: size)
+            hosting.layoutSubtreeIfNeeded()
+            XCTAssertEqual(hosting.frame.size, size)
+        }
+
+        // 4. Manual refresh bypasses cache and discovers late-arrival.bin live.
+        vm.refreshCurrentMode()
+        XCTAssertTrue(vm.isScanningAnalyze)
+        for _ in 0..<200 where vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isFromDiskCache, false)
+        XCTAssertTrue(vm.analyzeVisibleTreeChildren.contains { $0.name == "late-arrival.bin" })
+    }
+
+    func testDrillingIntoTruncatedAnalyzeNodeRestoresParentFromDiskCacheWithDirectoryAndFocus() async throws {
+        let mockHome = try makeTempDir("drill-restore")
+        let appsDir = mockHome.appendingPathComponent("Apps", isDirectory: true)
+        let packageFile = appsDir.appendingPathComponent("Demo.app/Contents/MacOS/exec.bin")
+        let siblingFile = appsDir.appendingPathComponent("Sibling.bin")
+        try FileManager.default.createDirectory(at: packageFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x44, count: 16_384).write(to: packageFile)
+        try Data(repeating: 0x45, count: 4_096).write(to: siblingFile)
+
+        let cacheDir = try makeTempDir("drill-restore-cache")
+        let store = AnalyzeSnapshotStore(directoryURL: cacheDir)
+        let fixture = makeStudioFixture(homeURL: mockHome, snapshotStore: store)
+        let vm = fixture.viewModel
+
+        vm.scanAnalyze(at: mockHome)
+        for _ in 0..<200 where vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let initialStats = await store.storageStats()
+        XCTAssertEqual(initialStats.fileCount, 1)
+
+        let appsNode = try XCTUnwrap(vm.analyzeVisibleTreeChildren.first { $0.name == "Apps" })
+        vm.drillIntoAnalyzeNode(appsNode)
+        XCTAssertEqual(vm.analyzeCurrentDirectoryURL.lastPathComponent, "Apps")
+
+        let appNode = try XCTUnwrap(vm.analyzeVisibleTreeChildren.first { $0.name == "Demo.app" })
+        XCTAssertTrue(appNode.hasUnloadedChildren)
+
+        // Add an external file under mockHome before deep-drilling to prove Back hits cache rather than rescanning.
+        try Data(repeating: 0x46, count: 8_192).write(to: mockHome.appendingPathComponent("uncached.bin"))
+
+        vm.drillIntoAnalyzeNode(appNode)
+        for _ in 0..<200 where vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.analyzeRootURL.lastPathComponent, "Demo.app")
+        XCTAssertTrue(vm.analyzeVisibleTreeChildren.contains { $0.name == "Contents" })
+        let statsAfterDrill = await store.storageStats()
+        XCTAssertEqual(statsAfterDrill.fileCount, 1, "Ephemeral deep drill must not persist or evict parent snapshots")
+
+        let canonicalHome = mockHome.standardizedFileURL.resolvingSymlinksInPath()
+        vm.navigateAnalyzeParent()
+        for _ in 0..<200 where vm.analyzeTreeRoot?.id != canonicalHome.path || vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.analyzeRootURL, canonicalHome)
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isFromDiskCache, true)
+        XCTAssertEqual(vm.analyzeCurrentDirectoryURL.lastPathComponent, "Apps")
+        XCTAssertEqual(vm.analyzeFocusedRowID, appNode.id)
+        XCTAssertFalse(vm.analyzeTreeRoot?.children.contains { $0.name == "uncached.bin" } ?? true)
+    }
+
+    func testTrashingInAnalyzePrunesTreeAndLargeFilesInPlaceAndPersistsAcrossReopen() async throws {
+        let mockHome = try makeTempDir("analyze-trash-prune")
+        let folder = mockHome.appendingPathComponent("Workspace", isDirectory: true)
+        let keepFile = folder.appendingPathComponent("keep.bin")
+        let dropFile = folder.appendingPathComponent("drop.bin")
+        let deepLargeFile = folder.appendingPathComponent("deep/huge.iso")
+        try FileManager.default.createDirectory(at: deepLargeFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x51, count: 16_384).write(to: keepFile)
+        try Data(repeating: 0x52, count: 32_768).write(to: dropFile)
+        try Data(repeating: 0x53, count: 65_536).write(to: deepLargeFile)
+
+        let cacheDir = try makeTempDir("analyze-trash-cache")
+        let store = AnalyzeSnapshotStore(directoryURL: cacheDir)
+        let fixture = makeStudioFixture(homeURL: mockHome, snapshotStore: store)
+        let vm = fixture.viewModel
+
+        // 1. Live scan + trash a tree file inside Workspace -> pruned in place & persisted.
+        vm.switchMode(to: .analyze, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedAnalyze || vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let initialRootBytes = try XCTUnwrap(vm.analyzeTreeRoot?.allocatedBytes)
+        let workspaceNode = try XCTUnwrap(vm.analyzeVisibleTreeChildren.first { $0.name == "Workspace" })
+        vm.drillIntoAnalyzeNode(workspaceNode)
+        let dropNode = try XCTUnwrap(vm.analyzeVisibleTreeChildren.first { $0.name == "drop.bin" })
+
+        vm.toggleAnalyzeSelection(id: dropNode.id, url: dropNode.url)
+        vm.prepareCleanupFromCurrentSelection()
+        for _ in 0..<100 where vm.pendingPlan == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        vm.confirmAndExecutePendingPlan()
+        for _ in 0..<200 where vm.isExecuting || vm.lastBatchResult == nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.lastBatchResult?.completion, .succeeded)
+        XCTAssertFalse(vm.analyzeVisibleTreeChildren.contains { $0.name == "drop.bin" })
+        XCTAssertTrue(vm.analyzeVisibleTreeChildren.contains { $0.name == "keep.bin" })
+        XCTAssertEqual(vm.analyzeTreeRoot?.allocatedBytes, initialRootBytes - dropNode.allocatedBytes)
+        vm.dismissExecutionOverlay(rescan: false)
+
+        // Close and reopen -> pruned snapshot persists on disk without re-showing drop.bin.
+        vm.releaseCachedDataOnWindowClose()
+        vm.switchMode(to: .analyze, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isFromDiskCache, true)
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isPossiblyStale, false)
+        let reopenedWorkspace = try XCTUnwrap(vm.analyzeVisibleTreeChildren.first { $0.name == "Workspace" })
+        XCTAssertFalse(reopenedWorkspace.children.contains { $0.name == "drop.bin" })
+        XCTAssertTrue(reopenedWorkspace.children.contains { $0.name == "keep.bin" })
+
+        // 2. Also verify Large files sub-view Trash prunes both analyzeLargeFiles and ancestor bytes.
+        let canonicalHome = mockHome.standardizedFileURL.resolvingSymlinksInPath()
+        let canonicalDeepLarge = deepLargeFile.standardizedFileURL.resolvingSymlinksInPath()
+        let largeEntry = FastLargeFileEntry(
+            id: canonicalDeepLarge.path,
+            url: URL(fileURLWithPath: canonicalDeepLarge.path, isDirectory: false),
+            name: "huge.iso",
+            parentPath: canonicalDeepLarge.deletingLastPathComponent().path,
+            allocatedBytes: 65_536,
+            logicalBytes: 65_536,
+            modifiedAt: Date(),
+            isOldAndLarge: false
+        )
+        let existingLoadedRaw = await store.load(
+            forRootPath: canonicalHome.path,
+            maxAge: AnalyzeSnapshotStore.defaultMaxAge,
+            now: Date()
+        )
+        let existingLoaded = try XCTUnwrap(existingLoadedRaw)
+        let seededResult = FastTreeScanResult(
+            rootNode: existingLoaded.snapshot.result.rootNode,
+            largeFiles: [largeEntry],
+            scannedItems: existingLoaded.snapshot.result.scannedItems,
+            inaccessibleDirectoryCount: 0,
+            skippedDatalessCount: 0,
+            duration: 0.1
+        )
+        await store.save(
+            AnalyzeDiskSnapshot(
+                rootPath: canonicalHome.path,
+                rootDeviceID: existingLoaded.snapshot.rootDeviceID,
+                rootInode: existingLoaded.snapshot.rootInode,
+                capturedAt: existingLoaded.snapshot.capturedAt,
+                capturedWithFullDiskAccess: true,
+                result: seededResult
+            ),
+            now: Date()
+        )
+
+        vm.releaseCachedDataOnWindowClose()
+        vm.switchMode(to: .analyze, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let bytesBeforeLargeTrash = try XCTUnwrap(vm.analyzeTreeRoot?.allocatedBytes)
+        vm.analyzeSubView = .largeFiles
+        XCTAssertEqual(vm.analyzeLargeFiles.map(\.name), ["huge.iso"])
+        vm.toggleAnalyzeSelection(id: largeEntry.id, url: largeEntry.url)
+        vm.prepareCleanupFromCurrentSelection()
+        for _ in 0..<100 where vm.pendingPlan == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        vm.confirmAndExecutePendingPlan()
+        for _ in 0..<200 where vm.isExecuting || vm.lastBatchResult == nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(vm.analyzeLargeFiles.isEmpty)
+        XCTAssertLessThan(try XCTUnwrap(vm.analyzeTreeRoot?.allocatedBytes), bytesBeforeLargeTrash)
+        vm.dismissExecutionOverlay(rescan: false)
+
+        vm.releaseCachedDataOnWindowClose()
+        vm.switchMode(to: .analyze, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(vm.analyzeLargeFiles.isEmpty)
+    }
+
+    func testTrashingInCleanMarksAnalyzeSnapshotStaleImmediatelyAndAcrossReopen() async throws {
+        let mockHome = try makeTempDir("clean-stale-mark")
+        let derivedChild = mockHome.appendingPathComponent("Library/Developer/Xcode/DerivedData/MyApp/build.o")
+        try FileManager.default.createDirectory(at: derivedChild.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x61, count: 16_384).write(to: derivedChild)
+
+        let t0 = Date(timeIntervalSinceReferenceDate: 760_000_000)
+        let clock = OSAllocatedUnfairLock(initialState: t0)
+        let fixture = makeStudioFixture(
+            homeURL: mockHome,
+            now: { clock.withLock { $0 } }
+        )
+        let vm = fixture.viewModel
+
+        // 1. Scan Analyze at t0.
+        vm.switchMode(to: .analyze, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedAnalyze || vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isPossiblyStale, false)
+
+        // 2. Advance clock and trash a cache item in Clean mode.
+        clock.withLock { $0 = t0.addingTimeInterval(120) }
+        vm.switchMode(to: .clean, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedClean || vm.isScanningClean {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        vm.selectedCleanIDs = ["clean:xcode-derived-data"]
+        vm.prepareCleanupFromCurrentSelection()
+        for _ in 0..<100 where vm.pendingPlan == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        vm.confirmAndExecutePendingPlan()
+        for _ in 0..<200 where vm.isExecuting || vm.lastBatchResult == nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.lastBatchResult?.completion, .succeeded)
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isPossiblyStale, true)
+        vm.dismissExecutionOverlay(rescan: false)
+
+        // Verify amber "Disk changed · Refresh" pill lays out cleanly at both 760x520 and 680x460.
+        vm.switchMode(to: .analyze, autoScan: false)
+        for size in [NSSize(width: 760, height: 520), NSSize(width: 680, height: 460)] {
+            let hosting = NSHostingView(
+                rootView: DiskCleanupView(viewModel: vm).frame(width: size.width, height: size.height)
+            )
+            hosting.frame = NSRect(origin: .zero, size: size)
+            hosting.layoutSubtreeIfNeeded()
+            XCTAssertEqual(hosting.frame.size, size)
+        }
+
+        // 3. Close and reopen Analyze -> loads from disk cache with isPossiblyStale == true.
+        vm.releaseCachedDataOnWindowClose()
+        vm.switchMode(to: .analyze, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isFromDiskCache, true)
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isPossiblyStale, true)
+    }
+
+    func testGrantingFullDiskAccessBypassesIncompleteSnapshotAndRunsLiveScan() async throws {
+        if geteuid() == 0 {
+            throw XCTSkip("Running as root bypasses chmod 000 EACCES checks")
+        }
+        let mockHome = try makeTempDir("fda-upgrade")
+        let readable = mockHome.appendingPathComponent("ok/file.bin")
+        let lockedDir = mockHome.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: readable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x71, count: 8_192).write(to: readable)
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedDir.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+        }
+
+        let fdaGranted = OSAllocatedUnfairLock(initialState: false)
+        let fixture = makeStudioFixture(
+            homeURL: mockHome,
+            fullDiskAccessProvider: { fdaGranted.withLock { $0 } }
+        )
+        let vm = fixture.viewModel
+
+        // 1. Scan without FDA -> records inaccessibleDirectoryCount == 1 in disk snapshot.
+        vm.switchMode(to: .analyze, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedAnalyze || vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.analyzeInaccessibleCount, 1)
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isFromDiskCache, false)
+
+        vm.releaseCachedDataOnWindowClose()
+
+        // 2. Grant FDA and make lockedDir readable with a new file inside.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+        try Data(repeating: 0x72, count: 12_288).write(to: lockedDir.appendingPathComponent("secret.bin"))
+        fdaGranted.withLock { $0 = true }
+
+        // 3. Reopening Analyze must bypass the incomplete no-FDA snapshot and run a live scan.
+        vm.switchMode(to: .analyze, autoScan: true)
+        for _ in 0..<200 where !vm.hasScannedAnalyze || vm.isScanningAnalyze {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.analyzeSnapshotMetadata?.isFromDiskCache, false)
+        XCTAssertEqual(vm.analyzeInaccessibleCount, 0)
+        let lockedNode = try XCTUnwrap(vm.analyzeVisibleTreeChildren.first { $0.name == "locked" })
+        XCTAssertTrue(lockedNode.children.contains { $0.name == "secret.bin" })
     }
 
     func testDrillingIntoTruncatedAnalyzeNodeTriggersFocusedScanAndBackReturns() async throws {
@@ -399,6 +742,9 @@ final class DiskCleanupWindowTests: XCTestCase {
         homeURL: URL,
         probes: CleanToolProbeSnapshot = .empty,
         commandExitCode: Int32 = 0,
+        snapshotStore: (any AnalyzeSnapshotStoring)? = nil,
+        fullDiskAccessProvider: (@Sendable () -> Bool)? = nil,
+        now: (@Sendable () -> Date)? = nil,
         onCapacityChanged: (@MainActor () -> Void)? = nil
     ) -> (
         viewModel: DiskCleanupStudioViewModel,
@@ -411,6 +757,19 @@ final class DiskCleanupWindowTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
         addTeardownBlock {
             UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
+
+        let resolvedSnapshotStore: any AnalyzeSnapshotStoring
+        if let snapshotStore {
+            resolvedSnapshotStore = snapshotStore
+        } else {
+            let isolatedCacheDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LynxBarStudioSnap-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: isolatedCacheDir, withIntermediateDirectories: true)
+            addTeardownBlock {
+                try? FileManager.default.removeItem(at: isolatedCacheDir)
+            }
+            resolvedSnapshotStore = AnalyzeSnapshotStore(directoryURL: isolatedCacheDir)
         }
 
         let settings = Settings(defaults: defaults)
@@ -426,19 +785,22 @@ final class DiskCleanupWindowTests: XCTestCase {
             minimumCandidateBytes: 1
         )
         let coordinator = RemediationCoordinator()
+        let resolvedNow = now ?? { Date() }
         let executor = DiskCleanupExecutor(
             reader: LocalDiskReadAdapter(homeURL: homeURL),
             trash: fakeTrash,
             ledger: SessionActionLedger(),
             commandRunner: runner,
             homeURL: homeURL,
-            runningBundleIDsProvider: { [] }
+            runningBundleIDsProvider: { [] },
+            now: resolvedNow
         )
 
         let vm = DiskCleanupStudioViewModel(
             homeURL: homeURL,
             catalog: catalog,
             scanner: scanner,
+            snapshotStore: resolvedSnapshotStore,
             commandRunner: runner,
             uninstallInspector: AppUninstallInspector(
                 applicationDirectories: [homeURL.appendingPathComponent("Applications", isDirectory: true)],
@@ -453,8 +815,9 @@ final class DiskCleanupWindowTests: XCTestCase {
             settings: settings,
             runningBundleIDsProvider: { [] },
             freeSpaceProvider: { ("Macintosh HD", 100_000_000_000) },
-            fullDiskAccessProvider: { true },
-            onCapacityChanged: onCapacityChanged
+            fullDiskAccessProvider: fullDiskAccessProvider ?? { true },
+            onCapacityChanged: onCapacityChanged,
+            now: resolvedNow
         )
         return (vm, coordinator, settings, { trashedBox.withLock { $0 } })
     }

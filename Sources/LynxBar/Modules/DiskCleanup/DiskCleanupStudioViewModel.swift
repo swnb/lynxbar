@@ -95,6 +95,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
     @Published private(set) var hasScannedAnalyze = false
     @Published private(set) var analyzeInaccessibleCount = 0
     @Published private(set) var analyzeErrorMessage: String?
+    @Published private(set) var analyzeSnapshotMetadata: AnalyzeSnapshotMetadata?
     @Published var analyzeFocusedRowID: String?
     @Published var selectedAnalyzeIDs: Set<String> = []
 
@@ -127,6 +128,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
     let homeURL: URL
     private let catalog: CleanupCatalog
     private let scanner: FastDiskScanner
+    private let snapshotStore: any AnalyzeSnapshotStoring
     private let commandRunner: any CleanupCommandRunning
     private let uninstallInspector: AppUninstallInspector
     private let executor: DiskCleanupExecutor
@@ -141,10 +143,26 @@ final class DiskCleanupStudioViewModel: ObservableObject {
     private let onCapacityChanged: (@MainActor () -> Void)?
     private let now: @Sendable () -> Date
 
+    /// Saved parent navigation context pushed before drilling into a truncated `Analyze` package or deep subtree.
+    private struct AnalyzeParentRootEntry: Equatable {
+        let rootURL: URL
+        let currentDirectoryURL: URL
+        let focusedRowID: String?
+    }
+
+    /// Scalar capture metadata retained while an `Analyze` tree is open so post-Trash updates preserve original scan provenance.
+    private struct ActiveAnalyzeSnapshotContext: Equatable {
+        let capturedWithFullDiskAccess: Bool
+        let skippedDatalessCount: Int
+        let duration: TimeInterval
+        let fsEventID: UInt64?
+    }
+
     private var scanEvidenceVersions: [DiskCleanupMode: UUID] = [:]
     private var executionGeneration = UUID()
     private var analyzeScanGeneration = UUID()
-    private var analyzeParentRootStack: [URL] = []
+    private var analyzeParentRootStack: [AnalyzeParentRootEntry] = []
+    private var activeAnalyzeSnapshotContext: ActiveAnalyzeSnapshotContext?
     private var analyzeTrashabilityCache: [String: Bool] = [:]
     private var activePreparedPlanID: UUID?
     private var cleanScanTask: Task<Void, Never>?
@@ -156,11 +174,12 @@ final class DiskCleanupStudioViewModel: ObservableObject {
     private var executionTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
 
-    /// Initializes the Studio ViewModel with injectable scan, probe, uninstall, and execution dependencies.
+    /// Initializes the Studio ViewModel with injectable scan, snapshot cache, probe, uninstall, and execution dependencies.
     init(
         homeURL: URL = FileManager.default.homeDirectoryForCurrentUser,
         catalog: CleanupCatalog? = nil,
         scanner: FastDiskScanner = FastDiskScanner(),
+        snapshotStore: any AnalyzeSnapshotStoring = AnalyzeSnapshotStore(),
         commandRunner: any CleanupCommandRunning = CleanupCommandRunner(),
         uninstallInspector: AppUninstallInspector? = nil,
         executor: DiskCleanupExecutor,
@@ -178,6 +197,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         let standardizedHome = homeURL.standardizedFileURL
         self.homeURL = standardizedHome
         self.scanner = scanner
+        self.snapshotStore = snapshotStore
         self.catalog = catalog ?? CleanupCatalog(homeURL: standardizedHome, scanner: scanner)
         self.commandRunner = commandRunner
         let injectedBundleProvider = runningBundleIDsProvider != nil
@@ -336,6 +356,11 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         return analyzeLargeFiles.first(where: { $0.id == focusedID })?.url
     }
 
+    /// Formats the relative age of an `Analyze` snapshot using the view model's clock.
+    func formattedAnalyzeSnapshotAge(for metadata: AnalyzeSnapshotMetadata) -> String {
+        AnalyzeSnapshotMetadata.formattedRelativeAge(from: metadata.capturedAt, relativeTo: now())
+    }
+
     /// Third-party apps filtered by `uninstallSearchText`.
     var filteredUninstallApps: [InstalledAppCandidate] {
         let query = uninstallSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -455,8 +480,8 @@ final class DiskCleanupStudioViewModel: ObservableObject {
                 scanPurge()
             }
         case .analyze:
-            if !hasScannedAnalyze && !isScanningAnalyze {
-                scanAnalyze(at: analyzeRootURL)
+            if !hasScannedAnalyze && !isScanningAnalyze && analyzeScanTask == nil {
+                loadAnalyze(at: analyzeRootURL, policy: .cacheFirst())
             }
         case .uninstall:
             if !hasScannedUninstall && !isScanningUninstall {
@@ -501,7 +526,13 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         case .purge:
             scanPurge()
         case .analyze:
-            scanAnalyze(at: analyzeRootURL)
+            loadAnalyze(
+                at: analyzeRootURL,
+                policy: .forceLive,
+                preserveParentStack: !analyzeParentRootStack.isEmpty,
+                persistSnapshot: analyzeParentRootStack.isEmpty,
+                restoreDirectoryURL: analyzeCurrentDirectoryURL
+            )
         case .uninstall:
             scanUninstall()
         }
@@ -533,6 +564,8 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         analyzeTreeRoot = nil
         analyzeLargeFiles = []
         analyzeParentRootStack = []
+        activeAnalyzeSnapshotContext = nil
+        analyzeSnapshotMetadata = nil
         analyzeTrashabilityCache = [:]
         analyzeCurrentDirectoryURL = analyzeRootURL
         analyzeInaccessibleCount = 0
@@ -763,7 +796,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
 
     // MARK: - Mode 3: Analyze Actions & Keyboard Navigation
 
-    /// Prompts the user to pick a custom directory to analyze with `FastDiskScanner`.
+    /// Prompts the user to pick a custom directory to analyze with `FastDiskScanner`, preferring any valid disk snapshot first.
     func pickAndScanAnalyzeRoot() {
         guard !isExecuting && !showExecutionOverlay else { return }
         pickerTask?.cancel()
@@ -771,53 +804,159 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             guard let self else { return }
             let url = await self.directoryPicker.chooseDirectory()
             guard !Task.isCancelled, !self.isExecuting, !self.showExecutionOverlay, let url else { return }
-            self.scanAnalyze(at: url)
+            self.selectAnalyzeRoot(url)
         }
     }
 
-    /// Starts a streaming `getattrlistbulk(2)` tree scan rooted at `url`, always dropping any prior tree before scanning.
+    /// Switches the top-level `Analyze` root to `url`, avoiding I/O when already loaded or loading from disk cache first.
+    func selectAnalyzeRoot(_ url: URL) {
+        let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
+        if canonical == analyzeRootURL
+            && hasScannedAnalyze
+            && !isScanningAnalyze
+            && analyzeParentRootStack.isEmpty
+            && analyzeTreeRoot != nil {
+            analyzeCurrentDirectoryURL = canonical
+            selectedAnalyzeIDs = []
+            analyzeFocusedRowID = analyzeVisibleTreeChildren.first?.id
+            return
+        }
+        loadAnalyze(
+            at: canonical,
+            policy: .cacheFirst(),
+            preserveParentStack: false,
+            persistSnapshot: true
+        )
+    }
+
+    /// Starts a forced live streaming `getattrlistbulk(2)` tree scan rooted at `url`, dropping any prior tree immediately.
     func scanAnalyze(at url: URL, preserveParentStack: Bool = false) {
+        loadAnalyze(
+            at: url,
+            policy: .forceLive,
+            preserveParentStack: preserveParentStack,
+            persistSnapshot: !preserveParentStack
+        )
+    }
+
+    /// Loads the `Analyze` directory tree rooted at `url` using either `.cacheFirst` disk snapshots or `.forceLive` scanning.
+    func loadAnalyze(
+        at url: URL,
+        policy: AnalyzeLoadPolicy = .cacheFirst(),
+        preserveParentStack: Bool = false,
+        persistSnapshot: Bool = true,
+        restoreDirectoryURL: URL? = nil,
+        restoreFocusedRowID: String? = nil
+    ) {
         analyzeScanTask?.cancel()
         let generation = UUID()
         analyzeScanGeneration = generation
         let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
-        // Always release the previous tree before starting a new scan (even for same-root refresh) to prevent 2x peak memory.
-        analyzeTreeRoot = nil
-        analyzeLargeFiles = []
-        analyzeTrashabilityCache = [:]
-        hasScannedAnalyze = false
+        let currentFDA = fullDiskAccessProvider()
+        hasFullDiskAccess = currentFDA
+
         if !preserveParentStack {
             analyzeParentRootStack = []
         }
         analyzeRootURL = canonical
-        analyzeCurrentDirectoryURL = canonical
         analyzeErrorMessage = nil
         analyzeProgress = nil
         selectedAnalyzeIDs = []
-        analyzeFocusedRowID = nil
-        isScanningAnalyze = true
+
+        if case .forceLive = policy {
+            clearActiveAnalyzeTreeForLiveScan(canonicalRoot: canonical)
+        }
 
         let scanner = self.scanner
-        let currentDate = now()
+        let store = self.snapshotStore
+        let nowProvider = self.now
+        let currentDate = nowProvider()
 
         analyzeScanTask = Task { [weak self] in
+            if case .cacheFirst(let maxAge) = policy {
+                if let loaded = await store.load(
+                    forRootPath: canonical.path,
+                    maxAge: maxAge,
+                    now: currentDate
+                ) {
+                    guard !Task.isCancelled, let self, self.analyzeScanGeneration == generation else { return }
+                    let needsFDAUpgrade = !loaded.snapshot.capturedWithFullDiskAccess
+                        && currentFDA
+                        && loaded.snapshot.result.inaccessibleDirectoryCount > 0
+                    if !needsFDAUpgrade {
+                        self.applyAnalyzeResult(
+                            loaded.snapshot.result,
+                            metadata: AnalyzeSnapshotMetadata(
+                                capturedAt: loaded.snapshot.capturedAt,
+                                isFromDiskCache: true,
+                                isPossiblyStale: loaded.isPossiblyStale
+                            ),
+                            context: ActiveAnalyzeSnapshotContext(
+                                capturedWithFullDiskAccess: loaded.snapshot.capturedWithFullDiskAccess,
+                                skippedDatalessCount: loaded.snapshot.result.skippedDatalessCount,
+                                duration: loaded.snapshot.result.duration,
+                                fsEventID: loaded.snapshot.fsEventID
+                            ),
+                            restoreDirectoryURL: restoreDirectoryURL,
+                            restoreFocusedRowID: restoreFocusedRowID
+                        )
+                        return
+                    }
+                }
+
+                guard !Task.isCancelled, let self, self.analyzeScanGeneration == generation else { return }
+                self.clearActiveAnalyzeTreeForLiveScan(canonicalRoot: canonical)
+            }
+
             do {
+                var didComplete = false
                 for try await event in scanner.scanTree(at: canonical, now: currentDate) {
                     guard !Task.isCancelled, let self, self.analyzeScanGeneration == generation else { return }
                     switch event {
                     case .progress(let progress):
                         self.analyzeProgress = progress
                     case .completed(let result):
-                        self.analyzeTreeRoot = result.rootNode
-                        self.analyzeCurrentDirectoryURL = result.rootNode.url
-                        self.analyzeLargeFiles = result.largeFiles
-                        self.analyzeInaccessibleCount = result.inaccessibleDirectoryCount
-                        self.analyzeFocusedRowID = result.rootNode.children.first?.id
-                        self.analyzeProgress = nil
-                        self.hasScannedAnalyze = true
-                        self.isScanningAnalyze = false
-                        self.bumpEvidenceVersion(for: .analyze)
+                        didComplete = true
+                        let completedAt = nowProvider()
+                        if persistSnapshot,
+                           let identity = AnalyzeSnapshotStore.readDirectoryIdentity(at: result.rootNode.id) {
+                            let snapshot = AnalyzeDiskSnapshot(
+                                rootPath: result.rootNode.id,
+                                rootDeviceID: identity.deviceID,
+                                rootInode: identity.inode,
+                                capturedAt: completedAt,
+                                capturedWithFullDiskAccess: currentFDA,
+                                fsEventID: nil,
+                                result: result
+                            )
+                            await store.save(snapshot, now: completedAt)
+                        }
+                        guard !Task.isCancelled, self.analyzeScanGeneration == generation else { return }
+                        self.applyAnalyzeResult(
+                            result,
+                            metadata: AnalyzeSnapshotMetadata(
+                                capturedAt: completedAt,
+                                isFromDiskCache: false,
+                                isPossiblyStale: false
+                            ),
+                            context: ActiveAnalyzeSnapshotContext(
+                                capturedWithFullDiskAccess: currentFDA,
+                                skippedDatalessCount: result.skippedDatalessCount,
+                                duration: result.duration,
+                                fsEventID: nil
+                            ),
+                            restoreDirectoryURL: restoreDirectoryURL,
+                            restoreFocusedRowID: restoreFocusedRowID
+                        )
                     }
+                }
+                if !didComplete,
+                   !Task.isCancelled,
+                   let self,
+                   self.analyzeScanGeneration == generation {
+                    self.isScanningAnalyze = false
+                    self.analyzeProgress = nil
+                    self.analyzeScanTask = nil
                 }
             } catch is CancellationError {
                 return
@@ -826,18 +965,82 @@ final class DiskCleanupStudioViewModel: ObservableObject {
                 self.analyzeErrorMessage = error.localizedDescription
                 self.isScanningAnalyze = false
                 self.analyzeProgress = nil
+                self.analyzeScanTask = nil
             }
         }
     }
 
-    /// Drills into a child directory inside `Analyze` tree view, triggering an on-demand focused scan when descendants were pruned.
+    /// Releases the prior `Analyze` tree before a live scan begins to avoid 2x peak memory, and marks scanning active.
+    private func clearActiveAnalyzeTreeForLiveScan(canonicalRoot: URL) {
+        analyzeTreeRoot = nil
+        analyzeLargeFiles = []
+        analyzeTrashabilityCache = [:]
+        analyzeSnapshotMetadata = nil
+        activeAnalyzeSnapshotContext = nil
+        analyzeInaccessibleCount = 0
+        analyzeCurrentDirectoryURL = canonicalRoot
+        analyzeFocusedRowID = nil
+        hasScannedAnalyze = false
+        isScanningAnalyze = true
+    }
+
+    /// Populates `Analyze` presentation state from either a validated disk snapshot or a freshly completed live scan.
+    private func applyAnalyzeResult(
+        _ result: FastTreeScanResult,
+        metadata: AnalyzeSnapshotMetadata,
+        context: ActiveAnalyzeSnapshotContext,
+        restoreDirectoryURL: URL?,
+        restoreFocusedRowID: String?
+    ) {
+        let rootNode = result.rootNode
+        let resolvedDirectoryURL: URL
+        if let restoreDirectoryURL,
+           let matchedNode = rootNode.node(at: restoreDirectoryURL),
+           matchedNode.isDirectory {
+            resolvedDirectoryURL = matchedNode.url
+        } else {
+            resolvedDirectoryURL = rootNode.url
+        }
+
+        analyzeTreeRoot = rootNode
+        analyzeCurrentDirectoryURL = resolvedDirectoryURL
+        analyzeLargeFiles = result.largeFiles
+        analyzeInaccessibleCount = result.inaccessibleDirectoryCount
+        analyzeTrashabilityCache = [:]
+        let visibleChildren = analyzeVisibleTreeChildren
+        if let restoreFocusedRowID,
+           visibleChildren.contains(where: { $0.id == restoreFocusedRowID }) {
+            analyzeFocusedRowID = restoreFocusedRowID
+        } else {
+            analyzeFocusedRowID = visibleChildren.first?.id
+        }
+        analyzeSnapshotMetadata = metadata
+        activeAnalyzeSnapshotContext = context
+        analyzeProgress = nil
+        hasScannedAnalyze = true
+        isScanningAnalyze = false
+        analyzeScanTask = nil
+        bumpEvidenceVersion(for: .analyze)
+    }
+
+    /// Drills into a child directory inside `Analyze` tree view, triggering an ephemeral focused scan when descendants were pruned.
     func drillIntoAnalyzeNode(_ node: SpaceTreeNode) {
         guard node.isDirectory else { return }
         if node.hasUnloadedChildren {
-            if analyzeParentRootStack.last != analyzeRootURL {
-                analyzeParentRootStack.append(analyzeRootURL)
+            let entry = AnalyzeParentRootEntry(
+                rootURL: analyzeRootURL,
+                currentDirectoryURL: analyzeCurrentDirectoryURL,
+                focusedRowID: node.id
+            )
+            if analyzeParentRootStack.last?.rootURL != analyzeRootURL {
+                analyzeParentRootStack.append(entry)
             }
-            scanAnalyze(at: node.url, preserveParentStack: true)
+            loadAnalyze(
+                at: node.url,
+                policy: .forceLive,
+                preserveParentStack: true,
+                persistSnapshot: false
+            )
             return
         }
         analyzeCurrentDirectoryURL = node.url
@@ -845,7 +1048,7 @@ final class DiskCleanupStudioViewModel: ObservableObject {
         analyzeFocusedRowID = node.children.first?.id
     }
 
-    /// Navigates up one directory level inside `Analyze` tree view, stepping back across on-demand deep scan roots when needed.
+    /// Navigates up one directory level inside `Analyze` tree view, restoring the parent root from disk cache when popping a deep drill.
     func navigateAnalyzeParent() {
         let chain = analyzeBreadcrumbs
         if chain.count >= 2 {
@@ -856,8 +1059,15 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             analyzeFocusedRowID = previousCurrent.id
             return
         }
-        if let previousRoot = analyzeParentRootStack.popLast() {
-            scanAnalyze(at: previousRoot, preserveParentStack: true)
+        if let entry = analyzeParentRootStack.popLast() {
+            loadAnalyze(
+                at: entry.rootURL,
+                policy: .cacheFirst(),
+                preserveParentStack: true,
+                persistSnapshot: analyzeParentRootStack.isEmpty,
+                restoreDirectoryURL: entry.currentDirectoryURL,
+                restoreFocusedRowID: entry.focusedRowID
+            )
         }
     }
 
@@ -1341,8 +1551,10 @@ final class DiskCleanupStudioViewModel: ObservableObject {
             }
             if didModifyDisk {
                 self.onCapacityChanged?()
+                await self.reconcileAnalyzeCacheAfterCleanup(plan: plan, result: batchResult)
             }
 
+            guard self.executionGeneration == runGeneration else { return }
             self.activeTaskID = nil
             self.lastBatchResult = batchResult
             self.isExecuting = false
@@ -1408,6 +1620,115 @@ final class DiskCleanupStudioViewModel: ObservableObject {
     /// Advances the per-mode evidence version token so any prior confirmation plan for `targetMode` becomes stale.
     private func bumpEvidenceVersion(for targetMode: DiskCleanupMode) {
         scanEvidenceVersions[targetMode] = UUID()
+    }
+
+    /// Prunes the active `Analyze` tree and persists the updated snapshot after Analyze Trash, or flags snapshots stale after other cleanup modes.
+    private func reconcileAnalyzeCacheAfterCleanup(
+        plan: PreparedStudioCleanupPlan,
+        result: StudioCleanupBatchResult
+    ) async {
+        if plan.mode != .analyze {
+            await snapshotStore.markDiskMutated(at: now())
+            if let meta = analyzeSnapshotMetadata {
+                analyzeSnapshotMetadata = AnalyzeSnapshotMetadata(
+                    capturedAt: meta.capturedAt,
+                    isFromDiskCache: meta.isFromDiskCache,
+                    isPossiblyStale: true
+                )
+            }
+            return
+        }
+
+        let succeededIDs = Set(result.items.filter { $0.outcome == .succeeded }.map(\.id))
+        var removedTargets: [AnalyzeRemovedTarget] = []
+        var removedPaths = Set<String>()
+
+        for task in plan.tasks where succeededIDs.contains(task.id) {
+            guard case .moveToTrash(let targets) = task.action else { continue }
+            for target in targets {
+                let targetPath = target.url.standardizedFileURL.path
+                removedPaths.insert(targetPath)
+                if let node = analyzeTreeRoot?.node(at: target.url) {
+                    removedTargets.append(AnalyzeRemovedTarget(
+                        path: node.id,
+                        allocatedBytes: node.allocatedBytes,
+                        logicalBytes: node.logicalBytes,
+                        itemCount: node.itemCount
+                    ))
+                } else if let large = analyzeLargeFiles.first(where: { $0.id == targetPath }) {
+                    removedTargets.append(AnalyzeRemovedTarget(
+                        path: large.id,
+                        allocatedBytes: large.allocatedBytes,
+                        logicalBytes: large.logicalBytes,
+                        itemCount: 1
+                    ))
+                } else {
+                    removedTargets.append(AnalyzeRemovedTarget(
+                        path: targetPath,
+                        allocatedBytes: task.estimatedBytes,
+                        logicalBytes: task.estimatedBytes,
+                        itemCount: 1
+                    ))
+                }
+            }
+        }
+
+        guard let root = analyzeTreeRoot, !removedTargets.isEmpty else {
+            await snapshotStore.markDiskMutated(at: now())
+            if let meta = analyzeSnapshotMetadata {
+                analyzeSnapshotMetadata = AnalyzeSnapshotMetadata(
+                    capturedAt: meta.capturedAt,
+                    isFromDiskCache: meta.isFromDiskCache,
+                    isPossiblyStale: true
+                )
+            }
+            return
+        }
+
+        let prunedRoot = root.pruning(removedTargets: removedTargets)
+        let prunedLargeFiles = SpaceTreeNode.filterLargeFiles(analyzeLargeFiles, removingPaths: removedPaths)
+        analyzeTreeRoot = prunedRoot
+        analyzeLargeFiles = prunedLargeFiles
+        analyzeInaccessibleCount = prunedRoot.inaccessibleDirectoryCount
+        if prunedRoot.node(at: analyzeCurrentDirectoryURL) == nil {
+            analyzeCurrentDirectoryURL = prunedRoot.url
+        }
+        let validIDs = analyzeSubView == .tree
+            ? analyzeVisibleTreeChildren.map(\.id)
+            : analyzeLargeFiles.map(\.id)
+        if let focused = analyzeFocusedRowID, !validIDs.contains(focused) {
+            analyzeFocusedRowID = validIDs.first
+        }
+        analyzeTrashabilityCache = [:]
+        bumpEvidenceVersion(for: .analyze)
+
+        if analyzeParentRootStack.isEmpty {
+            if let identity = AnalyzeSnapshotStore.readDirectoryIdentity(at: prunedRoot.id) {
+                let savedAt = now()
+                let originalCapturedAt = analyzeSnapshotMetadata?.capturedAt ?? savedAt
+                let context = activeAnalyzeSnapshotContext
+                let updatedResult = FastTreeScanResult(
+                    rootNode: prunedRoot,
+                    largeFiles: prunedLargeFiles,
+                    scannedItems: prunedRoot.itemCount,
+                    inaccessibleDirectoryCount: prunedRoot.inaccessibleDirectoryCount,
+                    skippedDatalessCount: context?.skippedDatalessCount ?? 0,
+                    duration: context?.duration ?? 0
+                )
+                let updatedSnapshot = AnalyzeDiskSnapshot(
+                    rootPath: prunedRoot.id,
+                    rootDeviceID: identity.deviceID,
+                    rootInode: identity.inode,
+                    capturedAt: originalCapturedAt,
+                    capturedWithFullDiskAccess: context?.capturedWithFullDiskAccess ?? hasFullDiskAccess,
+                    fsEventID: context?.fsEventID,
+                    result: updatedResult
+                )
+                await snapshotStore.save(updatedSnapshot, now: savedAt)
+            }
+        } else {
+            await snapshotStore.markDiskMutated(at: now())
+        }
     }
 
     private func clearSucceededSelections(

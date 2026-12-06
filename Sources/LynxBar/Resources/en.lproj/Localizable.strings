@@ -1441,3 +1441,10 @@
 "Repeated contribution under active system pressure · quitting is recommended." = "Repeated contribution under active system pressure · quitting is recommended.";
 "Quit asks the application to close cleanly. Force Quit terminates it immediately." = "Quit asks the application to close cleanly. Force Quit terminates it immediately.";
 "Quit sends SIGTERM to this process. Force Quit sends SIGKILL immediately." = "Quit sends SIGTERM to this process. Force Quit sends SIGKILL immediately.";
+
+/* Analyze Snapshot Cache */
+"just now" = "just now";
+"Snapshot · %@" = "Snapshot · %@";
+"Disk changed · Refresh" = "Disk changed · Refresh";
+"Loaded from local disk snapshot. Press Rescan to scan live." = "Loaded from local disk snapshot. Press Rescan to scan live.";
+"Disk contents changed since this snapshot was captured. Click to scan live." = "Disk contents changed since this snapshot was captured. Click to scan live.";

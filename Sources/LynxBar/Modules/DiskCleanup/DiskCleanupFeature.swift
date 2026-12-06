@@ -39,6 +39,7 @@ final class DiskCleanupFeature {
         self.remediationDemandBridge = remediationDemandBridge
         self.viewModel = DiskCleanupStudioViewModel(
             scanner: scanner,
+            snapshotStore: AnalyzeSnapshotStore(),
             commandRunner: commandRunner,
             executor: executor,
             coordinator: coordinator,
