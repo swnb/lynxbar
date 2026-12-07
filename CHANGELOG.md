@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-07
+
+### Added
+- **Bounded LZFSE Disk Snapshot Cache for Disk Cleanup `Analyze` Mode (`AnalyzeSnapshotStore`)**:
+  - Persisted bounded `Analyze` scan trees as compact relative-name binary property lists compressed with native Foundation LZFSE under `~/Library/Caches/com.swnb.LynxBar/analyze-snapshots/` (already excluded from `Clean` self-cleanup) with strict hard caps (at most 3 LRU root entries, `<= 2 MiB` per file, `<= 4 MiB` total, 7-day TTL, and `32 MiB` decompression guard).
+  - Eliminated redundant full-directory re-scans on window reopen, root switching, and returning from truncated deep folder or `.app` bundle drill-downs while keeping closed-window resident memory at `0 B` and background I/O at zero.
+  - Added live `lstat(2)` `(st_dev, st_ino)` root identity validation, automatic Full Disk Access upgrade re-scan when prior snapshots skipped inaccessible directories, and a compact bottom-bar freshness badge (`Snapshot · <age>` or clickable amber `Disk changed · Refresh`) with bilingual `en` / `zh-Hans` localization.
+- **In-Place Tree Pruning & Cross-Mode Stale Tracking**:
+  - Added pure `SpaceTreeNode.pruning(removedTargets:)` and `filterLargeFiles(_:removingPaths:)` so moving items to Trash in `Analyze` (both directory tree and deep `Large files` rows) updates ancestor totals and persists the pruned snapshot without triggering a full rescan, preserving rolled-up `hasUnloadedChildren` bytes.
+  - Added a monotonic `mutation-marker.plist` marker updated by `Clean`, `Purge`, and `Uninstall` mutations so `Analyze` snapshots surface an inline refresh hint across window closes and app restarts.
+
 ## [0.3.2] - 2026-12-04
 
 ### Added
