@@ -1,6 +1,6 @@
 cask "lynxbar" do
-  version "0.3.3"
-  sha256 "9c2c0c7534305701033ae28e4f1baa22e58a2e1118d947e2505c7097bcbc8e04"
+  version "0.3.4"
+  sha256 "31c47d9bb6a0d36dfeda42168331b7373920c157cb85ff2b2ff838eeb48bb4cb"
 
   url "https://github.com/swnb/lynxbar/releases/download/v#{version}/LynxBar-#{version}-universal-unsigned.dmg"
   name "LynxBar"
@@ -12,7 +12,7 @@ cask "lynxbar" do
     strategy :github_latest
   end
 
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "LynxBar.app"
 
@@ -20,6 +20,8 @@ cask "lynxbar" do
     system_command "/usr/bin/xattr",
                    args: ["-cr", "#{appdir}/LynxBar.app"]
   end
+
+  uninstall quit: "com.swnb.LynxBar"
 
   zap trash: [
     "~/Library/Application Support/LynxBar",
