@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-10
+
+### Fixed
+- **Homebrew Cask Upgrade Lifecycle & Deprecation Warning (`scripts/render-cask.py`)**:
+  - Added `uninstall quit: "com.swnb.LynxBar"` to the generated Homebrew Cask so `brew upgrade --cask swnb/tap/lynxbar` quits the running menu bar app before replacing `/Applications/LynxBar.app` and automatically reopens the upgraded version instead of leaving the previous binary running in memory.
+  - Updated `depends_on macos: ">= :sonoma"` to `depends_on macos: :sonoma` to eliminate Homebrew's deprecated string-comparison warning, and added regression tests in `scripts/test_render_cask.py`.
+
 ## [0.3.3] - 2026-12-07
 
 ### Added
