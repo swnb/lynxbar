@@ -104,7 +104,12 @@ def extract_sha256_from_sums(sums_path: Path, filename: str) -> str:
 
 
 def render_cask(spec: CaskSpec) -> str:
-    """Render the complete Ruby Homebrew Cask definition from a validated CaskSpec."""
+    """Render the complete Ruby Homebrew Cask definition from a validated CaskSpec.
+
+    Includes ``uninstall quit: "com.swnb.LynxBar"`` so Homebrew quits the running
+    menu bar app before replacing it on upgrade/uninstall and reopens it after
+    upgrade.
+    """
     dmg_suffix = "" if spec.signed else "-unsigned"
     lines = [
         'cask "lynxbar" do',
@@ -121,7 +126,7 @@ def render_cask(spec: CaskSpec) -> str:
         "    strategy :github_latest",
         "  end",
         "",
-        '  depends_on macos: ">= :sonoma"',
+        "  depends_on macos: :sonoma",
         "",
         '  app "LynxBar.app"',
         "",
@@ -140,6 +145,8 @@ def render_cask(spec: CaskSpec) -> str:
 
     lines.extend(
         [
+            '  uninstall quit: "com.swnb.LynxBar"',
+            "",
             "  zap trash: [",
             '    "~/Library/Application Support/LynxBar",',
             '    "~/Library/Preferences/com.swnb.LynxBar.plist",',

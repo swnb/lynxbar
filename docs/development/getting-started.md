@@ -156,7 +156,7 @@ See [Contributing Guide — Adding a New `AIUsageProvider`](../../CONTRIBUTING.m
 
 When `.github/workflows/release.yml` publishes a stable release (any `vMAJOR.MINOR.PATCH` version without a prerelease hyphen), it validates and syncs `Casks/lynxbar.rb` automatically.
 
-1. Before creating the GitHub Release, the `release` job runs `scripts/render-cask.py --sha256-from-sums dist/SHA256SUMS.txt --verify-ruby`. It selects `-universal.dmg` without a `postflight` block for Developer ID signed builds, and `-universal-unsigned.dmg` with the `xattr -cr` `postflight` block for unsigned builds.
+1. Before creating the GitHub Release, the `release` job runs `scripts/render-cask.py --sha256-from-sums dist/SHA256SUMS.txt --verify-ruby`. It emits `depends_on macos: :sonoma` and `uninstall quit: "com.swnb.LynxBar"` (so `brew upgrade` quits and reopens the menu bar app cleanly), selecting `-universal.dmg` without a `postflight` block for Developer ID signed builds, and `-universal-unsigned.dmg` with the `xattr -cr` `postflight` block for unsigned builds.
 2. After the release publishes, the `sync-homebrew-cask` job updates `Casks/lynxbar.rb` on `swnb/lynxbar` (`main`) and in the Homebrew tap repository. Both updates pass `--skip-if-older` so backport releases never overwrite a newer Cask version. If branch protection blocks the push to `swnb/lynxbar` `main`, the job emits a warning and continues syncing the tap repository.
 
 ### GitHub Actions configuration
