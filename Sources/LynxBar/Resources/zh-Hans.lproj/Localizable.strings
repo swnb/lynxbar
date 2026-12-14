@@ -1448,3 +1448,36 @@
 "Disk changed · Refresh" = "磁盘有变动 · 刷新";
 "Loaded from local disk snapshot. Press Rescan to scan live." = "已从本地磁盘快照秒开，点击重新扫描可实时刷新。";
 "Disk contents changed since this snapshot was captured. Click to scan live." = "自上次快照以来磁盘内容已变化，点击立即实时扫描。";
+
+/* 磁盘 SMART 寿命与健康度 */
+"Disk health" = "磁盘健康";
+"Disk health and lifespan" = "磁盘健康与寿命";
+"Select SMART physical disk" = "选择 SMART 物理磁盘";
+"Lifespan remaining" = "剩余寿命";
+"Total written (TBW)" = "累计写入 (TBW)";
+"SMART details" = "SMART 详情";
+"Disk SMART details" = "磁盘 SMART 硬件详情";
+"Model" = "型号";
+"SMART status" = "SMART 状态";
+"Estimated life" = "估算寿命";
+"Available spare" = "可用备用块";
+"Data written (TBW)" = "累计写入 (TBW)";
+"Data read" = "累计读取";
+"Power-on hours" = "通电时长";
+"Power cycles" = "通电次数";
+"Unsafe shutdowns" = "非正常断电";
+"Media errors" = "介质错误";
+"%lld%% used · %@" = "已用 %lld%% · %@";
+"%lldh power-on" = "通电 %lld 小时";
+"%lld power cycles" = "通电 %lld 次";
+"%lld%% remaining (%lld%% used)" = "剩余 %lld%%（已用 %lld%%）";
+"%lld%% (threshold %lld%%)" = "%lld%%（阈值 %lld%%）";
+"%lld hours" = "%lld 小时";
+"Disk lifespan needs attention" = "磁盘寿命需要关注";
+"Disk SMART warning detected" = "检测到磁盘 SMART 硬件告警";
+"Internal SSD estimated life remaining is %@. Back up important data." = "内置 SSD 估算剩余寿命为 %@，建议及时备份重要数据。";
+"Internal disk reported wear or media errors. Review SMART details and back up data." = "内置磁盘报告寿命衰减或介质错误，请检查 SMART 详情并备份数据。";
+"Internal disk reported a critical SMART hardware warning. Back up your data immediately." = "内置磁盘报告严重 SMART 硬件告警，请立即备份重要数据。";
+"metricHelp.diskSMARTLifespan.title" = "SSD 寿命与 SMART 健康度";
+"metricHelp.diskSMARTLifespan.what" = "通过 macOS 公开 IOKit SMART 插件读取的估算剩余标称寿命（100% 减去 NVMe 已用百分比）、十进制累计主机写入量（TBW）及备用闪存块余量。";
+"metricHelp.diskSMARTLifespan.why" = "用于长期观察 SSD 闪存损耗。已用寿命超过 100% 仅表示超出厂商标称写入耐久而非立刻损坏，但若出现严重 SMART 告警或介质错误请立即备份数据。";

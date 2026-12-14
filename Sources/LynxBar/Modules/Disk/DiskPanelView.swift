@@ -52,6 +52,139 @@ enum DiskPanelPresentation {
             && selectedRange != .minute
             && totalsStatus != .complete
     }
+
+    /// 可展开 SMART 硬件详情行数据项。
+    struct SMARTDetailItem: Equatable, Sendable {
+        let label: String
+        let value: String
+    }
+
+    /// 返回 SMART 健康级别对应的本地化状态词。
+    static func smartHealthWord(for status: DiskSMARTHealthStatus) -> String {
+        switch status {
+        case .healthy:
+            return NSLocalizedString("Healthy", comment: "")
+        case .warning:
+            return NSLocalizedString("Attention", comment: "")
+        case .critical:
+            return NSLocalizedString("Critical", comment: "")
+        }
+    }
+
+    /// 格式化物理磁盘估算剩余寿命主读数（如 `92%`、`0%`）；无百分比的 ATA 盘回退为健康状态词。
+    static func smartRemainingLifeText(for disk: PhysicalDiskSMART) -> String {
+        if let remaining = disk.remainingLifePercent {
+            return "\(remaining)%"
+        }
+        return smartHealthWord(for: disk.status)
+    }
+
+    /// 格式化剩余寿命副文案（如 `8% used · Healthy`、`108% used · Attention`）；无百分比时展示协议来源。
+    static func smartWearDetailText(for disk: PhysicalDiskSMART) -> String {
+        if let used = disk.percentageUsed {
+            return String(
+                format: NSLocalizedString("%lld%% used · %@", comment: ""),
+                Int64(used),
+                smartHealthWord(for: disk.status)
+            )
+        }
+        return disk.protocolKind == .nvme ? "NVMe SMART" : "ATA SMART"
+    }
+
+    /// 格式化累计主机写入量（十进制 SI TBW，如 `204.4 TB`）。
+    static func smartTBWValueText(for disk: PhysicalDiskSMART) -> String {
+        disk.totalBytesWritten.map(Formatters.decimalBytes)
+            ?? NSLocalizedString("Unavailable", comment: "")
+    }
+
+    /// 格式化累计写入列副文案（优先展示累计通电小时数，缺失时回退通电循环次数）。
+    static func smartPowerOnDetailText(for disk: PhysicalDiskSMART) -> String? {
+        if let hours = disk.powerOnHours {
+            return String(
+                format: NSLocalizedString("%lldh power-on", comment: ""),
+                Int64(hours)
+            )
+        }
+        if let cycles = disk.powerCycles {
+            return String(
+                format: NSLocalizedString("%lld power cycles", comment: ""),
+                Int64(cycles)
+            )
+        }
+        return nil
+    }
+
+    /// 按可用 SMART 硬件字段动态构造折叠详情行，避免为不支持的属性渲染伪造占位值。
+    static func smartDetailItems(for disk: PhysicalDiskSMART) -> [SMARTDetailItem] {
+        let modelValue = disk.firmwareRevision.map { "\(disk.modelName) (\($0))" } ?? disk.modelName
+        let baseStatus = smartHealthWord(for: disk.status)
+        let statusValue = disk.criticalWarningMask != 0
+            ? String(format: "%@ (0x%02X)", baseStatus, disk.criticalWarningMask)
+            : baseStatus
+
+        var rows: [SMARTDetailItem] = [
+            SMARTDetailItem(label: "Model", value: modelValue),
+            SMARTDetailItem(label: "SMART status", value: statusValue),
+        ]
+
+        if let used = disk.percentageUsed, let remaining = disk.remainingLifePercent {
+            rows.append(SMARTDetailItem(
+                label: "Estimated life",
+                value: String(
+                    format: NSLocalizedString("%lld%% remaining (%lld%% used)", comment: ""),
+                    Int64(remaining),
+                    Int64(used)
+                )
+            ))
+        }
+        if let spare = disk.availableSparePercent {
+            let spareText: String
+            if let threshold = disk.availableSpareThresholdPercent, threshold > 0 {
+                spareText = String(
+                    format: NSLocalizedString("%lld%% (threshold %lld%%)", comment: ""),
+                    Int64(spare),
+                    Int64(threshold)
+                )
+            } else {
+                spareText = "\(spare)%"
+            }
+            rows.append(SMARTDetailItem(label: "Available spare", value: spareText))
+        }
+        if let written = disk.totalBytesWritten {
+            rows.append(SMARTDetailItem(
+                label: "Data written (TBW)",
+                value: Formatters.decimalBytes(written)
+            ))
+        }
+        if let read = disk.totalBytesRead {
+            rows.append(SMARTDetailItem(
+                label: "Data read",
+                value: Formatters.decimalBytes(read)
+            ))
+        }
+        if let hours = disk.powerOnHours {
+            rows.append(SMARTDetailItem(
+                label: "Power-on hours",
+                value: String(
+                    format: NSLocalizedString("%lld hours", comment: ""),
+                    Int64(hours)
+                )
+            ))
+        }
+        if let cycles = disk.powerCycles {
+            rows.append(SMARTDetailItem(label: "Power cycles", value: "\(cycles)"))
+        }
+        if let unsafe = disk.unsafeShutdowns {
+            rows.append(SMARTDetailItem(label: "Unsafe shutdowns", value: "\(unsafe)"))
+        }
+        if let errors = disk.mediaErrors {
+            rows.append(SMARTDetailItem(label: "Media errors", value: "\(errors)"))
+        }
+        if let temp = disk.temperatureCelsius {
+            rows.append(SMARTDetailItem(label: "Temperature", value: String(format: "%.1f °C", temp)))
+        }
+        return rows
+    }
 }
 
 /// 磁盘详情页：支持 `Storage`（主卷容量、APFS 可清除空间说明、清理与废纸篓、容量趋势与净变化、多卷 Finder/安全弹出）与 `Activity`（实时读写、趋势峰值与总量、全量 `All/Read/Write` 进程榜与物理盘）双视角切换。
@@ -62,6 +195,8 @@ struct DiskPanelView: View {
     @State private var selectedProcess: DiskProcessProvider.Usage?
     @State private var ejectingMountPoint: String?
     @State private var volumeActionError: String?
+    @State private var smartDetailsExpanded = false
+    @State private var selectedSMARTBSDName: String?
     private let openCleanup: (DiskCleanupMode) -> Void
     private let onOpenSettings: (() -> Void)?
 
@@ -109,6 +244,16 @@ struct DiskPanelView: View {
     private var physicalDisks: [PhysicalDiskActivity] {
         viewModel.activitySnapshot.disks
     }
+    private var smartDisks: [PhysicalDiskSMART] {
+        viewModel.snapshot.smartDisks
+    }
+    private var activeSMARTDisk: PhysicalDiskSMART? {
+        if let selected = selectedSMARTBSDName,
+           let matched = smartDisks.first(where: { $0.bsdName == selected }) {
+            return matched
+        }
+        return viewModel.snapshot.primarySMARTDisk
+    }
 
     var body: some View {
         ScrollView {
@@ -133,12 +278,15 @@ struct DiskPanelView: View {
         }
     }
 
-    /// 空间与卷子视角内容：主卷容量（单卷时内嵌访达入口）、安全清理与废纸篓、容量趋势（含区间净变化），以及多卷/外接卷时的「已挂载卷」卡片。
+    /// 空间与卷子视角内容：主卷容量（单卷时内嵌访达入口）、安全清理与废纸篓、容量趋势（含区间净变化）、物理盘 SMART 寿命与健康卡，以及多卷/外接卷时的「已挂载卷」卡片。
     @ViewBuilder
     private var storageContent: some View {
         primaryCapacityCard
         safeCleanupCard
         capacityTrendCard
+        if let disk = activeSMARTDisk {
+            diskHealthCard(for: disk)
+        }
         if showsMountedVolumesCard {
             mountedVolumesCard
         }
@@ -431,6 +579,103 @@ struct DiskPanelView: View {
             }
             .padding(10)
             .frame(height: 156)
+        }
+    }
+
+    // MARK: - 物理磁盘 SMART 寿命与健康度卡片
+
+    /// 展示物理 SSD 估算剩余寿命、累计写入（TBW）及可折叠完整 SMART 硬件详情；多块 SMART 盘时支持在卡片头部切换。
+    private func diskHealthCard(for disk: PhysicalDiskSMART) -> some View {
+        let tint = smartTint(for: disk.status)
+        let rows = DiskPanelPresentation.smartDetailItems(for: disk)
+        return V2Card(accentTint: disk.status == .healthy ? nil : tint) {
+            VStack(spacing: 0) {
+                IconSectionHeader(
+                    systemName: "heart.text.square",
+                    title: "Disk health",
+                    tint: tint,
+                    accessibilityLabel: "Disk health and lifespan",
+                    helpTopic: .diskSMARTLifespan
+                ) {
+                    if smartDisks.count > 1 {
+                        LynxSegmentedPill(
+                            options: smartDisks.map(\.bsdName),
+                            selection: disk.bsdName,
+                            title: { $0 },
+                            minItemWidth: 38,
+                            itemHeight: 19,
+                            onSelect: { selectedSMARTBSDName = $0 }
+                        )
+                        .accessibilityLabel("Select SMART physical disk")
+                    } else {
+                        Text(disk.modelName)
+                            .font(Theme.Font.microMono)
+                            .foregroundStyle(Theme.mutedInk)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+
+                HStack {
+                    ContextColumn(
+                        systemName: smartIcon(for: disk.status),
+                        label: "Lifespan remaining",
+                        value: DiskPanelPresentation.smartRemainingLifeText(for: disk),
+                        detail: DiskPanelPresentation.smartWearDetailText(for: disk),
+                        color: tint
+                    )
+                    Divider().overlay(Theme.divider)
+                    ContextColumn(
+                        systemName: "internaldrive",
+                        label: "Total written (TBW)",
+                        value: DiskPanelPresentation.smartTBWValueText(for: disk),
+                        detail: DiskPanelPresentation.smartPowerOnDetailText(for: disk),
+                        color: Theme.disk
+                    )
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 68)
+
+                Divider().overlay(Theme.divider)
+
+                DisclosureRow(
+                    title: "SMART details",
+                    subtitle: "",
+                    systemName: "info.circle",
+                    tint: Theme.secondaryInk,
+                    accessibilityLabel: "Disk SMART details",
+                    isExpanded: $smartDetailsExpanded
+                ) {
+                    VStack(spacing: 0) {
+                        ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                            if index > 0 {
+                                Divider().overlay(Theme.divider)
+                            }
+                            DiskSMARTDetailRow(label: row.label, value: row.value)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 返回 SMART 健康级别对应的语义色。
+    private func smartTint(for status: DiskSMARTHealthStatus) -> Color {
+        switch status {
+        case .healthy: return Theme.health
+        case .warning: return Theme.warning
+        case .critical: return Theme.critical
+        }
+    }
+
+    /// 返回 SMART 健康级别对应的 SF Symbol 图标名。
+    private func smartIcon(for status: DiskSMARTHealthStatus) -> String {
+        switch status {
+        case .healthy: return "checkmark.circle"
+        case .warning: return "exclamationmark.triangle"
+        case .critical: return "exclamationmark.octagon"
         }
     }
 
@@ -1342,5 +1587,30 @@ private struct PhysicalDiskActivityRow: View {
             .font(Theme.Font.microMono)
             .monospacedDigit()
         }
+    }
+}
+
+/// 磁盘 SMART 折叠详情中的单项键值行，保持与 `BatteryDetailRow` 一致的等宽数字与无障碍语义。
+private struct DiskSMARTDetailRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(LocalizedStringKey(label))
+                .font(Theme.Font.caption)
+                .foregroundStyle(Theme.secondaryInk)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            Text(value)
+                .font(Theme.Font.captionMono)
+                .foregroundStyle(Theme.ink)
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .accessibilityElement(children: .combine)
     }
 }

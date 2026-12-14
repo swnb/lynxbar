@@ -24,6 +24,7 @@ enum MetricHelpTopic: String, CaseIterable, Hashable, Sendable, Identifiable {
     case diskPhysicalDisks
     case diskStorageThresholds
     case diskCapacityVsIO
+    case diskSMARTLifespan
 
     // Network
     case networkThroughput
@@ -68,7 +69,7 @@ enum MetricHelpTopic: String, CaseIterable, Hashable, Sendable, Identifiable {
             return Theme.warning
         case .memoryPressure, .memorySwap, .memoryCompressed, .memoryApp, .memoryWired, .memoryCached:
             return Theme.memory
-        case .diskPurgeable, .diskIOPS, .diskPhysicalDisks, .diskStorageThresholds, .diskCapacityVsIO:
+        case .diskPurgeable, .diskIOPS, .diskPhysicalDisks, .diskStorageThresholds, .diskCapacityVsIO, .diskSMARTLifespan:
             return Theme.disk
         case .networkThroughput, .networkExternalTraffic, .networkPublicIP, .networkPrivateIP, .networkIPv6, .networkMAC:
             return Theme.networkInput

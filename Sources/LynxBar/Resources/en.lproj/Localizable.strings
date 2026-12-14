@@ -1448,3 +1448,36 @@
 "Disk changed · Refresh" = "Disk changed · Refresh";
 "Loaded from local disk snapshot. Press Rescan to scan live." = "Loaded from local disk snapshot. Press Rescan to scan live.";
 "Disk contents changed since this snapshot was captured. Click to scan live." = "Disk contents changed since this snapshot was captured. Click to scan live.";
+
+/* Disk SMART Lifespan & Health */
+"Disk health" = "Disk health";
+"Disk health and lifespan" = "Disk health and lifespan";
+"Select SMART physical disk" = "Select SMART physical disk";
+"Lifespan remaining" = "Lifespan remaining";
+"Total written (TBW)" = "Total written (TBW)";
+"SMART details" = "SMART details";
+"Disk SMART details" = "Disk SMART details";
+"Model" = "Model";
+"SMART status" = "SMART status";
+"Estimated life" = "Estimated life";
+"Available spare" = "Available spare";
+"Data written (TBW)" = "Data written (TBW)";
+"Data read" = "Data read";
+"Power-on hours" = "Power-on hours";
+"Power cycles" = "Power cycles";
+"Unsafe shutdowns" = "Unsafe shutdowns";
+"Media errors" = "Media errors";
+"%lld%% used · %@" = "%lld%% used · %@";
+"%lldh power-on" = "%lldh power-on";
+"%lld power cycles" = "%lld power cycles";
+"%lld%% remaining (%lld%% used)" = "%lld%% remaining (%lld%% used)";
+"%lld%% (threshold %lld%%)" = "%lld%% (threshold %lld%%)";
+"%lld hours" = "%lld hours";
+"Disk lifespan needs attention" = "Disk lifespan needs attention";
+"Disk SMART warning detected" = "Disk SMART warning detected";
+"Internal SSD estimated life remaining is %@. Back up important data." = "Internal SSD estimated life remaining is %@. Back up important data.";
+"Internal disk reported wear or media errors. Review SMART details and back up data." = "Internal disk reported wear or media errors. Review SMART details and back up data.";
+"Internal disk reported a critical SMART hardware warning. Back up your data immediately." = "Internal disk reported a critical SMART hardware warning. Back up your data immediately.";
+"metricHelp.diskSMARTLifespan.title" = "SSD lifespan & SMART health";
+"metricHelp.diskSMARTLifespan.what" = "Estimated endurance remaining (100% minus NVMe Percentage Used), cumulative host data written (TBW in decimal SI), and spare flash blocks read directly via macOS IOKit SMART.";
+"metricHelp.diskSMARTLifespan.why" = "Tracks long-term SSD flash wear without extra tools. Exceeding 100% used means surpassing rated write endurance rather than immediate failure, while critical SMART warnings or media errors call for immediate backup.";

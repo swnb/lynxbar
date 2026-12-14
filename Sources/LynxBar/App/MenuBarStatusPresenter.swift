@@ -159,6 +159,7 @@ final class MenuBarStatusPresenter {
                     cpuHistory: cpu.recentHistory.points,
                     memoryPressure: memory.pressure,
                     diskPrimaryVolume: disk.snapshot.primaryVolume,
+                    diskSMARTDisks: disk.snapshot.smartDisks,
                     networkSnapshot: network.snapshot,
                     thermalState: thermal.snapshot.publicState,
                     batterySnapshot: battery.snapshot,

@@ -33,7 +33,7 @@
 ### 边界与非目标
 
 - 不将“内存容量已用比例”伪装成 macOS memory pressure。
-- 不伪造未建立可靠系统来源的指标（如单文件精确写入速率或私有 SMART 寿命）；磁盘容量与物理磁盘 I/O 吞吐、进程磁盘归因严格分口径展示。
+- 不伪造未建立可靠系统来源的指标（如单文件精确写入速率或不支持透传的 USB 外置桥接 SMART 寿命）；磁盘容量、物理磁盘 SMART 寿命（基于公开 IOKit `NVMeSMARTLib` / `ATASMARTLib`）、物理磁盘 I/O 吞吐与进程磁盘归因严格分口径展示。
 - 不静默终止进程、不静默自动删除文件（所有磁盘清理仅通过确认后移至废纸篓执行）、不修改系统网络或内存配置。
 - 不引入 Web UI、常驻后台 daemon、远程数据库或第三方运行时依赖。
 
@@ -63,7 +63,7 @@
 
 - **CPU**：顶部 `RangePicker(1m / 1h / 5h / 1d)` 同时联动总负载趋势图与「近期大头应用」归因榜；Hero 区合并展示瞬时总 `%CPU`、异构核心拓扑摘要（如 `12 cores · 6P + 6E`）、紧凑 `Load 1m / Uptime` 与异常热状态醒目胶囊；下半区以 `LynxSegmentedPill` 清晰切换 **分布 B（`Recent` 近期大头应用：窗口平均占比、累计 CPU 时间、诚实观测覆盖度、点击打开 `CPUAppAttributionSheet`）** 与 **分布 A（`Live` 此刻瞬时：支持 `Apps / PIDs` 切换并衔接 `ProcessRemediationSheet`）**；底部「核心负载」（`Cores`）卡在 `IODeviceTree:/cpus` 与 `sysctl hw.perflevel*` 交叉验证通过时按 `P-Cores / E-Cores` 分组展示并标注 `P1–Pn / E1–En`（总核数 `≤ 12` 且满足最小头宽时采用单行并排 Plan A 布局压缩高度、消除右侧留白，超过 12 核或拓扑验证失败时自动切为每行最多 12 列的多行折行网格，悬停与 VoiceOver 保留真实系统逻辑核心号）。
 - **Memory**：以 macOS 事件驱动的 memory pressure 作为首要状态，默认选中 `1h` 观察窗；首屏显式呈现 5 段内存构成条（`App / Wired / Compressed / Cached / Free`，直观反映可回收缓存与可用余量）；趋势卡支持 `Usage / Swap` 双视角切换（复用常驻采样的 `.memorySwapUsed` 序列与 `BytesHistoryChart`），下方展示 `Swap used / swapTotal` 与 `Compressed (% of RAM)`；内存大头榜彻底移除越界的 CPU 排序切换，改为纯内存维度的 `Apps / PIDs` 切换（默认按应用聚合合并多进程 Helper，点击应用行打开 `MemoryAppDetailSheet` 展示内存占比、活跃子进程，并就地提供名称/路径/PID 行内复制图标与直接退出/强制终止操作）。
-- **Disk**：顶部通过 `LynxSegmentedPill` 拆分为 **Storage（空间与卷）** 与 **Activity（实时读写活动）** 双子视角，并在 `MonitoringDemandBinding`（`PanelDemandContext`）层实现严格的 Tab 级采样隔离——停留在 `Storage` 时仅保留低频 `.disk` 容量采样，不触发实时 `.diskActivity` 或 `libproc` 进程磁盘归因。`Storage` 聚焦根挂载点 `/` 的 `used / free / total`、APFS 可清除空间提示、Mole 风格四模式磁盘清理入口（`Clean Space…` 直达「清理」模式、`Analyze` 直达「分析」模式，以及零 TCC 遍历的 `Open Trash`）、低频容量趋势（`1h / 1d / 1w`，结合 `.diskCapacityUsedBytes` 序列展示带符号区间已用空间净变化徽标如 `+2.4 GB` / `−1.8 GB` / `0 B`）以及单卷去重布局（仅单个内置主卷时自动隐藏底部重复的「已挂载卷」卡片，并将「在访达中显示」快捷按钮整合进主卷卡标题行；挂载多卷或外接可弹出卷时自动呈现完整卷列表与安全异步 `Eject`）。`Activity` 聚焦物理磁盘读写速率与 IOPS、由默认 1 分钟后台 IOKit 采样与前台实时共同支撑的趋势图、区间峰值（`Peak R … · W …`）与跨 15 秒桶守恒分摊的累计读/写总量（若用户在设置中关闭后台统计则在长窗口覆盖不足时展示直达设置提示）、全量 `All / Read / Write` 可排序进程磁盘 I/O 榜（点击打开 `DiskProcessWriteTargetsSheet`，支持就地退出/强制终止与行内复制）以及物理磁盘明细。
+- **Disk**：顶部通过 `LynxSegmentedPill` 拆分为 **Storage（空间与卷）** 与 **Activity（实时读写活动）** 双子视角，并在 `MonitoringDemandBinding`（`PanelDemandContext`）层实现严格的 Tab 级采样隔离——停留在 `Storage` 时仅保留低频 `.disk` 容量与物理盘 SMART 寿命采样，不触发实时 `.diskActivity` 或 `libproc` 进程磁盘归因。`Storage` 聚焦根挂载点 `/` 的 `used / free / total`、APFS 可清除空间提示、Mole 风格四模式磁盘清理入口（`Clean Space…` 直达「清理」模式、`Analyze` 直达「分析」模式，以及零 TCC 遍历的 `Open Trash`）、低频容量趋势（`1h / 1d / 1w`，结合 `.diskCapacityUsedBytes` 序列展示带符号区间已用空间净变化徽标如 `+2.4 GB` / `−1.8 GB` / `0 B`）、物理磁盘 **Disk health（磁盘健康与寿命）** 卡片（无特权读取 IOKit NVMe/ATA SMART 估算剩余寿命、十进制 SI 累计写入 TBW、通电时长及可折叠完整硬件诊断，支持多 SMART 物理盘切换且绝不采集序列号）以及单卷去重布局（仅单个内置主卷时自动隐藏底部重复的「已挂载卷」卡片，并将「在访达中显示」快捷按钮整合进主卷卡标题行；挂载多卷或外接可弹出卷时自动呈现完整卷列表与安全异步 `Eject`）。`Activity` 聚焦物理磁盘读写速率与 IOPS、由默认 1 分钟后台 IOKit 采样与前台实时共同支撑的趋势图、区间峰值（`Peak R … · W …`）与跨 15 秒桶守恒分摊的累计读/写总量（若用户在设置中关闭后台统计则在长窗口覆盖不足时展示直达设置提示）、全量 `All / Read / Write` 可排序进程磁盘 I/O 榜（点击打开 `DiskProcessWriteTargetsSheet`，支持就地退出/强制终止与行内复制）以及物理磁盘明细。
 - **Network**：聚焦系统默认路由所对应的主物理接口，经 `SCNetworkInterfaceCopyAll()` 准确区分介质类型与图标（`Wi-Fi` / `Ethernet` / `USB` / `Bridge` / `VPN` / `Interface`），展示下载 / 上传速率、双方向趋势与区间峰值条（`Peak ↓ … · ↑ …`，下载固定青色实线配柔和面积填充 `areaOpacity: 0.15`、上传固定琥珀/黄色实线 `areaOpacity: 0`）、`1m / 1h / 5h / 1d` 范围、区间累计流量卡（绑定真实主接口图标）；进程流量榜支持 `All / Down / Up` 排序并累积本次会话每 PID 字节数（PID 复用自动清零），点击进程行打开应用内 `NetworkProcessDetailSheet`（展示实时速率、会话累计、按需单次读取的可执行路径、行内复制图标与直接退出/强制终止操作）；主接口卡在检测到活跃 VPN 隧道时展示 `VPN` 徽章与口径提示，并在主接口存在 IPv6 地址时提供可一键复制的 `IPv6` 行，连同 `Public IP`（默认关闭的 opt-in 查询）、`Private IP`、`MAC` 与折叠 `Interfaces`。
 - **就地进程控制与行内复制（5 个详情弹窗统一规范）**：`MemoryAppDetailSheet`、`CPUAppAttributionSheet`、`NetworkProcessDetailSheet`、`DiskProcessWriteTargetsSheet` 与 `ProcessRemediationSheet` 均通过 `DirectProcessActionController` 就地提供「退出」与「强制终止」按钮，不再嵌套二次跳转或强制跳出到活动监视器。GUI 应用经 `NSRunningApplication` 发起退出/强退，当前用户非受保护 CLI/Helper 子进程经精确 `(pid, startTime, ownerUID, name)` TOCTOU 复验后发送 `SIGTERM`/`SIGKILL` 并轮询核验真实退出；自身进程（提示使用顶栏更多菜单退出）、`root`、其他用户与 macOS 核心系统/桌面会话进程保持硬只读保护。所有名称、PID（无千分位纯数字）与路径/标识字段均采用行内紧凑复制图标（本地路径附访达定位图标），`Open Activity Monitor` 收敛为顶栏独立快捷图标。
 - **GPU / Battery / Thermal / AccessoryPower（V2 后扩展）**：
@@ -102,6 +102,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **Memory pressure** | 系统发布的 `normal / warning / critical` 事件；首次事件前为 `unknown` | `DispatchSource.makeMemoryPressureSource` | 自定义容量阈值 |
 | **Swap** | 当前 `used / total` | `vm.swapusage` | 物理内存占用 |
 | **Disk capacity** | 根挂载点 `/` 的 `total`、`available`、`used`（`used = total - available`）与可选 APFS `volumeAvailableCapacityForImportantUsageKey` 可清除余量提示 | `getmntinfo` 真实文件系统记录 + `URL.resourceValues` | 吞吐、IOPS、读写延迟 |
+| **Disk SMART health & lifespan** | 物理 SSD 估算剩余标称寿命（`100% − PERCENTAGE_USED`）、十进制 SI 累计写入（TBW，`DATA_UNITS_WRITTEN × 512,000 B`）、可用备用块、通电时长/次数、温度与硬件告警位；随 `.disk` 低频周期采样，绝不读取硬件序列号 | 公开 IOKit `NVMeSMARTLib.plugin`（Log Page `02h`）+ `ATASMARTLib.plugin` | 不支持透传的 USB 桥接盘、绝对剩余天数预测 |
 | **Disk activity & IOPS** | 全部真实物理块设备（排除 `.dmg`/RAM disk 等虚拟介质）相邻采样间的 64 位读写字节与操作计数差值 / 实际采样间隔；热插拔或回退时重建单盘基线 | IOKit `IOBlockStorageDriver` (`Statistics`) + `IOMedia` | 单文件写入速率、SSD SMART 寿命 |
 | **Disk process I/O & write targets** | 当前登录用户进程的累计磁盘读写字节差值速率、`ProcessIdentity` 级本次会话累计字节，以及按需点击单进程时其当前持有的可写常规文件句柄（`FWRITE` + `S_IFREG`）与工作目录 | `libproc`（`proc_pid_rusage` / `RUSAGE_INFO_V4`、`PROC_PIDLISTFDS`、`PROC_PIDFDVNODEPATHINFO`、`PROC_PIDVNODEPATHINFO`） | `root`/系统守护进程 I/O、极短命临时文件、单文件 MB/s |
 | **GPU utilization & memory** | `Device Utilization %` / `Renderer` / `Tiler` 利用率（`.gpuUsage` 4 层有界持久化）、在用显存（优先 `"In use system memory"`，回退 `"In use system memory (driver)"`）、已分配显存（`"Alloc system memory"`）与核心数（`"gpu-core-count"`） | IOKit `IOAccelerator` + `MTLCopyAllDevices()` | 逐进程 GPU 算力归因 |
@@ -123,6 +124,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **CPU** | 最近 30 秒窗口（至少覆盖 27 秒）平均值 `≥ 85%` | 同窗口平均值 `≥ 95%` | 进入 CPU，检查趋势、per-core 分布与高 CPU 进程 |
 | **Memory** | macOS 发布 `warning` | macOS 发布 `critical` | 进入 Memory，检查压力、Swap 与高内存进程 |
 | **主磁盘剩余** | `≤ 15%` 或 `≤ 30 GB` | `≤ 5%` 或 `≤ 10 GB` | 进入 Disk，确认主卷剩余空间或启动 Trash-safe `DiskCleanup` |
+| **内置磁盘 SMART 寿命** | 估算剩余寿命 `≤ 10%` 或存在 NVMe 介质错误（`MEDIA_ERRORS > 0`） | NVMe `CRITICAL_WARNING != 0`、备用块低于阈值或 ATA SMART 阈值超限 | 进入 Disk（`Storage`），检查 SMART 硬件详情并及时备份数据 |
 | **主网络** | 已完成接口枚举但无主物理接口 | 无自动 Critical | 进入 Network，检查主接口与高级接口列表 |
 | **系统热状态（Thermal）** | `ProcessInfo.thermalState` 为 `fair` 或 `serious` | `ProcessInfo.thermalState` 为 `critical` | 检查 CPU / GPU 负载与散热状态上下文 |
 | **内置电池（Battery）** | 电池放电且电量 `≤ 15%`（复用零轮询系统电源通知，插电或无电池台式机不触发） | 电池放电且电量 `≤ 5%` | 进入 Battery，检查实时功耗与高耗能应用 |
@@ -202,7 +204,7 @@ LynxBar 通过 `MonitoringDemandCoordinator` 与 `MonitoringDemandBinding` 将 U
 | **各资源详情与视图模型** | `Modules/CPU/`、`Modules/Memory/`、`Modules/Disk/`、`Modules/Network/`、`Modules/GPU/`、`Modules/Battery/`、`Modules/Process/`、`Modules/Thermal/`、`Modules/Settings/`、`Modules/About/`、`Modules/ReportIssue/` |
 | **Mole 风格四模式磁盘清理** | `Modules/DiskCleanup/`（`DiskCleanupStudioViewModel`、`DiskCleanupView`、`DiskCleanupModeViews`、`DiskCleanupWindowController`）、`Providers/DiskCleanup/`（`FastDiskScanner`、`CleanupCatalog`、`CleanupCommandRunner`、`AppUninstallInspector`、`DiskCleanupExecutor`、`LocalDiskTrashAdapter`） |
 | **AI 订阅额度监控（Opt-in）** | `Providers/AIUsage/`、`Modules/AIUsage/` |
-| **系统指标 Providers** | `Providers/CPUProvider.swift`、`Providers/MemoryProvider.swift`、`Providers/DiskProvider.swift`、`Providers/DiskActivityProvider.swift`、`Providers/DiskProcessProvider.swift`、`Providers/NetworkProvider.swift`、`Providers/NetworkProcessProvider.swift`、`Providers/GPUProvider.swift`、`Providers/BatteryProvider.swift`、`Providers/ProcessProvider.swift`、`Providers/Thermal/`、`Providers/AccessoryPower/` |
+| **系统指标 Providers** | `Providers/CPUProvider.swift`、`Providers/MemoryProvider.swift`、`Providers/DiskProvider.swift`、`Providers/DiskSMARTProvider.swift`、`Providers/DiskActivityProvider.swift`、`Providers/DiskProcessProvider.swift`、`Providers/NetworkProvider.swift`、`Providers/NetworkProcessProvider.swift`、`Providers/GPUProvider.swift`、`Providers/BatteryProvider.swift`、`Providers/ProcessProvider.swift`、`Providers/Thermal/`、`Providers/AccessoryPower/` |
 
 ---
 
