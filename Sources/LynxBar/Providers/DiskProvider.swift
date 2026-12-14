@@ -72,7 +72,14 @@ struct DiskSnapshot: Sendable {
     var primaryVolume: DiskVolume?
     var totalUsed: UInt64 = 0
     var totalCapacity: UInt64 = 0
+    /// 支持 SMART 的真实物理磁盘寿命与硬件健康快照，随低频磁盘容量采样一并更新。
+    var smartDisks: [PhysicalDiskSMART] = []
     var usage: Double { totalCapacity > 0 ? Double(totalUsed) / Double(totalCapacity) : 0 }
+
+    /// 优先返回内置主物理盘的 SMART 快照，无内置盘时回退首块支持 SMART 的物理盘。
+    var primarySMARTDisk: PhysicalDiskSMART? {
+        smartDisks.first(where: \.isInternal) ?? smartDisks.first
+    }
 }
 
 /// 卷安全弹出动作失败原因。
@@ -221,6 +228,7 @@ enum DiskProvider {
             ?? snapshot.volumes.first
         snapshot.totalCapacity = snapshot.primaryVolume?.totalBytes ?? 0
         snapshot.totalUsed = snapshot.primaryVolume?.usedBytes ?? 0
+        snapshot.smartDisks = DiskSMARTProvider.sample()
         return snapshot
     }
 

@@ -21,6 +21,19 @@ enum Formatters {
         humanReadable(Double(value), base: 1024, suffix: "B")
     }
 
+    /// 十进制 SI 字节数（base 1000）-> "204.4 TB"，用于对齐 SSD 行业 SMART TBW / 累计读写口径。
+    static func decimalBytes(_ value: UInt64) -> String {
+        guard value >= 1_000 else { return "\(value) B" }
+        let units = ["B", "KB", "MB", "GB", "TB", "PB"]
+        var scaled = Double(value)
+        var index = 0
+        while scaled >= 1_000, index < units.count - 1 {
+            scaled /= 1_000
+            index += 1
+        }
+        return String(format: "%.1f %@", scaled, units[index])
+    }
+
     /// 每秒字节数 -> "1.2 MB/s"
     static func rate(_ bytesPerSecond: Double) -> String {
         humanReadable(bytesPerSecond, base: 1000, suffix: "B/s")

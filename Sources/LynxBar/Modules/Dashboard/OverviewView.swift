@@ -199,6 +199,7 @@ struct OverviewView: View {
             cpuHistory: cpu.recentHistory.points,
             memoryPressure: memory.pressure,
             diskPrimaryVolume: disk.snapshot.primaryVolume,
+            diskSMARTDisks: disk.snapshot.smartDisks,
             networkSnapshot: network.snapshot,
             thermalState: thermalState,
             batterySnapshot: batterySnapshot,
@@ -432,7 +433,13 @@ struct OverviewView: View {
                             title: "Review",
                             tint: tint,
                             isProminent: true,
-                            action: { selection = destination(for: issue) }
+                            action: {
+                                let target = destination(for: issue)
+                                if target == .disk {
+                                    sessionState.diskPanelMode = .storage
+                                }
+                                selection = target
+                            }
                         )
                         .accessibilityHint(issueBody(issue))
                     }
@@ -635,6 +642,8 @@ struct OverviewView: View {
         case .memoryPressureCritical: return "Memory pressure is critical"
         case .lowDisk: return "Storage is running low"
         case .criticalDisk: return "Storage is critically low"
+        case .diskSMARTWarning: return "Disk lifespan needs attention"
+        case .diskSMARTCritical: return "Disk SMART warning detected"
         case .networkUnavailable: return "Primary network is unavailable"
         case .thermalFair: return "Thermal state is elevated"
         case .thermalSerious: return "Thermal state is serious"
@@ -663,6 +672,16 @@ struct OverviewView: View {
                 format: NSLocalizedString("%@ free on the primary volume.", comment: ""),
                 Formatters.bytes(UInt64(max(0, issue.measuredValue ?? 0)))
             )
+        case .diskSMARTWarning:
+            if let remaining = issue.measuredValue {
+                return String(
+                    format: NSLocalizedString("Internal SSD estimated life remaining is %@. Back up important data.", comment: ""),
+                    Formatters.percent(remaining)
+                )
+            }
+            return NSLocalizedString("Internal disk reported wear or media errors. Review SMART details and back up data.", comment: "")
+        case .diskSMARTCritical:
+            return NSLocalizedString("Internal disk reported a critical SMART hardware warning. Back up your data immediately.", comment: "")
         case .networkUnavailable:
             return NSLocalizedString("No active physical primary interface was found.", comment: "")
         case .thermalFair, .thermalSerious, .thermalCritical:
@@ -687,7 +706,7 @@ struct OverviewView: View {
         switch issue.kind {
         case .sustainedCPU, .criticalCPU: return .cpu
         case .memoryPressureWarning, .memoryPressureCritical: return .memory
-        case .lowDisk, .criticalDisk: return .disk
+        case .lowDisk, .criticalDisk, .diskSMARTWarning, .diskSMARTCritical: return .disk
         case .networkUnavailable: return .network
         case .thermalFair, .thermalSerious, .thermalCritical: return .cpu
         case .lowBattery, .criticalBattery: return .battery

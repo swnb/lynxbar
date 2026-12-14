@@ -25,6 +25,8 @@ enum HealthIssueKind: String, Codable, Sendable {
     case memoryPressureCritical
     case lowDisk
     case criticalDisk
+    case diskSMARTWarning
+    case diskSMARTCritical
     case networkUnavailable
     case thermalFair
     case thermalSerious
@@ -41,14 +43,16 @@ enum HealthIssueKind: String, Codable, Sendable {
         case .criticalCPU: return 1
         case .memoryPressureCritical: return 2
         case .criticalDisk: return 3
-        case .thermalCritical: return 4
+        case .diskSMARTCritical: return 4
+        case .thermalCritical: return 5
         case .lowBattery: return 10
         case .memoryPressureWarning: return 11
         case .lowDisk: return 12
-        case .sustainedCPU: return 13
-        case .thermalSerious: return 14
-        case .thermalFair: return 15
-        case .networkUnavailable: return 16
+        case .diskSMARTWarning: return 13
+        case .sustainedCPU: return 14
+        case .thermalSerious: return 15
+        case .thermalFair: return 16
+        case .networkUnavailable: return 17
         case .lowAIQuota: return 30
         case .aiAuthRequired: return 31
         }
@@ -81,6 +85,10 @@ struct SystemHealthInput: Sendable {
     var aiLowestFreshRemainingRatio: Double? = nil
     /// 已启用 AI 服务商中处于凭据缺失/过期/未授权状态的数量；未启用 AI 监控时为 `0`。
     var aiAuthExpiredProviderCount: Int = 0
+    /// 内置物理磁盘 SMART 综合健康级别；未检测到支持 SMART 的内置盘时为 `nil`。
+    var internalDiskSMARTStatus: DiskSMARTHealthStatus? = nil
+    /// 内置物理磁盘中最低估算剩余寿命比例（`0...1`）；仅用于展示预警测量值。
+    var internalDiskLowestRemainingLife: Double? = nil
 }
 
 struct SystemHealthSummary: Sendable, Equatable {
@@ -153,6 +161,25 @@ enum SystemHealthEvaluator {
                     severity: .attention,
                     measuredValue: Double(free)
                 ))
+            }
+        }
+
+        if let smartStatus = input.internalDiskSMARTStatus {
+            switch smartStatus {
+            case .critical:
+                issues.append(HealthIssue(
+                    kind: .diskSMARTCritical,
+                    severity: .critical,
+                    measuredValue: input.internalDiskLowestRemainingLife
+                ))
+            case .warning:
+                issues.append(HealthIssue(
+                    kind: .diskSMARTWarning,
+                    severity: .attention,
+                    measuredValue: input.internalDiskLowestRemainingLife
+                ))
+            case .healthy:
+                break
             }
         }
 
@@ -256,6 +283,7 @@ extension SystemHealthInput {
         cpuHistory: [MetricPoint],
         memoryPressure: MemoryPressureLevel,
         diskPrimaryVolume: DiskVolume?,
+        diskSMARTDisks: [PhysicalDiskSMART] = [],
         networkSnapshot: NetworkSnapshot,
         thermalState: SystemThermalState,
         batterySnapshot: BatterySnapshot?,
@@ -319,6 +347,10 @@ extension SystemHealthInput {
             }
         }
 
+        let internalSMART = diskSMARTDisks.filter(\.isInternal)
+        let worstInternalSMARTStatus = internalSMART.map(\.status).max()
+        let lowestInternalRemainingLife = internalSMART.compactMap(\.remainingLifeRatio).min()
+
         return Self(
             cpuHistory: cpuHistory,
             memoryPressure: memoryPressure,
@@ -332,7 +364,9 @@ extension SystemHealthInput {
             batteryLevel: batteryLevel,
             isBatteryOnAC: isBatteryOnAC,
             aiLowestFreshRemainingRatio: lowestFreshRemaining,
-            aiAuthExpiredProviderCount: authExpiredCount
+            aiAuthExpiredProviderCount: authExpiredCount,
+            internalDiskSMARTStatus: worstInternalSMARTStatus,
+            internalDiskLowestRemainingLife: lowestInternalRemainingLife
         )
     }
 
@@ -353,6 +387,7 @@ extension SystemHealthInput {
             cpuHistory: cpu.recentHistory.points,
             memoryPressure: memory.pressure,
             diskPrimaryVolume: disk.snapshot.primaryVolume,
+            diskSMARTDisks: disk.snapshot.smartDisks,
             networkSnapshot: network.snapshot,
             thermalState: thermal.snapshot.publicState,
             batterySnapshot: battery?.snapshot,

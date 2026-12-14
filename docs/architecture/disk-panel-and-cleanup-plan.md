@@ -218,3 +218,12 @@ Phase 2 放弃厚重的 5 页签侧边栏工作台，借鉴 Mole 的「极简四
 - **验收门禁**：
   - 单元测试覆盖：`getattrlistbulk` 真实临时目录硬链接去重、符号链接拦截、物理块统计与取消；`ProtectedPathGuard` 高危路径与符号链接逃逸穷举；`CleanupCommandRunner` mock 可执行脚本实时日志流、超时 `SIGTERM` 与中途取消；`Purge` 嵌套依赖防重与 7 天活跃项目保护；`Uninstall` 精确 Bundle ID 关联与运行中应用保护；混合批次 `.recoverable` / `.disruptive` 确认令牌。
   - 全量 `xcodebuild test` 零警告通过并完成 4 模式实机验收与中英文 `Localizable.strings` 100% 键对齐。
+
+---
+
+## 8. 物理磁盘 SMART 寿命与健康度（`feat/disk-smart-lifespan`）
+
+- **无特权原生数据源（`Providers/DiskSMARTProvider.swift`）**：通过 macOS 公开 IOKit `NVMeSMARTLib.plugin`（Log Page `02h`）与 `ATASMARTLib.plugin` 读取物理 SSD 的已用标称寿命百分比、备用块余量/阈值、累计写入（TBW，`DATA_UNITS_WRITTEN × 512,000 B`）、累计读取、通电时长/次数、非正常断电、介质错误与温度；自动过滤 `.dmg`/RAM Disk 及空读卡器，且绝不采集或存储硬件序列号。
+- **低频搭便车采样**：将 `smartDisks: [PhysicalDiskSMART]` 直接挂载于 `DiskSnapshot`，随 `.disk` 既有低频周期（`10m / 1h / 1d` + 手动刷新 + 唤醒补采）同步采样，零新增定时器或后台轮询。
+- **TBW 十进制 SI 口径**：在 `Formatters.decimalBytes(_:)` 采用 `base: 1000` 格式化 SMART 累计读写，与 SSD 厂商标称 TBW 及 `smartctl` 口径一致。
+- **交互与全局预警**：在 `Disk` → `Storage` 容量趋势下方渲染紧凑「磁盘健康」卡片（主读数展示估算剩余寿命百分比 + `已用 X%` 副文案，右列展示累计写入 TBW + 通电时长，折叠区展开完整 SMART 明细，多 SMART 盘支持切换）；仅当内置盘触发硬件级 `CRITICAL_WARNING != 0`、备用块低于阈值、ATA 阈值超限（`Critical`）或剩余寿命 `≤ 10%` / `MEDIA_ERRORS > 0`（`Attention`）时联动 `SystemHealthEvaluator` 并在 `Overview` 点击 `Review` 直达 `Disk` → `Storage`。
