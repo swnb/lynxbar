@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-15
+
+### Added
+- **Process Execution Context (`cwd` & `argv`), `LiveAppCPUDetailSheet`, and In-Memory CLI Directory Ledger (`ProcessExecutionContext`, `ProcessExecutionContextViews`)**:
+  - Surfaced per-process working directory (`PROC_PIDVNODEPATHINFO`, abbreviated with `~` while suppressing noisy `"/"` launchd root paths on GUI apps) and command-line arguments (`sysctl(KERN_PROCARGS2)`, halting strictly after `argc` arguments so `envp` environment variables are never read or decoded, with pre/post `PROC_PIDTBSDINFO` TOCTOU verification) across all 6 process detail sheets (`CPUAppAttributionSheet`, `LiveAppCPUDetailSheet`, `MemoryAppDetailSheet`, `ProcessRemediationSheet`, `NetworkProcessDetailSheet`, and `DiskProcessWriteTargetsSheet`).
+  - Added expandable multi-line argument views, one-click **Copy full command** (POSIX shell-escaped with verbatim paths), **Show all N processes** toggle above 8 concurrent workers, and an in-memory bounded `CommandLineDirectoryLedger` so `CPUAppAttributionSheet` retains recent session working directories and CPU time even after short-lived compilers like `rustc` or `clang` exit (never persisted to `history-v3.plist`).
+  - Added `LiveAppCPUDetailSheet` so clicking an application in **CPU → Live → Apps** inspects all active subprocesses instead of falling back to a single PID.
+- **Native IOKit SMART SSD Lifespan, TBW & Health Alerts (`DiskSMARTProvider`)**:
+  - Added zero-root native IOKit `NVMeSMARTLib` / `ATASMARTLib` physical disk health telemetry under **Disk → Storage**, displaying estimated remaining endurance, decimal SI cumulative writes (TBW), spare flash blocks, power-on hours/cycles, multi-drive switching, expandable SMART hardware diagnostics (never reading drive serial numbers), and integrated `SystemHealthEvaluator` wear/critical alerts.
+
+### Fixed
+- **Command-Line Attribution Path Display & Finder Reveal (`AppAttributionKey.displayIdentifier`)**:
+  - Stripped the internal `exec:` prefix when displaying and copying command-line executable identifiers in CPU and Memory app detail sheets, restoring valid filesystem paths and enabling the inline **Reveal in Finder** button.
+
 ## [0.3.4] - 2026-12-10
 
 ### Fixed
