@@ -135,9 +135,9 @@ def render_cask(spec: CaskSpec) -> str:
     if not spec.signed:
         lines.extend(
             [
-                "  postflight do",
-                '    system_command "/usr/bin/xattr",',
-                '                   args: ["-cr", "#{appdir}/LynxBar.app"]',
+                "  postflight_steps do",
+                '    run "/usr/bin/xattr",',
+                '        args: ["-cr", "{{appdir}}/LynxBar.app"]',
                 "  end",
                 "",
             ]
@@ -268,13 +268,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--signed",
         dest="signed",
         action="store_true",
-        help="Render a Developer ID signed Cask (-universal.dmg, no postflight xattr step).",
+        help="Render a Developer ID signed Cask (-universal.dmg, no postflight_steps xattr step).",
     )
     signing_group.add_argument(
         "--unsigned",
         dest="signed",
         action="store_false",
-        help="Render an unsigned Cask (-universal-unsigned.dmg with postflight xattr -cr). Default.",
+        help="Render an unsigned Cask (-universal-unsigned.dmg with postflight_steps xattr -cr). Default.",
     )
     parser.set_defaults(signed=False)
 

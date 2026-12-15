@@ -24,7 +24,7 @@ jobs:
       prerelease: ${{ steps.config.outputs.prerelease }}
       dmg_sha256: ${{ steps.cask_meta.outputs.dmg_sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -430,7 +430,7 @@ jobs:
           PY
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.config.outputs.tag }}
           name: LynxBar ${{ steps.config.outputs.tag }}
@@ -447,7 +447,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout lynxbar (main)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: main
           fetch-depth: 1
@@ -506,7 +506,7 @@ jobs:
       - name: Checkout Homebrew tap
         id: tap_checkout
         if: steps.tap_config.outputs.enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: ${{ steps.tap_config.outputs.repo }}
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
