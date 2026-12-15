@@ -31,9 +31,9 @@ class RenderCaskTests(unittest.TestCase):
     SAMPLE_SHA256 = "9c2c0c7534305701033ae28e4f1baa22e58a2e1118d947e2505c7097bcbc8e04"
 
     def test_unsigned_cask_uses_symbol_macos_dependency_and_quits_app_on_upgrade(self) -> None:
-        """Verify unsigned Cask output includes modern macOS stanza, postflight, and uninstall quit."""
+        """Verify unsigned Cask output includes modern macOS stanza, postflight_steps, and uninstall quit."""
         spec = render_cask_mod.CaskSpec(
-            version="0.3.4",
+            version="0.3.6",
             sha256=self.SAMPLE_SHA256,
             signed=False,
         )
@@ -42,9 +42,13 @@ class RenderCaskTests(unittest.TestCase):
         self.assertIn("  depends_on macos: :sonoma\n", rendered)
         self.assertNotIn('depends_on macos: ">= :sonoma"', rendered)
         self.assertIn('  uninstall quit: "com.swnb.LynxBar"\n', rendered)
-        self.assertIn("  postflight do\n", rendered)
+        self.assertIn("  postflight_steps do\n", rendered)
+        self.assertIn('    run "/usr/bin/xattr",\n', rendered)
+        self.assertIn('        args: ["-cr", "{{appdir}}/LynxBar.app"]\n', rendered)
+        self.assertNotIn("  postflight do", rendered)
+        self.assertNotIn("system_command", rendered)
 
-        postflight_idx = rendered.index("  postflight do")
+        postflight_idx = rendered.index("  postflight_steps do")
         uninstall_idx = rendered.index('  uninstall quit: "com.swnb.LynxBar"')
         zap_idx = rendered.index("  zap trash: [")
         self.assertLess(postflight_idx, uninstall_idx)
@@ -53,9 +57,9 @@ class RenderCaskTests(unittest.TestCase):
         render_cask_mod.verify_rendered_ruby_in_temp(rendered)
 
     def test_signed_cask_omits_postflight_and_keeps_uninstall_quit(self) -> None:
-        """Verify signed Cask output omits unsigned postflight while keeping uninstall quit."""
+        """Verify signed Cask output omits unsigned postflight_steps while keeping uninstall quit."""
         spec = render_cask_mod.CaskSpec(
-            version="0.3.4",
+            version="0.3.6",
             sha256=self.SAMPLE_SHA256,
             signed=True,
         )
