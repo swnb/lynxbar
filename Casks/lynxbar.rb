@@ -1,6 +1,6 @@
 cask "lynxbar" do
-  version "0.3.5"
-  sha256 "f252f1e372de648e8110f38e48c5c8f160ba6b37dd57550e625a3528ab171203"
+  version "0.3.6"
+  sha256 "54bb5be4f22ab61fe09a7053ca22042ea028dd758cbcf3c8c823679d7c0d8347"
 
   url "https://github.com/swnb/lynxbar/releases/download/v#{version}/LynxBar-#{version}-universal-unsigned.dmg"
   name "LynxBar"
@@ -16,9 +16,9 @@ cask "lynxbar" do
 
   app "LynxBar.app"
 
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-cr", "#{appdir}/LynxBar.app"]
+  postflight_steps do
+    run "/usr/bin/xattr",
+        args: ["-cr", "{{appdir}}/LynxBar.app"]
   end
 
   uninstall quit: "com.swnb.LynxBar"
