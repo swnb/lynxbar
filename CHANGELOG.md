@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-15
+
+### Fixed
+- **Homebrew 7.0 `postflight_steps` Migration (`scripts/render-cask.py`)**:
+  - Replaced the deprecated `postflight` + `system_command` stanza in unsigned Homebrew Casks with Homebrew 7.0's declarative `postflight_steps` (`run "/usr/bin/xattr", args: ["-cr", "{{appdir}}/LynxBar.app"]`), eliminating Homebrew Cask deprecation warnings during `brew update` and `brew upgrade`.
+- **GitHub Actions Node.js 24 Upgrade & Security Policy Sync (`.github/workflows/`, `SECURITY.md`)**:
+  - Upgraded `actions/checkout` to `v6` and `softprops/action-gh-release` to `v3` across `ci.yml` and `release.yml` to run natively on Node.js 24 without runner deprecation annotations.
+  - Updated `SECURITY.md` for the `0.3.x` support baseline, `CodexBarCore` Antigravity non-cookie integration, and `ProcessExecutionContextInspector` `KERN_PROCARGS2` `envp` isolation guarantees.
+
 ## [0.3.5] - 2026-12-15
 
 ### Added
