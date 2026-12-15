@@ -1,6 +1,6 @@
 # LynxBar CPU 进程排行与本地持久化修复技术方案
 
-> **状态**：R1/R2 及 P0 CPU 双分布归因与有界持久化均已实施  
+> **状态**：R1/R2、P0 CPU 双分布归因与有界持久化及 P1 进程执行上下文与全详情弹窗统一均已实施  
 > **适用基线**：macOS 14.0+ · Swift 6（`SWIFT_STRICT_CONCURRENCY: complete`）· `com.swnb.LynxBar`  
 > **关联文档**：[核心架构与设计规范](./v2-architecture-design.md) · [后台定时更新方案](./background-scheduled-refresh-plan.md) · [AI 配额与开源方案](./lynxbar-ai-quota-and-opensource-plan.md) · [开发者指南](../development/getting-started.md)
 
@@ -24,6 +24,7 @@
 4. [回归测试策略与验收标准](#4-回归测试策略与验收标准)
 5. [实施顺序与风险控制](#5-实施顺序与风险控制)
 6. [P0 演进：CPU 双分布归因与有界分桶持久化](#6-p0-演进cpu-双分布归因与有界分桶持久化)
+7. [P1 演进：进程执行上下文（工作目录与启动参数）与全详情弹窗统一](#7-p1-演进进程执行上下文工作目录与启动参数与全详情弹窗统一)
 
 ---
 
@@ -246,3 +247,23 @@ let written = proc_listallpids(&pids, pidCount)
 4. **P/E 核心拓扑与双分布 UI（`Providers/CPUProvider.swift`、`Modules/CPU/CPUPanelView.swift`、`Modules/CPU/CPUAppAttributionSheet.swift`）**：
    - 启动时缓存 `sysctlbyname(hw.perflevel*)` 与 `IODeviceTree:/cpus` 逐核 `cluster-type` 交叉校验结果；仅完全一致时启用 P-Core / E-Core 分组核心视图，否则诚实回退统一网格。
    - `CPUPanelView` 顶部 `RangePicker(1m / 1h / 5h / 1d)` 同步驱动系统趋势图与 `Recent` 近期大头应用榜；`Live` 视图支持 `Apps / PIDs` 切换；点击近期大头行打开 `CPUAppAttributionSheet` 查看窗口均值、累计 CPU 时间、占比、观测覆盖时长与活跃子进程并安全衔接 `ProcessRemediationSheet`。
+
+---
+
+## 7. P1 演进：进程执行上下文（工作目录与启动参数）与全详情弹窗统一
+
+针对开发场景下多工作区并行编译（如多个仓库同时运行 `rustc`、`clang`、`swift-frontend`、`node` 或 `python3`）难以区分进程归属工程与具体参数的问题，在 P0 基础上完成进程执行上下文扩展与全部 6 个进程详情弹窗的体验闭环：
+
+1. **按需执行上下文采集与 `envp` 硬隔离边界（`Providers/ProcessExecutionContext.swift`）**：
+   - 工作目录通过 `proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, ...)` 读取 `pvi_cdir.vip_path`；对 GUI 应用（`.application`）自动过滤无信息量的 `launchd` 根目录 `"/"`，对命令行工具保留真实路径并在展示层将用户主目录缩写为 `~`。
+   - 启动命令与参数通过 `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` 按需单次读取（缓冲区上限 `1 MB`，默认最多解析 `256` 个参数、`16 KiB` UTF-8 字节，超限在完整 UTF-8 标量边界安全截断）。
+   - **安全红线**：`parseProcArgs2Buffer` 读取头部 `Int32 argc` 与 `exec_path` 后，一旦扫描满 `argc` 个参数立即终止，**绝不读取或解码 `argv[argc - 1]` 末尾 `\0` 之后的 `envp` 环境变量区域**，从源头防止 API Key / Token 进入内存字符串或剪贴板。
+   - **双重 TOCTOU 身份复验**：`ProcessExecutionContextInspector.inspect(pid:expectedIdentity:)` 在读取 `cwd` 与 `KERN_PROCARGS2` 前后各执行一次 `PROC_PIDTBSDINFO` 校验 `(pid, pbi_start_tvsec)`，发生 PID 复用或身份漂移时直接丢弃结果返回 `nil`。
+   - **双口径输出**：界面摘要过滤 `-psn_0_*` 伪参数并对独立路径、`--key=/Users/...`、`-L/Users/...` 自动做 `~` 主目录折叠；「复制完整命令」（`Copy full command`）输出保留真实绝对路径的 POSIX 单引号安全转义命令，粘贴至终端可直接复现。
+2. **短生命周期 CLI 工具的纯内存工程目录台账（`CommandLineDirectoryLedger`）**：
+   - `rustc` 等短生命周期编译子进程往往在用户点开「近期大头」详情前即已退出。`ProcessViewModel` 在每帧有效归因周期内，仅针对 `deltaNs > 0` 且归因类别为 `.commandLine` 的当前用户进程，通过有界缓存（512 条，随存活身份自动驱逐）记录 `(AppAttributionKey, standardizedCwd, deltaNs, pid)` 至纯内存值类型状态机 `CommandLineDirectoryLedger`（最多 64 个工具 × 每个工具 Top 8 目录）。
+   - **严格隐私边界**：`CommandLineDirectoryLedger` 仅驻留内存，随用户在设置中点击「清空历史」（`ProcessViewModel.clearHistoryState()`）或退出应用立即销毁，`history-v3.plist` 不落盘任何主机工作目录或命令行参数。
+3. **补齐 `LiveAppCPUDetailSheet` 与 6 个详情弹窗统一复用（`Modules/Process/ProcessExecutionContextViews.swift`）**：
+   - 修复 `CPU -> Live -> Apps` 点击应用聚合行时原本仅跳往单 PID `ProcessRemediationSheet` 的体验断层，新增 `LiveAppCPUDetailSheet` 完整展示应用级实时总 CPU、常驻内存与全部并发子进程明细。
+   - `AppAttributionKey.displayIdentifier(bundlePath:)` 自动还原 `exec:/...` 命令行主键的真实文件系统路径并开放一键访达定位。
+   - `CPUAppAttributionSheet`、`LiveAppCPUDetailSheet` 与 `MemoryAppDetailSheet` 统一接入 `ActiveProcessExecutionListView`（支持展开超过 8 个并发子进程，前 32 个子进程均预解析就地退出/强制终止目标）；`ProcessRemediationSheet`、`NetworkProcessDetailSheet` 与 `DiskProcessWriteTargetsSheet` 统一接入 `SingleProcessExecutionContextCard`（磁盘写入目标弹窗保持现有实时 `cwd` 卡片不重复渲染，补齐命令参数与可执行路径）。

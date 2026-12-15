@@ -50,7 +50,7 @@ struct AppAttributionIconView: View {
     }
 }
 
-/// 近期大头应用详情弹窗：展示窗口累计 CPU 消耗、占比、观测覆盖说明与在线子进程，
+/// 近期大头应用详情弹窗：展示窗口累计 CPU 消耗、占比、观测覆盖说明、在线子进程工作目录与启动参数及会话内近期工程目录，
 /// 并支持内联复制及就地应用级/子进程级「退出 / 强制终止」。
 struct CPUAppAttributionSheet: View {
     let entry: RecentAppCPUEntry
@@ -58,6 +58,9 @@ struct CPUAppAttributionSheet: View {
     let observedDuration: TimeInterval
     let remediationContextProvider: @MainActor () -> ProcessRemediationContext
     var resolveActionProcess: @MainActor ([DisplayProcess]) -> DisplayProcess? = { $0.first }
+    var processContextInspector: @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext? = {
+        ProcessExecutionContextInspector.inspect(pid: $0, expectedIdentity: $1)
+    }
 
     @Environment(\.processRemediationCoordinator) private var coordinator
 
@@ -67,6 +70,7 @@ struct CPUAppAttributionSheet: View {
             range: range,
             observedDuration: observedDuration,
             resolveActionProcess: resolveActionProcess,
+            processContextInspector: processContextInspector,
             coordinator: coordinator ?? RemediationCoordinator()
         )
     }
@@ -78,6 +82,7 @@ private struct CPUAppAttributionContentView: View {
     let range: HistoryRange
     let observedDuration: TimeInterval
     let resolveActionProcess: @MainActor ([DisplayProcess]) -> DisplayProcess?
+    let processContextInspector: @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?
 
     @Environment(\.dismiss) private var dismiss
     @StateObject private var actionController: DirectProcessActionController
@@ -90,19 +95,21 @@ private struct CPUAppAttributionContentView: View {
         range: HistoryRange,
         observedDuration: TimeInterval,
         resolveActionProcess: @escaping @MainActor ([DisplayProcess]) -> DisplayProcess?,
+        processContextInspector: @escaping @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?,
         coordinator: RemediationCoordinator
     ) {
         self.entry = entry
         self.range = range
         self.observedDuration = observedDuration
         self.resolveActionProcess = resolveActionProcess
+        self.processContextInspector = processContextInspector
         _actionController = StateObject(
             wrappedValue: DirectProcessActionController(coordinator: coordinator)
         )
     }
 
     private var processResolutionKey: [Int32] {
-        entry.activeProcesses.prefix(8).map(\.pid)
+        entry.activeProcesses.prefix(32).map(\.pid)
     }
 
     var body: some View {
@@ -113,11 +120,17 @@ private struct CPUAppAttributionContentView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     summaryCard
                     activeProcessesCard
+                    if !entry.recentWorkingDirectories.isEmpty {
+                        RecentWorkingDirectoriesCard(
+                            activities: entry.recentWorkingDirectories,
+                            tint: Theme.cpu
+                        )
+                    }
                 }
                 .padding(16)
             }
         }
-        .frame(width: 480, height: 440)
+        .frame(width: 480, height: 480)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
         .task(id: processResolutionKey) {
@@ -248,41 +261,14 @@ private struct CPUAppAttributionContentView: View {
 
                     DirectProcessStatusBanner(controller: actionController)
 
-                    VStack(spacing: 0) {
-                        let visible = Array(entry.activeProcesses.prefix(8))
-                        ForEach(Array(visible.enumerated()), id: \.element.id) { index, process in
-                            HStack(spacing: 6) {
-                                Text(process.name)
-                                    .font(Theme.Font.caption.weight(.medium))
-                                    .foregroundStyle(Theme.ink)
-                                    .lineLimit(1)
-                                Text("PID \(String(process.pid))")
-                                    .font(Theme.Font.microMono)
-                                    .foregroundStyle(Theme.mutedInk)
-                                Spacer(minLength: 4)
-                                Text(ProcessRowFormatter.cpuText(for: process))
-                                    .font(Theme.Font.caption)
-                                    .foregroundStyle(Theme.secondaryInk)
-                                    .monospacedDigit()
-                                Text(Formatters.bytes(process.memoryBytes))
-                                    .font(Theme.Font.caption)
-                                    .foregroundStyle(Theme.mutedInk)
-                                    .monospacedDigit()
-                                    .frame(width: 58, alignment: .trailing)
-                                DirectProcessRowActions(
-                                    pid: process.pid,
-                                    target: rowTargets[process.pid],
-                                    controller: actionController
-                                )
-                            }
-                            .padding(.vertical, 5)
-                            .padding(.horizontal, 4)
-
-                            if index < visible.count - 1 {
-                                Divider().overlay(Theme.divider)
-                            }
-                        }
-                    }
+                    ActiveProcessExecutionListView(
+                        processes: entry.activeProcesses,
+                        appKind: entry.key.kind,
+                        emphasis: .cpuFirst,
+                        rowTargets: rowTargets,
+                        actionController: actionController,
+                        inspector: processContextInspector
+                    )
                 } else {
                     Text("Application has exited")
                         .font(Theme.Font.subheadline.weight(.semibold))
@@ -295,7 +281,7 @@ private struct CPUAppAttributionContentView: View {
         }
     }
 
-    /// 一次性按需解析主应用与前 8 个活跃子进程的精确 `DirectProcessTarget`。
+    /// 一次性按需解析主应用与前 32 个活跃子进程的精确 `DirectProcessTarget`。
     private func resolveTargets() {
         guard entry.isRunningNow else {
             primaryTarget = nil
@@ -303,7 +289,7 @@ private struct CPUAppAttributionContentView: View {
             return
         }
         var resolved: [Int32: DirectProcessTarget] = [:]
-        for process in entry.activeProcesses.prefix(8) {
+        for process in entry.activeProcesses.prefix(32) {
             if let target = DirectProcessTarget.from(process) {
                 resolved[process.pid] = target
             }
@@ -342,8 +328,249 @@ private struct CPUAppAttributionContentView: View {
         }
     }
 
-    /// 展示并供复制的稳定归因标识或 `.app` 路径。
+    /// 展示并供复制与访达定位的 `.app` 包路径、命令行真实可执行路径或稳定归因标识。
     private var identityDisplayText: String {
-        entry.bundlePath ?? entry.key.rawKey
+        entry.key.displayIdentifier(bundlePath: entry.bundlePath)
+    }
+}
+
+/// CPU「实时 -> 按应用」聚合条目详情弹窗：展示当前应用总 CPU/内存占用与全部并发子进程的工作目录、启动参数及就地终止操作。
+struct LiveAppCPUDetailSheet: View {
+    let entry: LiveAppCPUEntry
+    let remediationContextProvider: @MainActor () -> ProcessRemediationContext
+    var resolveActionProcess: @MainActor ([DisplayProcess]) -> DisplayProcess? = { $0.first }
+    var processContextInspector: @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext? = {
+        ProcessExecutionContextInspector.inspect(pid: $0, expectedIdentity: $1)
+    }
+
+    @Environment(\.processRemediationCoordinator) private var coordinator
+
+    var body: some View {
+        LiveAppCPUDetailContentView(
+            entry: entry,
+            resolveActionProcess: resolveActionProcess,
+            processContextInspector: processContextInspector,
+            coordinator: coordinator ?? RemediationCoordinator()
+        )
+    }
+}
+
+/// 实时 CPU 应用聚合详情内部内容视图，持有与宿主共享 `RemediationCoordinator` 的就地进程控制状态机。
+private struct LiveAppCPUDetailContentView: View {
+    let entry: LiveAppCPUEntry
+    let resolveActionProcess: @MainActor ([DisplayProcess]) -> DisplayProcess?
+    let processContextInspector: @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?
+
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var actionController: DirectProcessActionController
+    @State private var primaryTarget: DirectProcessTarget?
+    @State private var rowTargets: [Int32: DirectProcessTarget] = [:]
+
+    @MainActor
+    init(
+        entry: LiveAppCPUEntry,
+        resolveActionProcess: @escaping @MainActor ([DisplayProcess]) -> DisplayProcess?,
+        processContextInspector: @escaping @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?,
+        coordinator: RemediationCoordinator
+    ) {
+        self.entry = entry
+        self.resolveActionProcess = resolveActionProcess
+        self.processContextInspector = processContextInspector
+        _actionController = StateObject(
+            wrappedValue: DirectProcessActionController(coordinator: coordinator)
+        )
+    }
+
+    private var processResolutionKey: [Int32] {
+        entry.processes.prefix(32).map(\.pid)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider().overlay(Theme.divider)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    summaryCard
+                    activeProcessesCard
+                }
+                .padding(16)
+            }
+        }
+        .frame(width: 480, height: 470)
+        .background(Theme.surface)
+        .foregroundStyle(Theme.ink)
+        .task(id: processResolutionKey) {
+            resolveTargets()
+        }
+        .directProcessConfirmationDialog(controller: actionController)
+    }
+
+    /// 顶部应用图标、名称（带内联复制）、分类与「实时」状态摘要栏。
+    private var header: some View {
+        HStack(spacing: 10) {
+            AppAttributionIconView(
+                kind: entry.key.kind,
+                bundlePath: entry.bundlePath,
+                sampleProcess: entry.primaryActionProcess ?? entry.processes.first,
+                size: 28
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(entry.displayName)
+                        .font(Theme.Font.title3.weight(.semibold))
+                        .lineLimit(1)
+                    InlineCopyIconButton(
+                        value: entry.displayName,
+                        helpKey: "Copy Name",
+                        accessibilityLabelKey: "Copy Name"
+                    )
+                }
+                HStack(spacing: 6) {
+                    Text(LocalizedStringKey(kindLabelKey))
+                        .font(Theme.Font.micro.weight(.medium))
+                        .foregroundStyle(Theme.secondaryInk)
+                    Text("·")
+                        .font(Theme.Font.micro)
+                        .foregroundStyle(Theme.mutedInk)
+                    Text("Live now")
+                        .font(Theme.Font.micro.weight(.semibold))
+                        .foregroundStyle(Theme.health)
+                }
+            }
+            Spacer(minLength: 6)
+            ActivityMonitorIconButton()
+            Button("Close") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(16)
+    }
+
+    /// 应用级瞬时总 CPU 占比、常驻总内存、活跃并发子进程数与带复制/访达定位的路径标识卡。
+    private var summaryCard: some View {
+        V2Card {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Live CPU footprint")
+                    .font(Theme.Font.subheadline.weight(.semibold))
+
+                HStack(spacing: 8) {
+                    metricColumn(
+                        "CPU",
+                        entry.cpuUsage.map(Formatters.percent) ?? NSLocalizedString("—", comment: "")
+                    )
+                    metricColumn("Resident", Formatters.bytes(entry.memoryBytes))
+                    metricColumn("Processes", "\(entry.processCount)")
+                }
+
+                if let cpu = entry.cpuUsage {
+                    LynxProgressBar(value: cpu, tint: Theme.cpu, height: 4)
+                }
+
+                HStack(spacing: 4) {
+                    Text(identityDisplayText)
+                        .font(Theme.Font.microMono)
+                        .foregroundStyle(Theme.mutedInk)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    InlineCopyIconButton(
+                        value: identityDisplayText,
+                        helpKey: "Copy Identifier",
+                        accessibilityLabelKey: "Copy Identifier"
+                    )
+                    if identityDisplayText.hasPrefix("/") {
+                        InlineRevealIconButton(path: identityDisplayText)
+                    }
+                }
+            }
+            .padding(12)
+        }
+    }
+
+    /// 活跃并发子进程列表卡：展示各子进程工作目录、启动参数及应用级/子进程级「退出 / 强制终止」操作。
+    private var activeProcessesCard: some View {
+        V2Card {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text(
+                        String(
+                            format: NSLocalizedString("Active processes (%lld)", comment: ""),
+                            Int64(entry.processes.count)
+                        )
+                    )
+                    .font(Theme.Font.subheadline.weight(.semibold))
+                    Spacer(minLength: 4)
+                    DirectProcessActionButtons(
+                        target: primaryTarget,
+                        controller: actionController
+                    )
+                }
+
+                DirectProcessIneligibilityNote(
+                    target: primaryTarget,
+                    controller: actionController
+                )
+
+                DirectProcessStatusBanner(controller: actionController)
+
+                ActiveProcessExecutionListView(
+                    processes: entry.processes,
+                    appKind: entry.key.kind,
+                    emphasis: .cpuFirst,
+                    rowTargets: rowTargets,
+                    actionController: actionController,
+                    inspector: processContextInspector
+                )
+            }
+            .padding(12)
+        }
+    }
+
+    /// 一次性按需解析主应用与前 32 个活跃子进程的精确 `DirectProcessTarget`。
+    private func resolveTargets() {
+        var resolved: [Int32: DirectProcessTarget] = [:]
+        for process in entry.processes.prefix(32) {
+            if let target = DirectProcessTarget.from(process) {
+                resolved[process.pid] = target
+            }
+        }
+        rowTargets = resolved
+
+        let preferred = resolveActionProcess(entry.processes)
+            ?? entry.primaryActionProcess
+            ?? entry.processes.first
+        if let preferred {
+            primaryTarget = resolved[preferred.pid] ?? DirectProcessTarget.from(preferred)
+        } else {
+            primaryTarget = nil
+        }
+    }
+
+    /// 渲染单个统计指标列（标签 + 圆体等宽读数）。
+    private func metricColumn(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(LocalizedStringKey(title))
+                .font(Theme.Font.micro)
+                .foregroundStyle(Theme.mutedInk)
+            Text(value)
+                .font(Theme.Font.subheadlineRounded.weight(.semibold))
+                .monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 返回实体类别对应的本地化文案键。
+    private var kindLabelKey: String {
+        switch entry.key.kind {
+        case .application: return "Application"
+        case .commandLine: return "Command-line tool"
+        case .systemDaemon: return "System process"
+        }
+    }
+
+    /// 展示并供复制与访达定位的 `.app` 包路径、命令行真实可执行路径或稳定归因标识。
+    private var identityDisplayText: String {
+        entry.key.displayIdentifier(bundlePath: entry.bundlePath)
     }
 }

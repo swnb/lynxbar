@@ -114,26 +114,32 @@ final class DiskProcessWriteTargetsViewModel: ObservableObject {
     }
 }
 
-/// 进程磁盘写入目标检查弹窗，展示实时速率、本次会话单调累计读写总量、工作目录、可写文件句柄以及就地退出/强制终止操作。
+/// 进程磁盘写入目标检查弹窗，展示实时速率、本次会话单调累计读写总量、工作目录、启动命令与可执行路径、可写文件句柄以及就地退出/强制终止操作。
 struct DiskProcessWriteTargetsSheet: View {
     let process: DiskProcessProvider.Usage
     let sessionStartedAt: Date?
+    let executionContextInspector: @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?
 
     @Environment(\.processRemediationCoordinator) private var coordinator
 
-    /// 为选中的磁盘读写进程构造写入目标检查弹窗，并同步支持传入实时会话累计字节与起始时间。
+    /// 为选中的磁盘读写进程构造写入目标检查弹窗，支持传入实时会话累计字节、起始时间及可选执行上下文检查器。
     init(
         process: DiskProcessProvider.Usage,
-        sessionStartedAt: Date? = nil
+        sessionStartedAt: Date? = nil,
+        executionContextInspector: @escaping @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext? = {
+            ProcessExecutionContextInspector.inspect(pid: $0, expectedIdentity: $1)
+        }
     ) {
         self.process = process
         self.sessionStartedAt = sessionStartedAt
+        self.executionContextInspector = executionContextInspector
     }
 
     var body: some View {
         DiskProcessWriteTargetsSheetContent(
             process: process,
             sessionStartedAt: sessionStartedAt,
+            executionContextInspector: executionContextInspector,
             coordinator: coordinator ?? RemediationCoordinator()
         )
     }
@@ -142,10 +148,12 @@ struct DiskProcessWriteTargetsSheet: View {
 private struct DiskProcessWriteTargetsSheetContent: View {
     let process: DiskProcessProvider.Usage
     let sessionStartedAt: Date?
+    let executionContextInspector: @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?
 
     @StateObject private var viewModel: DiskProcessWriteTargetsViewModel
     @StateObject private var actionController: DirectProcessActionController
     @State private var directTarget: DirectProcessTarget?
+    @State private var executionContext: ProcessExecutionContext?
     @State private var highWaterReadBytes: UInt64
     @State private var highWaterWriteBytes: UInt64
     @Environment(\.dismiss) private var dismiss
@@ -154,10 +162,12 @@ private struct DiskProcessWriteTargetsSheetContent: View {
     init(
         process: DiskProcessProvider.Usage,
         sessionStartedAt: Date?,
+        executionContextInspector: @escaping @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?,
         coordinator: RemediationCoordinator
     ) {
         self.process = process
         self.sessionStartedAt = sessionStartedAt
+        self.executionContextInspector = executionContextInspector
         _viewModel = StateObject(
             wrappedValue: DiskProcessWriteTargetsViewModel(process: process)
         )
@@ -189,6 +199,14 @@ private struct DiskProcessWriteTargetsSheetContent: View {
                     if let cwd = viewModel.snapshot?.currentWorkingDirectory {
                         workingDirectoryCard(cwd: cwd)
                     }
+                    SingleProcessExecutionContextCard(
+                        context: executionContext,
+                        fallbackExecutablePath: directTarget?.executablePath,
+                        appKind: directTarget?.isGUIApplication == true ? .application : .commandLine,
+                        showWorkingDirectory: false,
+                        showExecutablePath: true,
+                        tint: Theme.disk
+                    )
                     openWritableFilesCard
                     scopeNoticeCard
                 }
@@ -202,12 +220,20 @@ private struct DiskProcessWriteTargetsSheetContent: View {
         .foregroundStyle(Theme.ink)
         .task(id: process.identity) {
             directTarget = DirectProcessTarget.resolve(pid: process.pid, fallbackName: process.name)
+            let targetIdentity = process.identity
+            let inspectFn = executionContextInspector
+            let loaded = await Task.detached {
+                inspectFn(targetIdentity.pid, targetIdentity)
+            }.value
+            guard !Task.isCancelled else { return }
+            executionContext = loaded
         }
         .onAppear { viewModel.start() }
         .onDisappear { viewModel.stop() }
         .onChange(of: process.identity) { _, _ in
             highWaterReadBytes = process.sessionReadBytes
             highWaterWriteBytes = process.sessionWriteBytes
+            executionContext = nil
             viewModel.retarget(to: process)
             directTarget = DirectProcessTarget.resolve(pid: process.pid, fallbackName: process.name)
         }

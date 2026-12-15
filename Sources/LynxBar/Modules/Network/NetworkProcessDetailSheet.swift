@@ -1,20 +1,24 @@
 import AppKit
 import SwiftUI
 
-/// 网络进程详情页单次检查结果：仅在内核身份与 `nettop` 进程名核验一致时才绑定可执行路径与安全处置对象。
+/// 网络进程详情页单次检查结果：仅在内核身份与 `nettop` 进程名核验一致时才绑定可执行路径、执行上下文与安全处置对象。
 struct NetworkProcessInspectionResult: Sendable {
     let executablePath: String?
     let actionProcess: DisplayProcess?
     let directTarget: DirectProcessTarget?
+    let executionContext: ProcessExecutionContext?
 
+    /// 构造网络进程检查结果；`directTarget` 与 `executionContext` 默认 `nil` 以兼容存量单元测试。
     init(
         executablePath: String?,
         actionProcess: DisplayProcess?,
-        directTarget: DirectProcessTarget? = nil
+        directTarget: DirectProcessTarget? = nil,
+        executionContext: ProcessExecutionContext? = nil
     ) {
         self.executablePath = executablePath
         self.actionProcess = actionProcess
         self.directTarget = directTarget
+        self.executionContext = executionContext
     }
 }
 
@@ -91,7 +95,7 @@ struct NetworkProcessDetailSheet: View {
         }
     }
 
-    /// 按需单次读取并核验目标 PID 的应用快照、内核身份、可执行路径与真实常驻内存。
+    /// 按需单次读取并核验目标 PID 的应用快照、内核身份、可执行路径、执行上下文与真实常驻内存。
     /// 遵循与 `SystemRunningApplicationController` 一致的采集顺序：先获取 GUI 应用对象，再读内核身份，最后核验进程名一致性。
     @MainActor
     static func inspectProcess(
@@ -101,7 +105,10 @@ struct NetworkProcessDetailSheet: View {
         },
         identityLookup: (Int32) -> ProcessKernelIdentity? = { ProcessProvider.identity(for: $0) },
         executablePathLookup: (Int32) -> String? = { ProcessProvider.executablePath(for: $0) },
-        memoryBytesLookup: (Int32) -> UInt64? = { ProcessProvider.residentMemoryBytes(for: $0) }
+        memoryBytesLookup: (Int32) -> UInt64? = { ProcessProvider.residentMemoryBytes(for: $0) },
+        executionContextLookup: (Int32, ProcessProvider.ProcessIdentity) -> ProcessExecutionContext? = {
+            ProcessExecutionContextInspector.inspect(pid: $0, expectedIdentity: $1)
+        }
     ) -> NetworkProcessInspectionResult {
         // 严格先采集 GUI 应用快照再读内核身份，与 SystemRunningApplicationController 保持一致顺序。
         let application = applicationLookup(usage.pid)
@@ -118,6 +125,12 @@ struct NetworkProcessDetailSheet: View {
             return NetworkProcessInspectionResult(executablePath: nil, actionProcess: nil, directTarget: nil)
         }
 
+        let identity = ProcessProvider.ProcessIdentity(
+            pid: kernelIdentity.pid,
+            startTime: kernelIdentity.startTime.seconds
+        )
+        let executionContext = executionContextLookup(usage.pid, identity)
+
         let directTarget = DirectProcessTarget(
             identity: kernelIdentity,
             displayName: usage.name,
@@ -130,14 +143,11 @@ struct NetworkProcessDetailSheet: View {
             return NetworkProcessInspectionResult(
                 executablePath: path,
                 actionProcess: nil,
-                directTarget: directTarget
+                directTarget: directTarget,
+                executionContext: executionContext
             )
         }
 
-        let identity = ProcessProvider.ProcessIdentity(
-            pid: kernelIdentity.pid,
-            startTime: kernelIdentity.startTime.seconds
-        )
         let actionTarget = application.map {
             ProcessActionTarget(process: kernelIdentity, application: $0)
         }
@@ -152,7 +162,8 @@ struct NetworkProcessDetailSheet: View {
         return NetworkProcessInspectionResult(
             executablePath: path,
             actionProcess: displayProcess,
-            directTarget: directTarget
+            directTarget: directTarget,
+            executionContext: executionContext
         )
     }
 }
@@ -213,14 +224,19 @@ private struct NetworkProcessDetailContentView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     activityCard
                     sessionTotalsCard
-                    if let executablePath = inspectionResult.executablePath {
-                        executablePathCard(executablePath)
-                    }
+                    SingleProcessExecutionContextCard(
+                        context: inspectionResult.executionContext,
+                        fallbackExecutablePath: inspectionResult.executablePath,
+                        appKind: inspectionResult.directTarget?.isGUIApplication == true ? .application : nil,
+                        showWorkingDirectory: true,
+                        showExecutablePath: true,
+                        tint: Theme.networkInput
+                    )
                 }
                 .padding(16)
             }
         }
-        .frame(width: 460, height: 390)
+        .frame(width: 460, height: 420)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
         .task(id: inspectionKey) {
@@ -338,33 +354,6 @@ private struct NetworkProcessDetailContentView: View {
                     )
                 }
             }
-            .padding(12)
-        }
-    }
-
-    /// 按需读取并通过身份核验的进程可执行文件绝对路径（附带内联复制与访达定位图标）。
-    private func executablePathCard(_ path: String) -> some View {
-        V2Card {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 4) {
-                    Text("Executable path")
-                        .font(Theme.Font.subheadline.weight(.semibold))
-                    Spacer(minLength: 4)
-                    InlineCopyIconButton(
-                        value: path,
-                        helpKey: "Copy path",
-                        accessibilityLabelKey: "Copy path"
-                    )
-                    if path.hasPrefix("/") {
-                        InlineRevealIconButton(path: path)
-                    }
-                }
-                Text(path)
-                    .font(Theme.Font.microMono)
-                    .foregroundStyle(Theme.secondaryInk)
-                    .textSelection(.enabled)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
         }
     }

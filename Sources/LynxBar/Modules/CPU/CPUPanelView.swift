@@ -22,6 +22,7 @@ struct CPUPanelView: View {
 
     @StateObject private var sessionState: DashboardSessionState
     @State private var selectedRecentApp: RecentAppCPUEntry?
+    @State private var selectedLiveApp: LiveAppCPUEntry?
     @State private var selectedLiveProcess: DisplayProcess?
 
     /// 创建 CPU 详情页，支持注入长生命周期 `DashboardSessionState` 以跨关窗与切页保留「近期/实时」及「应用/PID」视角。
@@ -99,6 +100,13 @@ struct CPUPanelView: View {
                 entry: entry,
                 range: recentRanking.range,
                 observedDuration: recentRanking.observedDuration,
+                remediationContextProvider: remediationContextProvider,
+                resolveActionProcess: { processViewModel.resolvedActionProcess(for: $0) }
+            )
+        }
+        .sheet(item: $selectedLiveApp) { app in
+            LiveAppCPUDetailSheet(
+                entry: app,
                 remediationContextProvider: remediationContextProvider,
                 resolveActionProcess: { processViewModel.resolvedActionProcess(for: $0) }
             )
@@ -356,11 +364,7 @@ struct CPUPanelView: View {
                     ) {
                         ForEach(liveApps) { app in
                             LiveAppCPURow(entry: app) {
-                                if let target = processViewModel.resolvedActionProcess(for: app.processes)
-                                    ?? app.primaryActionProcess
-                                    ?? app.processes.first {
-                                    selectedLiveProcess = target
-                                }
+                                selectedLiveApp = app
                             }
                             Divider().overlay(Theme.divider)
                         }

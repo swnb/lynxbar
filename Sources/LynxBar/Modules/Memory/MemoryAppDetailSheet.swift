@@ -1,13 +1,16 @@
 import AppKit
 import SwiftUI
 
-/// 内存大头应用详情弹窗：展示应用物理内存总占用、占整机内存比例、按内存排序的活跃子进程，
+/// 内存大头应用详情弹窗：展示应用物理内存总占用、占整机内存比例、按内存排序的活跃子进程及其工作目录与启动参数，
 /// 并在弹窗内直接提供内联复制与应用级/子进程级「退出 / 强制终止」操作。
 struct MemoryAppDetailSheet: View {
     let entry: LiveAppMemoryEntry
     let totalSystemMemory: UInt64
     let remediationContextProvider: @MainActor () -> ProcessRemediationContext
     var resolveActionProcess: @MainActor ([DisplayProcess]) -> DisplayProcess? = { $0.first }
+    var processContextInspector: @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext? = {
+        ProcessExecutionContextInspector.inspect(pid: $0, expectedIdentity: $1)
+    }
 
     @Environment(\.processRemediationCoordinator) private var coordinator
 
@@ -16,6 +19,7 @@ struct MemoryAppDetailSheet: View {
             entry: entry,
             totalSystemMemory: totalSystemMemory,
             resolveActionProcess: resolveActionProcess,
+            processContextInspector: processContextInspector,
             coordinator: coordinator ?? RemediationCoordinator()
         )
     }
@@ -26,6 +30,7 @@ private struct MemoryAppDetailContentView: View {
     let entry: LiveAppMemoryEntry
     let totalSystemMemory: UInt64
     let resolveActionProcess: @MainActor ([DisplayProcess]) -> DisplayProcess?
+    let processContextInspector: @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?
 
     @Environment(\.dismiss) private var dismiss
     @StateObject private var actionController: DirectProcessActionController
@@ -37,18 +42,20 @@ private struct MemoryAppDetailContentView: View {
         entry: LiveAppMemoryEntry,
         totalSystemMemory: UInt64,
         resolveActionProcess: @escaping @MainActor ([DisplayProcess]) -> DisplayProcess?,
+        processContextInspector: @escaping @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?,
         coordinator: RemediationCoordinator
     ) {
         self.entry = entry
         self.totalSystemMemory = totalSystemMemory
         self.resolveActionProcess = resolveActionProcess
+        self.processContextInspector = processContextInspector
         _actionController = StateObject(
             wrappedValue: DirectProcessActionController(coordinator: coordinator)
         )
     }
 
     private var processResolutionKey: [Int32] {
-        entry.processes.prefix(8).map(\.pid)
+        entry.processes.prefix(32).map(\.pid)
     }
 
     var body: some View {
@@ -63,7 +70,7 @@ private struct MemoryAppDetailContentView: View {
                 .padding(16)
             }
         }
-        .frame(width: 480, height: 430)
+        .frame(width: 480, height: 470)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
         .task(id: processResolutionKey) {
@@ -171,50 +178,23 @@ private struct MemoryAppDetailContentView: View {
 
                 DirectProcessStatusBanner(controller: actionController)
 
-                VStack(spacing: 0) {
-                    let visible = Array(entry.processes.prefix(8))
-                    ForEach(Array(visible.enumerated()), id: \.element.id) { index, process in
-                        HStack(spacing: 6) {
-                            Text(process.name)
-                                .font(Theme.Font.caption.weight(.medium))
-                                .foregroundStyle(Theme.ink)
-                                .lineLimit(1)
-                            Text("PID \(String(process.pid))")
-                                .font(Theme.Font.microMono)
-                                .foregroundStyle(Theme.mutedInk)
-                            Spacer(minLength: 4)
-                            Text(Formatters.bytes(process.memoryBytes))
-                                .font(Theme.Font.caption.weight(.semibold))
-                                .foregroundStyle(Theme.ink)
-                                .monospacedDigit()
-                            Text(ProcessRowFormatter.cpuText(for: process))
-                                .font(Theme.Font.caption)
-                                .foregroundStyle(Theme.mutedInk)
-                                .monospacedDigit()
-                                .frame(width: 46, alignment: .trailing)
-                            DirectProcessRowActions(
-                                pid: process.pid,
-                                target: rowTargets[process.pid],
-                                controller: actionController
-                            )
-                        }
-                        .padding(.vertical, 5)
-                        .padding(.horizontal, 4)
-
-                        if index < visible.count - 1 {
-                            Divider().overlay(Theme.divider)
-                        }
-                    }
-                }
+                ActiveProcessExecutionListView(
+                    processes: entry.processes,
+                    appKind: entry.key.kind,
+                    emphasis: .memoryFirst,
+                    rowTargets: rowTargets,
+                    actionController: actionController,
+                    inspector: processContextInspector
+                )
             }
             .padding(12)
         }
     }
 
-    /// 一次性按需解析主应用与前 8 个活跃子进程的精确 `DirectProcessTarget`，避免重绘期间重复系统调用。
+    /// 一次性按需解析主应用与前 32 个活跃子进程的精确 `DirectProcessTarget`，避免重绘期间重复系统调用。
     private func resolveTargets() {
         var resolved: [Int32: DirectProcessTarget] = [:]
-        for process in entry.processes.prefix(8) {
+        for process in entry.processes.prefix(32) {
             if let target = DirectProcessTarget.from(process) {
                 resolved[process.pid] = target
             }
@@ -253,8 +233,8 @@ private struct MemoryAppDetailContentView: View {
         }
     }
 
-    /// 展示并供复制的稳定归因标识或 `.app` 路径。
+    /// 展示并供复制与访达定位的 `.app` 包路径、命令行真实可执行路径或稳定归因标识。
     private var identityDisplayText: String {
-        entry.bundlePath ?? entry.key.rawKey
+        entry.key.displayIdentifier(bundlePath: entry.bundlePath)
     }
 }

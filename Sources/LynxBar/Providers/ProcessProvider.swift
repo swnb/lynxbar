@@ -466,6 +466,68 @@ enum ProcessProvider {
         )
     }
 
+    /// 从单帧原始进程快照提取命令行工具的工作目录与 CPU 时间增量观测值（纯函数，支持离线单测）。
+    ///
+    /// 与 `buildAttributionDelta` 采用完全一致的 `deltaNs` 口径，且仅对拥有精确 `ProcessIdentity`、
+    /// `deltaNs > 0` 且归因类别为 `.commandLine` 的进程查询 `workingDirectoryResolver`，避免对空闲进程或 GUI 应用产生额外开销。
+    static func buildCommandLineDirectoryObservations(
+        from raw: [RawProcess],
+        start: Date,
+        end: Date,
+        cores: Int,
+        workingDirectoryResolver: (ProcessIdentity) -> String?,
+        bundleMetadataProvider: (String) -> AppBundleMetadata = {
+            AppBundleMetadataCache.shared.metadata(forBundlePath: $0)
+        }
+    ) -> [CommandLineDirectoryLedger.SampleObservation] {
+        let elapsed = end.timeIntervalSince(start)
+        guard elapsed.isFinite, elapsed > 0, cores > 0, !raw.isEmpty else { return [] }
+
+        let capacityNs = elapsed * 1_000_000_000.0 * Double(cores)
+        var observations: [CommandLineDirectoryLedger.SampleObservation] = []
+
+        for process in raw {
+            guard let procIdentity = process.identity else { continue }
+
+            let deltaNs: UInt64
+            if let previous = process.prevCpuTimeNs {
+                deltaNs = process.cpuTimeNs >= previous ? process.cpuTimeNs - previous : 0
+            } else if let psInstant = process.instantCPUUsage, psInstant.isFinite, psInstant > 0 {
+                let clampedInstant = min(max(psInstant, 0), 1)
+                let estimated = clampedInstant * capacityNs
+                deltaNs = estimated.isFinite && estimated > 0
+                    ? UInt64(min(estimated, Double(UInt64.max / 2)).rounded())
+                    : 0
+            } else {
+                deltaNs = 0
+            }
+            guard deltaNs > 0 else { continue }
+
+            let attribution = AppAttributionResolver.resolve(
+                executablePath: process.executablePath,
+                processName: process.name,
+                ownerUID: process.actionIdentity?.ownerUID,
+                bundleMetadataProvider: bundleMetadataProvider
+            )
+            guard attribution.key.kind == .commandLine,
+                  let cwd = workingDirectoryResolver(procIdentity),
+                  !cwd.isEmpty else {
+                continue
+            }
+
+            observations.append(
+                CommandLineDirectoryLedger.SampleObservation(
+                    key: attribution.key,
+                    workingDirectory: cwd,
+                    cpuTimeNs: deltaNs,
+                    pid: process.pid
+                )
+            )
+        }
+
+        return observations
+    }
+
     /// 枚举全部进程，返回原始数据及最新 `libproc` CPU 时间表（供降级路径差值）。
     ///
     /// 优先通过 `setuid root` 的 `/bin/ps` 获取所有用户与短生命周期进程的即时 `%CPU` 与 RSS，
@@ -546,7 +608,9 @@ enum ProcessProvider {
             ))
             cpuTimes[identity] = cpuTime
         }
-        retainExecutablePathCache(liveIdentities: Set(cpuTimes.keys))
+        let liveIdentities = Set(cpuTimes.keys)
+        retainExecutablePathCache(liveIdentities: liveIdentities)
+        ProcessExecutionContextInspector.retainWorkingDirectoryCache(liveIdentities: liveIdentities)
         return (raw, cpuTimes)
     }
 

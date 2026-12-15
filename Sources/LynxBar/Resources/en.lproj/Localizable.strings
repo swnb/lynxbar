@@ -1481,3 +1481,15 @@
 "metricHelp.diskSMARTLifespan.title" = "SSD lifespan & SMART health";
 "metricHelp.diskSMARTLifespan.what" = "Estimated endurance remaining (100% minus NVMe Percentage Used), cumulative host data written (TBW in decimal SI), and spare flash blocks read directly via macOS IOKit SMART.";
 "metricHelp.diskSMARTLifespan.why" = "Tracks long-term SSD flash wear without extra tools. Exceeding 100% used means surpassing rated write endurance rather than immediate failure, while critical SMART warnings or media errors call for immediate backup.";
+
+/* Process Execution Context (Working Directory, Command Arguments & Live App CPU Sheet) */
+"Command & arguments" = "Command & arguments";
+"Copy full command" = "Copy full command";
+"No arguments" = "No arguments";
+"Expand arguments" = "Expand arguments";
+"Collapse arguments" = "Collapse arguments";
+"Recent working directories" = "Recent working directories";
+"Observed in this session" = "Observed in this session";
+"Show all %lld processes" = "Show all %lld processes";
+"Show fewer" = "Show fewer";
+"Live CPU footprint" = "Live CPU footprint";

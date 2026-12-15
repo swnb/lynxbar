@@ -14,6 +14,21 @@ struct AppAttributionKey: Hashable, Codable, Sendable {
     let rawKey: String
     /// 实体类别，用于展示徽标及区分系统进程与用户进程。
     let kind: AppAttributionKind
+
+    /// 当归因主键对应本地命令行可执行文件（`exec:/...`）时，提取并返回其绝对路径。
+    var fileSystemPath: String? {
+        guard rawKey.hasPrefix("exec:") else { return nil }
+        let candidate = String(rawKey.dropFirst(5))
+        return candidate.hasPrefix("/") ? candidate : nil
+    }
+
+    /// 返回面向详情页展示、复制与访达定位的标识文本：优先取 `.app` 包路径，其次取 `exec:` 真实路径，最后回退 `rawKey`。
+    func displayIdentifier(bundlePath: String?) -> String {
+        if let bundlePath, !bundlePath.isEmpty {
+            return bundlePath
+        }
+        return fileSystemPath ?? rawKey
+    }
 }
 
 /// 单个进程解析出的应用级归因身份元数据。
@@ -100,14 +115,46 @@ struct RecentAppCPUEntry: Identifiable, Sendable, Equatable {
     let activeProcesses: [DisplayProcess]
     /// 若存在满足安全动作边界的主 GUI 进程实例，用于直达 `ProcessRemediationSheet`。
     let primaryActionProcess: DisplayProcess?
+    /// 本次运行会话内观测到的命令行工具近期活跃工作目录列表（纯内存附加，不持久化）。
+    let recentWorkingDirectories: [RecentWorkingDirectoryActivity]
 
     var id: String { key.rawKey }
 
-    /// 使用实时存活进程集合丰富条目的在线状态与可处置实例。
+    /// 构造近期大头应用 CPU 消耗视图条目；`recentWorkingDirectories` 默认为空数组以兼容全部既有归档与测试调用。
+    init(
+        key: AppAttributionKey,
+        displayName: String,
+        bundlePath: String?,
+        cpuSeconds: TimeInterval,
+        windowAverageRatio: Double,
+        shareOfTotalCPU: Double,
+        peakRatio: Double,
+        maxProcessCount: Int,
+        isRunningNow: Bool,
+        activeProcesses: [DisplayProcess],
+        primaryActionProcess: DisplayProcess?,
+        recentWorkingDirectories: [RecentWorkingDirectoryActivity] = []
+    ) {
+        self.key = key
+        self.displayName = displayName
+        self.bundlePath = bundlePath
+        self.cpuSeconds = cpuSeconds
+        self.windowAverageRatio = windowAverageRatio
+        self.shareOfTotalCPU = shareOfTotalCPU
+        self.peakRatio = peakRatio
+        self.maxProcessCount = maxProcessCount
+        self.isRunningNow = isRunningNow
+        self.activeProcesses = activeProcesses
+        self.primaryActionProcess = primaryActionProcess
+        self.recentWorkingDirectories = recentWorkingDirectories
+    }
+
+    /// 使用实时存活进程集合与会话内近期工作目录记录丰富条目的在线状态与可处置实例。
     func enriching(
         isRunningNow: Bool,
         activeProcesses: [DisplayProcess],
-        primaryActionProcess: DisplayProcess?
+        primaryActionProcess: DisplayProcess?,
+        recentWorkingDirectories: [RecentWorkingDirectoryActivity]? = nil
     ) -> Self {
         Self(
             key: key,
@@ -120,7 +167,8 @@ struct RecentAppCPUEntry: Identifiable, Sendable, Equatable {
             maxProcessCount: maxProcessCount,
             isRunningNow: isRunningNow,
             activeProcesses: activeProcesses,
-            primaryActionProcess: primaryActionProcess
+            primaryActionProcess: primaryActionProcess,
+            recentWorkingDirectories: recentWorkingDirectories ?? self.recentWorkingDirectories
         )
     }
 
@@ -136,6 +184,7 @@ struct RecentAppCPUEntry: Identifiable, Sendable, Equatable {
             && lhs.isRunningNow == rhs.isRunningNow
             && lhs.activeProcesses.map(\.pid) == rhs.activeProcesses.map(\.pid)
             && lhs.primaryActionProcess?.pid == rhs.primaryActionProcess?.pid
+            && lhs.recentWorkingDirectories == rhs.recentWorkingDirectories
     }
 }
 

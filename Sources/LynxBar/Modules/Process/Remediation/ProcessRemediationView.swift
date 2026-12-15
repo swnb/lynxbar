@@ -17,30 +17,38 @@ extension EnvironmentValues {
 struct ProcessRemediationSheet: View {
     let process: DisplayProcess
     let contextProvider: @MainActor () -> ProcessRemediationContext
+    var contextInspector: @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext? = {
+        ProcessExecutionContextInspector.inspect(pid: $0, expectedIdentity: $1)
+    }
     @Environment(\.processRemediationCoordinator) private var coordinator
 
     var body: some View {
         ProcessRemediationView(
             process: process,
             contextProvider: contextProvider,
+            contextInspector: contextInspector,
             coordinator: coordinator ?? RemediationCoordinator()
         )
     }
 }
 
-/// 单进程详情与控制弹窗：内联复制名称/PID/路径，并对当前用户非受保护进程直接提供「退出 / 强制终止」。
+/// 单进程详情与控制弹窗：按需展示工作目录与启动命令参数、支持内联复制名称/PID/路径/完整命令，并对当前用户非受保护进程直接提供「退出 / 强制终止」。
 private struct ProcessRemediationView: View {
+    let contextInspector: @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?
     @StateObject private var viewModel: ProcessRemediationViewModel
     @StateObject private var actionController: DirectProcessActionController
     @State private var directTarget: DirectProcessTarget?
+    @State private var executionContext: ProcessExecutionContext?
     @Environment(\.dismiss) private var dismiss
 
     @MainActor
     init(
         process: DisplayProcess,
         contextProvider: @escaping @MainActor () -> ProcessRemediationContext,
+        contextInspector: @escaping @Sendable (Int32, ProcessProvider.ProcessIdentity?) -> ProcessExecutionContext?,
         coordinator: RemediationCoordinator
     ) {
+        self.contextInspector = contextInspector
         _viewModel = StateObject(
             wrappedValue: ProcessRemediationViewModel(
                 process: process,
@@ -54,6 +62,13 @@ private struct ProcessRemediationView: View {
         )
     }
 
+    private var inspectionKey: ProcessInspectionKey {
+        ProcessInspectionKey(
+            pid: viewModel.process.pid,
+            startTime: viewModel.process.identity?.startTime
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -61,16 +76,37 @@ private struct ProcessRemediationView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     evidenceCard
+                    SingleProcessExecutionContextCard(
+                        context: executionContext,
+                        appKind: directTarget?.isGUIApplication == true ? .application : .commandLine,
+                        showWorkingDirectory: true,
+                        showExecutablePath: false,
+                        tint: Theme.cpu
+                    )
                     actionCard
                 }
                 .padding(16)
             }
         }
-        .frame(width: 480, height: 390)
+        .frame(width: 480, height: 440)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
-        .task(id: viewModel.process.id) {
-            directTarget = DirectProcessTarget.from(viewModel.process)
+        .task(id: inspectionKey) {
+            let resolvedTarget = DirectProcessTarget.from(viewModel.process)
+            directTarget = resolvedTarget
+            let pid = viewModel.process.pid
+            let expectedIdentity = viewModel.process.identity ?? resolvedTarget.map {
+                ProcessProvider.ProcessIdentity(
+                    pid: $0.identity.pid,
+                    startTime: $0.identity.startTime.seconds
+                )
+            }
+            let inspectFn = contextInspector
+            let loaded = await Task.detached {
+                pid > 0 ? inspectFn(pid, expectedIdentity) : nil
+            }.value
+            guard !Task.isCancelled else { return }
+            executionContext = loaded
         }
         .onDisappear {
             viewModel.sheetClosed()
