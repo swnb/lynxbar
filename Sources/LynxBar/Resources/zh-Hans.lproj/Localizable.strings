@@ -1481,3 +1481,15 @@
 "metricHelp.diskSMARTLifespan.title" = "SSD 寿命与 SMART 健康度";
 "metricHelp.diskSMARTLifespan.what" = "通过 macOS 公开 IOKit SMART 插件读取的估算剩余标称寿命（100% 减去 NVMe 已用百分比）、十进制累计主机写入量（TBW）及备用闪存块余量。";
 "metricHelp.diskSMARTLifespan.why" = "用于长期观察 SSD 闪存损耗。已用寿命超过 100% 仅表示超出厂商标称写入耐久而非立刻损坏，但若出现严重 SMART 告警或介质错误请立即备份数据。";
+
+/* 进程执行上下文（工作目录、命令行参数与实时 CPU 应用详情） */
+"Command & arguments" = "命令与参数";
+"Copy full command" = "复制完整命令";
+"No arguments" = "无附加参数";
+"Expand arguments" = "展开完整参数";
+"Collapse arguments" = "收起参数";
+"Recent working directories" = "近期工程目录";
+"Observed in this session" = "本次会话观测";
+"Show all %lld processes" = "显示全部 %lld 个进程";
+"Show fewer" = "收起部分进程";
+"Live CPU footprint" = "实时 CPU 占用";
