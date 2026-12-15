@@ -85,6 +85,8 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
     private var lastAttributionStepInterval: TimeInterval?
     private var contributionTracker = ProcessContributionTracker()
     private let applicationResolver: @MainActor (Int32) -> RunningApplicationSnapshot?
+    private let workingDirectoryResolver: @Sendable (ProcessProvider.ProcessIdentity) -> String?
+    private var commandLineDirectoryLedger = CommandLineDirectoryLedger()
     private var latestLiveProcessesByAppKey: [AppAttributionKey: [DisplayProcess]] = [:]
     private var latestActionIdentitiesByPID: [Int32: ProcessKernelIdentity] = [:]
     private var backgroundAttributionInterval: ScheduledRefreshInterval
@@ -110,7 +112,8 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
             [ProcessProvider.ProcessIdentity: UInt64],
             Bool
         ) async -> (raw: [ProcessProvider.RawProcess], cpuTimes: [ProcessProvider.ProcessIdentity: UInt64]))? = nil,
-        isSystemCPUElevated: (@MainActor () -> Bool)? = nil
+        isSystemCPUElevated: (@MainActor () -> Bool)? = nil,
+        workingDirectoryResolver: (@Sendable (ProcessProvider.ProcessIdentity) -> String?)? = nil
     ) {
         self.settings = settings
         self.historyStore = historyStore
@@ -133,6 +136,9 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         self.nameCache = nameCache
         self.iconCache = iconCache
         self.applicationResolver = applicationResolver ?? { SystemRunningApplicationController().snapshot(for: $0) }
+        self.workingDirectoryResolver = workingDirectoryResolver ?? {
+            ProcessExecutionContextInspector.cachedWorkingDirectory(for: $0)
+        }
         self.backgroundAttributionInterval = settings.cpuAttributionInterval
         self.attributionIntervalObservation = settings.$cpuAttributionInterval
             .removeDuplicates()
@@ -243,12 +249,13 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         }
     }
 
-    /// 响应 Settings 清空本地历史，立即清空近期大头排行并重置归因时间锚点，防止清空前累计的 CPU 增量在下一帧被写回。
+    /// 响应 Settings 清空本地历史，立即清空近期大头排行、内存工作目录台账并重置归因时间锚点，防止清空前累计的 CPU 增量在下一帧被写回。
     func clearHistoryState() {
         attributionClearGeneration &+= 1
         recentQueryGeneration &+= 1
         lastAttributionSampledAt = nil
         lastAttributionStepInterval = nil
+        commandLineDirectoryLedger.removeAll()
         recentAppsRanking = .empty(recentAttributionRange)
     }
 
@@ -307,21 +314,44 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
                 self.cpuTimes = result.cpuTimes
                 let sampledAt = self.now()
 
-                // 1. 记录近期大头应用历史增量：若采样期间用户刚清空历史，则跳过本轮旧增量写入，仅重建最新锚点。
+                // 1. 记录近期大头应用历史增量与命令行工具工作目录线索：若采样期间用户刚清空历史，则跳过本轮旧增量写入，仅重建最新锚点。
                 if self.attributionClearGeneration == clearGenBeforeSample,
                    let prevAttrAt = self.lastAttributionSampledAt {
                     let attrElapsed = sampledAt.timeIntervalSince(prevAttrAt)
                     let referenceInterval = max(activeInterval, self.lastAttributionStepInterval ?? activeInterval)
                     let maxValidStep = Self.maxValidAttributionStep(for: referenceInterval)
-                    if attrElapsed > 0,
-                       attrElapsed <= maxValidStep,
-                       let delta = ProcessProvider.buildAttributionDelta(
-                           from: result.raw,
-                           start: prevAttrAt,
-                           end: sampledAt,
-                           cores: cores
-                       ) {
-                        await self.historyStore.recordCPUAttribution(delta)
+                    if attrElapsed > 0, attrElapsed <= maxValidStep {
+                        let rawProcesses = result.raw
+                        let cwdResolver = self.workingDirectoryResolver
+                        let (delta, cliObservations) = await Task.detached {
+                            let builtDelta = ProcessProvider.buildAttributionDelta(
+                                from: rawProcesses,
+                                start: prevAttrAt,
+                                end: sampledAt,
+                                cores: cores
+                            )
+                            let observations = ProcessProvider.buildCommandLineDirectoryObservations(
+                                from: rawProcesses,
+                                start: prevAttrAt,
+                                end: sampledAt,
+                                cores: cores,
+                                workingDirectoryResolver: cwdResolver
+                            )
+                            return (builtDelta, observations)
+                        }.value
+
+                        guard !Task.isCancelled, self.samplingGeneration == generation else { return }
+                        if self.attributionClearGeneration == clearGenBeforeSample {
+                            if !cliObservations.isEmpty {
+                                self.commandLineDirectoryLedger.recordSample(
+                                    cliObservations,
+                                    observedAt: sampledAt
+                                )
+                            }
+                            if let delta {
+                                await self.historyStore.recordCPUAttribution(delta)
+                            }
+                        }
                     }
                 }
                 self.lastAttributionSampledAt = sampledAt
@@ -597,14 +627,15 @@ final class ProcessViewModel: ObservableObject, DualRateDemandModule, ScheduledW
         return (byCPU: byCPU, byMemory: byMemory)
     }
 
-    /// 用当前存活进程快照交叉丰富历史归因结果，标注应用当前在线或已退出并关联可处置主实例。
+    /// 用当前存活进程快照与内存命令行工作目录台账交叉丰富历史归因结果，标注应用在线状态并关联可处置主实例。
     private func enrichRecentRanking(_ ranking: RecentAppCPURanking) -> RecentAppCPURanking {
         let enrichedEntries = ranking.entries.map { entry -> RecentAppCPUEntry in
             let liveList = latestLiveProcessesByAppKey[entry.key] ?? []
             return entry.enriching(
                 isRunningNow: !liveList.isEmpty,
                 activeProcesses: liveList,
-                primaryActionProcess: preferredActionProcess(in: liveList)
+                primaryActionProcess: preferredActionProcess(in: liveList),
+                recentWorkingDirectories: commandLineDirectoryLedger.activities(for: entry.key)
             )
         }
         return RecentAppCPURanking(
